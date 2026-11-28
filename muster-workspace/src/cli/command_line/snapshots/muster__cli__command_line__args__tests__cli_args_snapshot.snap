@@ -851,7 +851,7 @@ Commands:
 Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
       --print-config       Print the JSON config snippet to add muster to an agent's MCP servers, then exit instead of serving
-      --as <NAME>          The agent's id on coordination writes and locks; defaults to MUSTER_AGENT, then herdr's pane, then a random session id
+      --as <NAME>          The agent's id on coordination writes and locks; defaults to MUSTER_AGENT, then herdr's pane, then the name its hooks give it from the agent's session, then a random session id
   -h, --help               Print help (see more with '--help')
 
 

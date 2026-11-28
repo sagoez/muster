@@ -21,8 +21,14 @@ pub const PANE_IDENTITY_ENV: [&str; 4] = [
 const HERDR_PANE_PREFIX: &str = "herdr-pane-";
 /// Prefix of the random identity an unnamed MCP server falls back to.
 const SESSION_PREFIX: &str = "session-";
-/// Hex digits of the random session identity.
-const SESSION_HEX_DIGITS: usize = 6;
+/// Prefix of an identity derived from an agent's own session id.
+const AGENT_SESSION_PREFIX: &str = "agent-";
+/// Characters of an agent's session id its identity keeps: the last ones,
+/// since a time-ordered id such as a UUIDv7 differs least at its head.
+const AGENT_SESSION_CHARS: usize = 12;
+/// Hex digits of the random session identity, which an unnamed agent keeps
+/// for its whole life, so two agents never draw the same.
+const SESSION_HEX_DIGITS: usize = 12;
 /// Joins the client name to the identity in the stored label.
 const CLIENT_SEPARATOR: char = '@';
 /// Stands in for every character an identity part may not hold.
@@ -44,38 +50,57 @@ const PART_PUNCTUATION: &[char] = &['.', '_', '-', ':'];
 pub struct AgentId(String);
 
 impl AgentId {
-    /// Resolves a connection's identity, first match wins: `flag` (`--as`),
-    /// [`MUSTER_AGENT_ENV`], `herdr-pane-<HERDR_PANE_ID>`, then a random
-    /// `session-<hex>`. `client` is the MCP `clientInfo.name`, prefixed when
-    /// it slugs to something.
+    /// A random `session-<hex>` id, unique per MCP server process.
     #[must_use]
-    pub fn resolve(
-        flag: Option<&str>,
-        env: &dyn Fn(&str) -> Option<String>,
-        client: Option<&str>,
-    ) -> Self {
-        let id = Self::named(flag, env).map_or_else(session_id, |named| named.0);
+    pub fn random() -> Self {
+        Self(session_id())
+    }
+
+    /// This id under `client`, the MCP `clientInfo.name`, prefixed when it
+    /// slugs to something; the id alone otherwise.
+    #[must_use]
+    pub fn with_client(&self, client: Option<&str>) -> Self {
         match client.and_then(slug) {
-            Some(client) => Self(format!("{client}{CLIENT_SEPARATOR}{id}")),
-            None => Self(id),
+            Some(client) => Self(format!("{client}{CLIENT_SEPARATOR}{}", self.0)),
+            None => self.clone(),
         }
     }
 
-    /// The id part [`Self::resolve`] would find without a client name, or
-    /// none when it would fall back to a random session id, which no other
-    /// process can reproduce.
+    /// The id an agent names itself by, first match wins: `flag` (`--as`),
+    /// [`MUSTER_AGENT_ENV`], then `herdr-pane-<HERDR_PANE_ID>`; none when
+    /// nothing names it, as a random id no other process can reproduce.
     #[must_use]
     pub fn named(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
-        let herdr = || {
-            env(HERDR_PANE_ENV)
-                .as_deref()
-                .and_then(slug)
-                .map(|pane| format!("{HERDR_PANE_PREFIX}{pane}"))
-        };
         flag.and_then(slug)
             .or_else(|| env(MUSTER_AGENT_ENV).as_deref().and_then(slug))
-            .or_else(herdr)
+            .or_else(|| herdr_pane_id(env))
             .map(Self)
+    }
+
+    /// The id an agent's hooks derive from `session`, the session id the
+    /// agent hands each hook, so it survives a resume: `agent-` and the
+    /// last [`AGENT_SESSION_CHARS`] letters and digits, lowercased. None
+    /// when the session id holds fewer, as a short id such as `default` is
+    /// one many agents could share.
+    #[must_use]
+    pub fn of_session(session: &str) -> Option<Self> {
+        let mut kept: Vec<char> = session
+            .chars()
+            .rev()
+            .filter(char::is_ascii_alphanumeric)
+            .take(AGENT_SESSION_CHARS)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        kept.reverse();
+        let tail: String = kept.into_iter().collect();
+        (tail.len() == AGENT_SESSION_CHARS).then(|| Self(format!("{AGENT_SESSION_PREFIX}{tail}")))
+    }
+
+    /// `raw` as an id, reduced as every id part is; none when nothing usable
+    /// is left or it would read as the human.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        slug(raw).map(Self)
     }
 
     /// The id `author` writes under, without its client name; none for the
@@ -133,6 +158,13 @@ fn slug(raw: &str) -> Option<String> {
     (!part.is_empty() && !part.eq_ignore_ascii_case(HUMAN_LABEL)).then(|| part.to_string())
 }
 
+/// `herdr-pane-<HERDR_PANE_ID>`, bounded as a whole as every id part is;
+/// none when `env` names no usable pane.
+fn herdr_pane_id(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let pane = env(HERDR_PANE_ENV).as_deref().and_then(slug)?;
+    slug(&format!("{HERDR_PANE_PREFIX}{pane}"))
+}
+
 /// A random `session-<hex>` identity, unique per MCP server process.
 fn session_id() -> String {
     let hex = Uuid::new_v4().simple().to_string();
@@ -154,15 +186,26 @@ mod tests {
         move |name| vars.get(name).cloned()
     }
 
+    /// A pane id long enough to fill an id part names an agent within the
+    /// bound, so the name reads back as itself.
+    #[test]
+    fn a_long_pane_name_reads_back_as_itself() {
+        let pane = "p".repeat(PART_MAX_CHARS);
+        let named = AgentId::named(None, &env_of(&[(HERDR_PANE_ENV, &pane)])).unwrap();
+
+        assert_eq!(named.as_ref().chars().count(), PART_MAX_CHARS);
+        assert_eq!(AgentId::parse(named.as_ref()), Some(named));
+    }
+
     /// The flag beats the environment, which beats the herdr pane.
     #[test]
     fn the_first_source_wins() {
         let env = env_of(&[(MUSTER_AGENT_ENV, "reviewer"), (HERDR_PANE_ENV, "3")]);
-        assert_eq!(AgentId::resolve(Some("lead"), &env, None).as_ref(), "lead");
-        assert_eq!(AgentId::resolve(None, &env, None).as_ref(), "reviewer");
+        assert_eq!(AgentId::named(Some("lead"), &env).unwrap().as_ref(), "lead");
+        assert_eq!(AgentId::named(None, &env).unwrap().as_ref(), "reviewer");
         let herdr = env_of(&[(HERDR_PANE_ENV, "3")]);
         assert_eq!(
-            AgentId::resolve(None, &herdr, None).as_ref(),
+            AgentId::named(None, &herdr).unwrap().as_ref(),
             "herdr-pane-3"
         );
     }
@@ -170,9 +213,8 @@ mod tests {
     /// With nothing to go on, the identity is a random session id.
     #[test]
     fn without_a_source_a_session_id_is_minted() {
-        let none = env_of(&[]);
-        let one = AgentId::resolve(None, &none, None);
-        let two = AgentId::resolve(None, &none, None);
+        let one = AgentId::random();
+        let two = AgentId::random();
         assert!(one.as_ref().starts_with(SESSION_PREFIX));
         assert_eq!(
             one.as_ref().len(),
@@ -181,8 +223,8 @@ mod tests {
         assert_ne!(one, two);
     }
 
-    /// A named id is what resolving finds without a client, and nothing
-    /// names one that would be a random session id.
+    /// The herdr pane names an id, and with no source nothing does, where a
+    /// connection takes a random id.
     #[test]
     fn a_named_id_skips_the_session_fallback() {
         let herdr = env_of(&[(HERDR_PANE_ENV, "3")]);
@@ -212,7 +254,10 @@ mod tests {
     fn the_client_prefixes_the_label() {
         let env = env_of(&[(HERDR_PANE_ENV, "3")]);
         assert_eq!(
-            AgentId::resolve(None, &env, Some("claude-code")).as_ref(),
+            AgentId::named(None, &env)
+                .unwrap()
+                .with_client(Some("claude-code"))
+                .as_ref(),
             "claude-code@herdr-pane-3"
         );
     }
@@ -223,11 +268,17 @@ mod tests {
     fn untrusted_parts_are_slugged_or_skipped() {
         let env = env_of(&[(MUSTER_AGENT_ENV, "  "), (HERDR_PANE_ENV, "7")]);
         assert_eq!(
-            AgentId::resolve(Some("Human"), &env, Some("Claude Desktop\u{1b}[31m")).as_ref(),
+            AgentId::named(Some("Human"), &env)
+                .unwrap()
+                .with_client(Some("Claude Desktop\u{1b}[31m"))
+                .as_ref(),
             "Claude-Desktop--31m@herdr-pane-7"
         );
         assert_eq!(
-            AgentId::resolve(Some("a@b"), &env, Some("@@")).as_ref(),
+            AgentId::named(Some("a@b"), &env)
+                .unwrap()
+                .with_client(Some("@@"))
+                .as_ref(),
             "a-b"
         );
     }
@@ -236,14 +287,49 @@ mod tests {
     #[test]
     fn a_long_part_is_cut() {
         let long = "x".repeat(PART_MAX_CHARS * 2);
-        let id = AgentId::resolve(Some(&long), &env_of(&[]), Some(&long));
+        let id = AgentId::named(Some(&long), &env_of(&[]))
+            .unwrap()
+            .with_client(Some(&long));
         assert_eq!(id.as_ref().len(), PART_MAX_CHARS * 2 + 1);
+    }
+
+    /// A session id names the agent by its last letters and digits, so the
+    /// random tail of a time-ordered id tells sessions apart; a session id
+    /// with fewer than that, which many agents could share, names nothing.
+    #[test]
+    fn a_session_id_names_the_agent_by_its_tail() {
+        assert_eq!(
+            AgentId::of_session("019a7c2e-5b1d-7f3a-9e4c-6B73F9B0d2a1").map(|id| id.to_string()),
+            Some("agent-6b73f9b0d2a1".to_owned())
+        );
+        assert_eq!(
+            AgentId::of_session("a-b-c-d-e-f-g-h-i-j-k-l").map(|id| id.to_string()),
+            Some("agent-abcdefghijkl".to_owned())
+        );
+        assert_eq!(
+            AgentId::of_session("a-b-c-d-e-f-g-h-i-j-k").map(|id| id.to_string()),
+            None
+        );
+        assert_eq!(AgentId::of_session("default"), None);
+        assert_eq!(AgentId::of_session("--"), None);
+    }
+
+    /// A parsed id is slugged as every part is, and the human is none.
+    #[test]
+    fn a_parsed_id_is_slugged() {
+        assert_eq!(
+            AgentId::parse(" agent 1 ").map(|id| id.to_string()),
+            Some("agent-1".to_owned())
+        );
+        assert_eq!(AgentId::parse("human"), None);
     }
 
     /// The author is an agent carrying the label, never the human.
     #[test]
     fn the_author_is_the_label() {
-        let id = AgentId::resolve(Some("lead"), &env_of(&[]), Some("codex"));
+        let id = AgentId::named(Some("lead"), &env_of(&[]))
+            .unwrap()
+            .with_client(Some("codex"));
         assert_eq!(id.author(), Author::agent("codex@lead"));
         assert!(!id.author().is_human());
     }

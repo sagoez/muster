@@ -324,7 +324,7 @@ impl MusterMcp {
         &self,
         Parameters(arg): Parameters<ProcessAddArg>,
     ) -> ToolResult {
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let (registration, spec) = self
             .blocking(move |deps| {
                 deps.allow_stack_edit(ToolName::ProcessAdd)?;
@@ -368,7 +368,7 @@ impl MusterMcp {
         &self,
         Parameters(arg): Parameters<ProcessSetArg>,
     ) -> ToolResult {
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let (project, applied, running) = self
             .blocking(move |deps| {
                 deps.allow_stack_edit(ToolName::ProcessSet)?;
@@ -409,7 +409,7 @@ impl MusterMcp {
     )]
     pub(super) async fn process_remove(&self, Parameters(arg): Parameters<NameArg>) -> ToolResult {
         let alerts = self.alerts.clone();
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let (project, removed, heard) = self
             .blocking(move |deps| {
                 deps.allow_stack_edit(ToolName::ProcessRemove)?;

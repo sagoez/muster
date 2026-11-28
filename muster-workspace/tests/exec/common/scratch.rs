@@ -6,7 +6,11 @@ use std::{
     time::Duration,
 };
 
-use muster_domain::{config::SettingChange, coordination::Author, port::SettingsStore};
+use muster_domain::{
+    config::SettingChange,
+    coordination::{Author, MUSTER_AGENT_ENV},
+    port::SettingsStore,
+};
 use muster_holder::HOLDER_SUBCOMMAND;
 use muster_os::{
     private_dir::{prepare_socket_dir, prepare_state_dir},
@@ -187,7 +191,8 @@ impl Scratch {
     }
 
     /// `program` over this scratch's XDG roots, run from its root, outside
-    /// any herdr pane the suite runs in.
+    /// any herdr pane the suite runs in and without the name an agent
+    /// running the suite gives itself.
     pub fn isolated(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         without_herdr(&mut command)
@@ -196,7 +201,8 @@ impl Scratch {
             .env("XDG_CONFIG_HOME", self.root().join("config"))
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("XDG_RUNTIME_DIR", self.runtime_dir())
-            .env_remove("MUSTER_PROJECT");
+            .env_remove("MUSTER_PROJECT")
+            .env_remove(MUSTER_AGENT_ENV);
         command
     }
 

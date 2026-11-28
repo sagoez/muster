@@ -1,6 +1,7 @@
 use std::{env, ffi::c_int, panic, path::Path, process, sync::Arc};
 
 use muster::{
+    agents::AgentMarkerFiles,
     cli::{self, CliPorts, EndingSignal, McpLaunch, ViewLaunch, ViewStarted},
     error::MusterError,
     listening::OsListeningPorts,
@@ -14,13 +15,14 @@ use muster_client::{OpenedState, RunningServiceNotifier, ServiceAccess, UserServ
 use muster_domain::{
     config::ConfigError,
     port::{
-        LocalState, Notifier, PortOccupants, ShellRegistry, StateChangeNotifier, TerminalWorkspace,
+        AgentMarkers, LocalState, Notifier, PortOccupants, ShellRegistry, StateChangeNotifier,
+        TerminalWorkspace,
     },
     value::{Pid, ProjectRoot},
 };
 use muster_herdr::HerdrWorkspace;
 use muster_holder::{ExecHolderLauncher, pty::PortablePtyRunner, run_holder};
-use muster_mcp::{McpDeps, Scope, connection_config, run_stdio};
+use muster_mcp::{McpDeps, Scope, ServedAgent, connection_config, run_stdio};
 use muster_os::{
     child_group,
     no_state_dir::NoStateDir,
@@ -105,6 +107,10 @@ impl CliPorts for LocalPorts {
         Ok(Arc::new(ShellFiles::under(&state_dir()?)))
     }
 
+    fn agent_markers(&self) -> Arc<dyn AgentMarkers> {
+        agent_markers()
+    }
+
     fn hooked_shell_in(&self, root: &ProjectRoot) -> Option<Pid> {
         cli::hooked_shell_in(root)
     }
@@ -179,11 +185,27 @@ fn serve_mcp(launch: McpLaunch) -> Result<(), MusterError> {
         .edits(Arc::new(store))
         .notifier(Arc::new(RunningServiceNotifier::new(service)))
         .terminal_workspace(terminal_workspace())
+        .served(served_agent())
         .binary(Arc::new(this_binary))
         .build();
     let served = run_stdio(deps);
     child_group::end_all();
     Ok(served?)
+}
+
+/// The agent this MCP server serves, found as its hooks find theirs,
+/// marked beside the service socket; none when the agent cannot be
+/// identified.
+fn served_agent() -> Option<ServedAgent> {
+    let markers = agent_markers();
+    let agent = markers.agent_of(Pid::try_new(process::id()).ok()?)?;
+    Some(ServedAgent::builder().markers(markers).agent(agent).build())
+}
+
+/// The markers of every running agent, kept beside the service socket that
+/// the agent's server and its hooks both find.
+fn agent_markers() -> Arc<dyn AgentMarkers> {
+    Arc::new(AgentMarkerFiles::under(&socket_dir()))
 }
 
 /// What the database at `database` holds, opened read-only, creating and

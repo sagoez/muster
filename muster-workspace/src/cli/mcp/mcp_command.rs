@@ -29,9 +29,10 @@ pub enum McpCommand {
     /// Print this project's notes, todos and locks for an agent's session.
     ///
     /// muster's plugin runs this when a session starts, resumes, clears or
-    /// compacts. It prints a fenced, labelled block of at most a few
-    /// thousand bytes, and nothing outside a project or on any failure,
-    /// always exiting 0.
+    /// compacts. It names the agent from the session id its hook input on
+    /// stdin carries and says that name first. Then it prints a fenced,
+    /// labelled block of at most a few thousand bytes, a hint outside a
+    /// project and nothing on any failure, always exiting 0.
     #[command(name = CONTEXT_SUBCOMMAND)]
     Context,
     /// Answer an agent's PreToolUse hook, read on stdin.

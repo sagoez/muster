@@ -3,7 +3,7 @@ use std::{path::Path, sync::Arc};
 use muster_client::{OpenedState, ServiceAccess};
 use muster_domain::{
     config::ConfigError,
-    port::{LocalState, ShellRegistry, StateChangeNotifier, TerminalWorkspace},
+    port::{AgentMarkers, LocalState, ShellRegistry, StateChangeNotifier, TerminalWorkspace},
     value::{Pid, ProjectRoot},
 };
 use muster_os::no_state_dir::NoStateDir;
@@ -49,6 +49,10 @@ pub trait CliPorts: Sync {
     /// Returns [`NoStateDir`] when the platform offers no state directory to
     /// keep them in.
     fn shell_registry(&self) -> Result<Arc<dyn ShellRegistry>, NoStateDir>;
+
+    /// The markers of the agents MCP servers serve, through which an agent's
+    /// hooks name it and its server writes as that name.
+    fn agent_markers(&self) -> Arc<dyn AgentMarkers>;
 
     /// The hooked shell this process runs straight from: the shell its hook
     /// exported, when that is this process's direct parent and works in

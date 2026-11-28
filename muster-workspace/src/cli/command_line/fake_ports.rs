@@ -10,7 +10,7 @@ use muster_client::{
 };
 use muster_domain::{
     config::ConfigError,
-    port::{LocalState, ShellRegistry, StateChangeNotifier, TerminalWorkspace},
+    port::{AgentMarkers, LocalState, ShellRegistry, StateChangeNotifier, TerminalWorkspace},
     value::{Pid, ProjectRoot},
 };
 use muster_os::{no_state_dir::NoStateDir, private_dir::claimed_by};
@@ -19,6 +19,7 @@ use rustix::process::geteuid;
 use tempfile::TempDir;
 
 use crate::{
+    agents::{AgentMarkerFiles, ScratchMarkers},
     cli::{
         command_line::cli_ports::CliPorts,
         mcp::mcp_launch::McpLaunch,
@@ -34,15 +35,18 @@ use crate::{
 const STATE_DIR: &str = "muster";
 
 /// Ports over a scratch database, a [`FakeService`], a
-/// [`RecordingNotifier`] and shell files in a scratch state directory,
-/// serving nothing, run as this process's user or another, outside a
-/// terminal workspace or in a [`RecordingWorkspace`].
+/// [`RecordingNotifier`], shell files in a scratch state directory and
+/// agent markers in a scratch runtime directory, serving nothing, run as
+/// this process's user or another, outside a terminal workspace or in a
+/// [`RecordingWorkspace`].
 pub(crate) struct FakePorts {
     store: SqliteStore,
     service: Arc<FakeService>,
     notifier: Arc<RecordingNotifier>,
     /// The scratch folder standing for the state directory's parent.
     state_home: TempDir,
+    /// The agent markers, in a scratch runtime directory of their own.
+    markers: ScratchMarkers,
     /// The effective user the ports run as.
     user: u32,
     /// The terminal workspace the ports run in, if any.
@@ -69,6 +73,7 @@ impl FakePorts {
             service: Arc::new(service),
             notifier: Arc::new(RecordingNotifier::default()),
             state_home,
+            markers: ScratchMarkers::new(),
             user: geteuid().as_raw(),
             workspace: None,
             hooked: None,
@@ -149,6 +154,10 @@ impl CliPorts for FakePorts {
 
     fn shell_registry(&self) -> Result<Arc<dyn ShellRegistry>, NoStateDir> {
         Ok(Arc::new(ShellFiles::under(&self.state_dir())))
+    }
+
+    fn agent_markers(&self) -> Arc<dyn AgentMarkers> {
+        Arc::new(AgentMarkerFiles::clone(&self.markers))
     }
 
     fn hooked_shell_in(&self, root: &ProjectRoot) -> Option<Pid> {

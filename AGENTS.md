@@ -87,7 +87,7 @@ client; `muster-workspace` uses all twelve.
 | `muster-mcp` | the MCP server | tokio, rmcp and schemars stay inside it. |
 | `muster-web` | `muster view`: the floor model, the live hub and its pollers, its HTTP server, gate and token, routes, the embedded page | httparse and the embedded front end stay inside it. |
 | `muster-herdr` | `HerdrWorkspace` | An outside system's adapter that knows only a domain port; stands alone. |
-| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, notifier, metrics, listening ports | It ships. |
+| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, metrics, listening ports | It ships. |
 
 **Crate or module?** Default to a module. A new crate needs one of: its
 dependencies must stay out of the rest; it stands alone; it runs or ships on
@@ -118,8 +118,12 @@ What each part does:
   `StateChangeNotifier`) from the composition root, so a test injects fakes
   and never reaches the user's real database or socket. The CLI also takes
   the `ShellRegistry` port, for the shell records and notes its hidden
-  `__shell-report` command keeps. `muster mcp add|remove` is a passthrough
-  to the agent's own plugin commands, with no port between
+  `__shell-report` command keeps, and the `AgentMarkers` port, for the
+  marker each MCP server leaves for its agent (`agents/` beside the
+  service socket), through which
+  the agent's hooks name it from its session and read back the name its
+  server writes as (`cli/mcp/hook_agent.rs`). `muster mcp add|remove` is
+  a passthrough to the agent's own plugin commands, with no port between
   (`cli/mcp/registration`): they install or uninstall the plugin in
   `plugin/`, listed by the repository's own marketplace
   (`.claude-plugin/marketplace.json`, pinned to the `release` branch), which
@@ -127,10 +131,10 @@ What each part does:
   plugin brings the MCP server, the `muster` skill (`skills/muster`), a
   SessionStart hook running `muster mcp context`, which prints the
   project's notes, open todos and held locks and the other registered
-  projects, reading the database read-only and keeping no state between
-  runs (`cli/mcp/context`), and nothing on any failure, and a PreToolUse
+  projects, reading the database read-only and writing only the agent's
+  marker (`cli/mcp/context`), and nothing on any failure, and a PreToolUse
   hook running the hidden `muster mcp guard` (`cli/mcp/guard`), which
-  reads the same way and refuses edits and tree-changing git until the
+  reads and names the same way and refuses edits and tree-changing git until the
   agent holds an in-progress todo and, for git, the checkout's lock, and
   sends a fact about the work bound for Claude Code's own memory to a
   muster note, the memory every agent shares; both quote shared text
@@ -209,7 +213,9 @@ What each part does:
   renderer), `muster-herdr` (the `TerminalWorkspace` port over the herdr
   CLI, each call bounded and its child killed and reaped), and in
   `muster-workspace`: `exchange` (the export file), `detect` (stack
-  detection for `muster init`), notifier, metrics, listening ports.
+  detection for `muster init`), `agents` (`AgentMarkerFiles` behind
+  `AgentMarkers`: one marker per running agent in `agents/` of the
+  runtime folder), notifier, metrics, listening ports.
 - **`muster-workspace/src/main.rs`** - the composition root. The only place
   that knows every concrete adapter; it constructs them, wires them to
   ports, and runs. It hands the CLI its ports through `CliPorts`, builds the
@@ -245,11 +251,11 @@ muster-domain/src/
   lib.rs, constants.rs   # the domain's modules; crate-wide named constants (app identity, ...)
   process/             # Process, ProcessState, ProcessIcon; policy/ (restart, stop), ready_check/ (readiness checks, log patterns)
   config/              # definition/ (Stack, ProcessSpec), edit/ (ProcessDraft, ProcessChange, StackEdit), import/, ports/, settings/ (setting keys), stored/
-  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions)
+  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), testing.rs (`testing`: FakeAgentMarkers)
   occupancy/           # which shell is in which project: Occupancy; shells/ (ShellRecord), projects/
   pty/                 # SpawnRequest, PtySize, process output and exit outcomes
   terminal_workspace/  # SplitDirection, PaneFocus, PaneCommand, PaneRequest, OpenedPane, PaneLeft, WorkspaceProbe, WorkspaceError, ...: what a pane beside the caller needs
-  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, ...), sampling/, user/ (Notifier, TerminalWorkspace)
+  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace)
   text/                # ValueList, ListForm, Mark: values listed in a sentence, never joined by hand
   value/               # validated newtypes: naming/ (ProcessName, ...), definition/ (EnvName, ...), terminal/, log/, time/, ids/ (ProjectRoot, Pid, ...)
   project.rs, settings.rs, color_scheme.rs, notification.rs
@@ -275,7 +281,7 @@ muster-service/src/    # the per-user service
   supervisor/          # one supervisor per loaded project: adopt/, launch/, run/, stack/, wait/, log_read/, screen/, usage/, testing/
   holder_client/       # the service's side of its holders: connection/, launch/, pool/
 muster-client/src/     # what both drivers share: connect/ (ServiceAccess, the client), startup/, lifecycle/ (process use cases), wait/, logs/, project/ (resolving -p, and the command words a pasted command names a project and a process with), OpenedState (what opening the state read-only found), and each feature's views
-muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/, result/, and one folder per tool family (process/, stack/, coordination/, config/, open/)
+muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/ (who a connection writes as, and the agent it serves), result/, and one folder per tool family (process/, stack/, coordination/, config/, open/)
 muster-web/
   src/                 # driving: `muster view`; ViewDeps, ViewServer, RunningView, ManifestReader and the browser launch at the top
     http/              # access/ (the gate, its token and one-time code), connection/ (the server, request heads), reply/ (whole and streamed answers, StreamOut, the SSE frames, statuses, and the test clients' reply_head)
@@ -290,11 +296,12 @@ muster-workspace/
     main.rs            # composition root: CliPorts, the MCP server, the view, service and holder entry points
     lib.rs             # the library the binary and integration tests link
     error.rs           # MusterError (transparent aggregate of every crate's errors)
-    cli/               # driving: dispatch.rs routes each command to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, the call judged against the database, Claude Code's memory files and the refusals at the top; quoted.rs, the quoting both share), view/, ...)
+    cli/               # driving: dispatch.rs routes each command to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; session_start/, the input it reads; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, the call judged against the database, Claude Code's memory files and the refusals at the top; quoted.rs, the quoting both share; hook_agent.rs, who a hook works for; hook_session.rs, the session id every hook is handed), view/, ...)
     exchange/          # the `muster export` / `muster import` file
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
+    agents/            # AgentMarkers via one marker file per running agent, naming it
     detect/            # stack detection for `muster init`
-    listening.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs
+    listening.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs, sleeper.rs (cfg(test): the child every process test watches)
   tests/
     exec/              # one integration test crate running the built binary
       main.rs          # declares the suites and their fixtures
@@ -352,7 +359,7 @@ Chosen libraries (extend deliberately, same rules apply):
 | State: projects, stacks, settings, coordination, the edit log | `rusqlite` |
 | Export file and wire (de)serialize | `serde` + `serde_yaml_ng`, `serde_json` |
 | Durations | `humantime` + `humantime-serde` |
-| Atomic file writes | `atomic-write-file` |
+| Atomic file writes | `atomic-write-file`; agent markers, which need no fsync, through `tempfile` |
 | Errors | `thiserror` |
 | Builders / getters | `typed-builder` + `getset` |
 | Enum ergonomics | `strum` |
@@ -734,7 +741,8 @@ pub use state::*;
   enables `testing` only from its dev-dependencies. A fake is shared, not
   copied: one `ChannelSink` and one `ThreadLauncher` with its `Holders` and
   one holder `Harness` (`muster-holder`), one `FakeService`
-  (`muster-client`), one raw HTTP client with its `HttpReply`
+  (`muster-client`), one `FakeAgentMarkers` (`muster-domain`'s
+  `coordination/testing.rs`), one raw HTTP client with its `HttpReply`
   (`muster-web/src/http/reply/http_reply.rs`) and one event-stream reader,
   `EventReader` (`muster-web/src/http/reply/event_reader.rs`), which share
   the request they send and the head they parse (`reply_head.rs`), one `wait_until`

@@ -12,9 +12,9 @@ use muster_domain::{
         Claim, EntryPosition, KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS, KvKey, KvKeyError, KvValue,
         LOCK_NOTE_MAX_CHARS, LOCK_TTL_MAX, LockAttempt, LockName, LockNote, LockTtl,
         NOTE_BODY_MAX_CHARS, NOTE_KEY_MAX_CHARS, NewTodoTitle, NewTodoTitleError, NoteBody,
-        ScratchpadKey, ScratchpadKeyError, TODO_DEPS_MAX, TODO_ID_MAX_CHARS, TODO_LEASE_MAX,
-        TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeps, TodoId, TodoIdError, TodoLease,
-        TodoStatus, TodoUpdate, claimable, lock_name_form,
+        OWNER_ME, ScratchpadKey, ScratchpadKeyError, TODO_DEPS_MAX, TODO_ID_MAX_CHARS,
+        TODO_LEASE_MAX, TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeps, TodoId, TodoIdError,
+        TodoLease, TodoStatus, TodoUpdate, claimable, lock_name_form,
     },
     port::CoordinationStore,
     text::{ListForm, ValueList},
@@ -57,8 +57,6 @@ use crate::{
 
 /// Pause between attempts at a lock someone else holds.
 const LOCK_RETRY: Duration = Duration::from_millis(250);
-/// What `owner` takes to mean the calling agent.
-const OWNER_ME: &str = "me";
 /// The form a `todo_list`, `note_read` or `kv_read` cursor is written in.
 const KEY_CURSOR_FORM: &str = "the cursor an earlier page returned";
 /// The form a bounded list is written in, followed by its maximum.
@@ -269,7 +267,7 @@ impl MusterMcp {
     pub(super) async fn todo_list(&self, Parameters(arg): Parameters<TodoListArg>) -> ToolResult {
         let status = arg.status().as_deref().map(todo_status).transpose()?;
         let after = arg.cursor().as_deref().map(entry_cursor).transpose()?;
-        let me = self.identity.author().clone();
+        let me = self.identity.author();
         let owner = arg.owner().clone().map(|owner| {
             if owner.trim() == OWNER_ME {
                 me.label().to_string()
@@ -318,7 +316,7 @@ impl MusterMcp {
     pub(super) async fn todo_add(&self, Parameters(arg): Parameters<TodoAddArg>) -> ToolResult {
         let title = todo_title(arg.title())?;
         let deps = todo_deps(arg.deps().as_deref().unwrap_or_default())?;
-        let me = self.identity.author().clone();
+        let me = self.identity.author();
         let created = self
             .blocking(move |store| {
                 let project = store.project(arg.project().as_deref())?;
@@ -341,7 +339,7 @@ impl MusterMcp {
     pub(super) async fn todo_claim(&self, Parameters(arg): Parameters<TodoClaimArg>) -> ToolResult {
         let id = arg.id().as_deref().map(todo_id).transpose()?;
         let lease = todo_lease(arg.lease_s())?;
-        let me = self.identity.author().clone();
+        let me = self.identity.author();
         let claim = self
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
@@ -389,7 +387,7 @@ impl MusterMcp {
             .title(title)
             .force(arg.force().unwrap_or(false))
             .build();
-        let me = self.identity.author().clone();
+        let me = self.identity.author();
         let updated = self
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
@@ -534,7 +532,7 @@ impl MusterMcp {
     pub(super) async fn note_write(&self, Parameters(arg): Parameters<NoteWriteArg>) -> ToolResult {
         let key = note_key(arg.key())?;
         let body = note_body(arg.body())?;
-        let me = self.identity.author().clone();
+        let me = self.identity.author();
         let saved = key.to_string();
         self.blocking(move |deps| {
             let project = deps.project(arg.project().as_deref())?;
@@ -629,7 +627,7 @@ impl MusterMcp {
     pub(super) async fn kv_write(&self, Parameters(arg): Parameters<KvWriteArg>) -> ToolResult {
         let key = kv_key(arg.key())?;
         let value = kv_value(arg.value())?;
-        let me = self.identity.author().clone();
+        let me = self.identity.author();
         let saved = key.to_string();
         self.blocking(move |deps| {
             let project = deps.project(arg.project().as_deref())?;

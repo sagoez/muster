@@ -12,7 +12,11 @@ use muster_domain::{
 };
 use typed_builder::TypedBuilder;
 
-use crate::{caller::scope::Scope, result::tool_error::ToolError, runtime::ToolName};
+use crate::{
+    caller::{scope::Scope, served_agent::ServedAgent},
+    result::tool_error::ToolError,
+    runtime::ToolName,
+};
 
 /// What the MCP server works with: where it resolves projects from, the
 /// identity it was given, the service it drives, the stores and notifier
@@ -41,6 +45,9 @@ pub struct McpDeps {
     notifier: Arc<dyn StateChangeNotifier + Send + Sync>,
     /// The terminal workspace the agent's own pane is in, if any.
     terminal_workspace: Option<Arc<dyn TerminalWorkspace>>,
+    /// The running agent this server serves, whose hooks name it; none when
+    /// it cannot be identified.
+    served: Option<ServedAgent>,
     /// Reads the muster binary a pane runs to attach, at each open, so one
     /// replaced since the server started is never handed to a pane.
     binary: Arc<dyn Fn() -> PathBuf + Send + Sync>,

@@ -123,6 +123,14 @@ const CUT_LEAD: &str = "  [muster cut";
 /// Follows the bytes cut from a body.
 const CUT_TAIL: &str = "more bytes; note_read has the whole note]";
 
+/// `lines`, each ended as the context's lines are, as one text to print.
+pub fn printed_lines(lines: &[String]) -> String {
+    lines
+        .iter()
+        .flat_map(|line| [line.as_str(), LINE_BREAK])
+        .collect()
+}
+
 /// The context of `project` at `now`, at most [`CONTEXT_MAX_BYTES`]:
 /// muster's label, then a block fenced by tags carrying `fence`, a value
 /// fresh for each run so no stored text can name the closing tag, holding

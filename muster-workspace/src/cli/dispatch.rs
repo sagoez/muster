@@ -8,9 +8,9 @@ use std::{
     error::Error,
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
-    process::exit,
+    process::{exit, id as own_pid},
     thread,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use anstream::{AutoStream, ColorChoice};
@@ -32,7 +32,8 @@ use muster_domain::{
     process::ProcessState,
     project::Project,
     value::{
-        DetachKey, LocalPort, PositiveDuration, ProcessName, ProcessRef, ProjectName, ProjectRoot,
+        DetachKey, LocalPort, Pid, PositiveDuration, ProcessName, ProcessRef, ProjectName,
+        ProjectRoot,
     },
 };
 use muster_os::{
@@ -85,16 +86,19 @@ use super::{
     },
     mcp::{
         context::{
+            agent_line::AgentLine,
             fence::Fence,
-            session_context::{CONTEXT_DEADLINE, NOT_A_PROJECT, session_context},
+            session_context::{CONTEXT_DEADLINE, NOT_A_PROJECT, printed_lines, session_context},
         },
         guard::{
             hook_answer::{GUARD_DEADLINE, GUARD_INPUT_MAX_BYTES, HookAnswer},
             memory_file::{CLAUDE_CONFIG_DIR_ENV, claude_dir},
         },
+        hook_agent::{HookAgent, SESSION_MARKER_WAIT},
         mcp_command::McpCommand,
         mcp_launch::McpLaunch,
         registration::{mcp_register::register, plugin_change::PluginChange},
+        session_start::session_start_input::{SESSION_INPUT_WAIT, SessionStartInput},
     },
     pane::{open::open_here, open_args::OpenArgs},
     present::{
@@ -1683,51 +1687,96 @@ fn pass_through(outcome: Result<Option<i32>, CliError>) {
     }
 }
 
-/// `muster mcp context`: prints the session context of the project
-/// `--project`, `MUSTER_PROJECT` or the current folder names, rendered whole
-/// and written in one `write_all`, read from the state opened read-only.
-/// In a folder no project contains that `muster projects add` would register,
-/// it prints [`NOT_A_PROJECT`]. It prints nothing in a folder registration
-/// refuses, without a current database, or on any other failure, and a
-/// watchdog ends it, exiting with success, at [`CONTEXT_DEADLINE`]; a thread
-/// stuck in uninterruptible I/O is bounded only by the hook's own time
-/// limit. The fence is fresh for each run.
+/// How many times the context's input and marker waits its deadline holds:
+/// as much again covers the marker's lock wait, a poll's overshoot and
+/// reading the state.
+const CONTEXT_HEADROOM_FACTOR: u128 = 2;
+
+/// The context's waits for its input and its agent's marker, with their
+/// headroom, fit its deadline, so the watchdog never ends a healthy run.
+const _: () = assert!(
+    CONTEXT_HEADROOM_FACTOR * (SESSION_INPUT_WAIT.as_millis() + SESSION_MARKER_WAIT.as_millis())
+        <= CONTEXT_DEADLINE.as_millis()
+);
+
+/// `muster mcp context`: names the agent from the session id its
+/// SessionStart hook input carries, read from stdin when that is no
+/// terminal, and prints the line saying the name muster knows it by, then
+/// the session context of the project `--project`, `MUSTER_PROJECT` or the
+/// current folder names, rendered whole, all in one `write_all`, the state
+/// read-only. In a folder no project contains that `muster projects add`
+/// would register, the context is [`NOT_A_PROJECT`]. It prints no context in
+/// a folder registration refuses, without a current database, or on any
+/// other failure, and no name for an agent none is found for. A watchdog
+/// ends it, exiting with success, at [`CONTEXT_DEADLINE`]; a thread stuck
+/// in uninterruptible I/O is bounded only by the hook's own time limit. The
+/// fence is fresh for each run.
 fn print_session_context(invocation: &Invocation<'_>) {
     thread::spawn(|| {
         thread::sleep(CONTEXT_DEADLINE);
         exit(CliExit::Success.code());
     });
-    let context = invocation
+    let printed: Vec<String> = session_agent(invocation)
+        .as_ref()
+        .map(AgentLine::naming)
+        .into_iter()
+        .chain(project_context(invocation))
+        .collect();
+    if !printed.is_empty() {
+        let _ = io::stdout()
+            .lock()
+            .write_all(printed_lines(&printed).as_bytes());
+    }
+}
+
+/// The agent a session start names from its hook input on stdin, when it
+/// has no name yet, waiting for the agent's server to mark it only while
+/// that server may still be starting; none without a marked agent, as no
+/// other name is sure to be the one its server writes as.
+fn session_agent(invocation: &Invocation<'_>) -> Option<AgentId> {
+    let input = SessionStartInput::from_stdin(SESSION_INPUT_WAIT);
+    let markers = invocation.ports().agent_markers();
+    let hook = Pid::try_new(own_pid()).ok()?;
+    HookAgent::builder()
+        .markers(markers.as_ref())
+        .env(&|key| env::var(key).ok())
+        .session(input.as_ref().and_then(SessionStartInput::session))
+        .hook(hook)
+        .wait(input.as_ref().map_or(Duration::ZERO, |input| {
+            input.marker_wait(SESSION_MARKER_WAIT)
+        }))
+        .build()
+        .resolve_marked()
+}
+
+/// The session context of the project the invocation names, or
+/// [`NOT_A_PROJECT`] in a folder `muster projects add` would register;
+/// none in a folder registration refuses, without a current database, or
+/// on any other failure.
+fn project_context(invocation: &Invocation<'_>) -> Option<String> {
+    let store = invocation
         .ports()
         .existing_state()
         .ok()
-        .and_then(OpenedState::current)
-        .and_then(|store| match invocation.project(store.as_ref()) {
-            Ok(project) => {
-                session_context(store.as_ref(), &project, epoch_now(), &Fence::fresh()).ok()
-            },
-            Err(CliError::NotAProject { .. }) => invocation
-                .target(store.as_ref())
-                .ok()?
-                .registrable_alone(home_dir().as_deref(), store.as_ref())
-                .ok()
-                .map(|_| NOT_A_PROJECT.to_owned()),
-            Err(_) => None,
-        });
-    if let Some(context) = context {
-        let _ = io::stdout()
-            .lock()
-            .write_all(format!("{context}\n").as_bytes());
+        .and_then(OpenedState::current)?;
+    match invocation.project(store.as_ref()) {
+        Ok(project) => session_context(store.as_ref(), &project, epoch_now(), &Fence::fresh()).ok(),
+        Err(CliError::NotAProject { .. }) => invocation
+            .target(store.as_ref())
+            .ok()?
+            .registrable_alone(home_dir().as_deref(), store.as_ref())
+            .ok()
+            .map(|_| NOT_A_PROJECT.to_owned()),
+        Err(_) => None,
     }
 }
 
 /// `muster mcp guard`: answers the agent's PreToolUse hook read on stdin,
-/// as the agent its environment names the way the MCP server's id is found
-/// without `--as`, and prints the answer, if any, in one `write_all`. It
-/// reads its input first, so the agent never writes into a closed pipe, and
-/// prints nothing for an agent that would get a random session id, which no
-/// hook can match; a watchdog ends it, exiting with success and so letting
-/// the call run, at [`GUARD_DEADLINE`].
+/// as the agent its MCP server writes as, and prints the answer, if any, in
+/// one `write_all`. It reads its input first, so the agent never writes
+/// into a closed pipe, and prints nothing for an agent no name is found
+/// for; a watchdog ends it, exiting with success and so letting the call
+/// run, at [`GUARD_DEADLINE`].
 fn print_guard_answer(invocation: &Invocation<'_>) {
     thread::spawn(|| {
         thread::sleep(GUARD_DEADLINE);
@@ -1742,7 +1791,7 @@ fn print_guard_answer(invocation: &Invocation<'_>) {
     {
         return;
     }
-    let Some(me) = AgentId::named(None, &|key| env::var(key).ok()) else {
+    let Ok(hook) = Pid::try_new(own_pid()) else {
         return;
     };
     let env_root = env_project(env::var_os(MUSTER_PROJECT_ENV).map(PathBuf::from));
@@ -1753,7 +1802,8 @@ fn print_guard_answer(invocation: &Invocation<'_>) {
     );
     let answer = HookAnswer::builder()
         .ports(invocation.ports())
-        .me(&me)
+        .env(&|key| env::var(key).ok())
+        .hook(hook)
         .env_project(env_root.as_deref())
         .home(home.as_deref())
         .claude_dir(claude.as_deref())

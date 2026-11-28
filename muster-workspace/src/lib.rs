@@ -7,6 +7,7 @@
 //! infrastructure into the domain's ports. The binary in `main.rs` is a thin
 //! composition root over this library.
 
+pub mod agents;
 pub mod cli;
 pub mod detect;
 pub mod error;
@@ -18,3 +19,5 @@ pub mod notifier;
 pub mod port_occupants;
 pub mod process_tree;
 pub mod shell;
+#[cfg(test)]
+pub(crate) mod sleeper;

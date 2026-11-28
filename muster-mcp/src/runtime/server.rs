@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{env, path::Path, sync::Arc, time::Duration};
 
 use muster_client::{ServiceClient, process};
 use muster_domain::{
@@ -85,15 +85,20 @@ pub fn connection_config(executable: &Path) -> String {
 }
 
 /// Serves `deps` as an MCP server over stdio, blocking until the client
-/// disconnects, then releases the locks this connection took; a crash
-/// leaves them to lapse. Intended to run as a child process an agent spawns,
-/// so the OS process boundary is the trust boundary.
+/// disconnects. The agent it serves is marked first, so the agent's hooks
+/// can name it; the marker lasts as long as the agent, and is pruned once
+/// it is gone. The locks this connection took are released at the end,
+/// and a crash leaves them to lapse. Intended to run as a child process an
+/// agent spawns, so the OS process boundary is the trust boundary.
 ///
 /// # Errors
 /// Returns [`McpError`] if the server cannot be initialized or stops abnormally.
 pub(super) async fn serve_stdio(deps: McpDeps) -> Result<(), McpError> {
     let server = MusterMcp::new(deps.clone());
     let identity = server.identity.clone();
+    if let Some(served) = identity.served() {
+        served.serve(identity.named());
+    }
     let service = server
         .serve(stdio())
         .await
@@ -130,7 +135,11 @@ pub struct MusterMcp {
 impl MusterMcp {
     /// Builds the server over `deps`.
     pub fn new(deps: McpDeps) -> Self {
-        let identity = Arc::new(Identity::new(deps.agent().clone()));
+        let identity = Arc::new(Identity::new(
+            deps.agent().as_deref(),
+            &|key| env::var(key).ok(),
+            deps.served().clone(),
+        ));
         Self {
             deps,
             identity,

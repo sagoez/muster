@@ -57,7 +57,7 @@ impl MusterMcp {
         &self,
         Parameters(arg): Parameters<ProjectRegisterArg>,
     ) -> ToolResult {
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let (project, newly) = self
             .blocking(move |deps| {
                 let target = deps

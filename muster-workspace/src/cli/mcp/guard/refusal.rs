@@ -3,11 +3,13 @@
 //! Claude Code's memory, the project whose notes should hold it.
 
 use muster_domain::{
+    constants::{APP_NAME, MCP_SUBCOMMAND},
     coordination::{
-        AgentId, Author, ClaimState, LOCK_NOTE_MAX_CHARS, LOCK_TTL_MAX, Lock, TODO_LEASE_MAX, Todo,
-        TodoStatus,
+        AgentId, Author, ClaimState, HERDR_PANE_ENV, LOCK_NOTE_MAX_CHARS, LOCK_TTL_MAX, Lock,
+        MUSTER_AGENT_ENV, TODO_LEASE_MAX, Todo, TodoStatus,
     },
     project::Project,
+    text::{ListForm, Mark, ValueList},
     value::EpochSeconds,
 };
 use muster_mcp::ToolName;
@@ -32,17 +34,18 @@ const DENY_TAIL: &str = "A person who wants this done anyway can run it themselv
 /// hook sees.
 const OTHER_ID_LEAD: &str = "If you already hold the todo asked for and are still refused, this \
     hook sees you as";
-/// Says the server writes under another id, before its flag naming one.
-const OTHER_ID_CAUSE: &str = "while muster's MCP server writes under another id, as one started \
-    with";
-/// Says what the user changes, before the flag again.
-const OTHER_ID_FIX: &str = "does. Stop and ask the user to start that server without";
-/// Between dropping the flag and setting it to the hook's id.
-const OTHER_ID_OR: &str = "or with";
-/// Closes the way out.
-const OTHER_ID_TAIL: &str = "and to restart the session.";
-/// The MCP server's flag naming the agent.
+/// Says why the server may write under another id, before the names it
+/// may be given of its own.
+const OTHER_ID_CAUSE: &str = "while muster's MCP server writes under another id: one run \
+    through a wrapper rather than straight from the agent, a second muster server, one given";
+/// The MCP server's flag naming the agent it writes as.
 const AS_FLAG: &str = "--as";
+/// Ends the causes and says what the user changes.
+const OTHER_ID_TAIL: &str = "after the agent was named, or one whose first call could not mark \
+    the agent. Stop and ask the user to make";
+/// Follows the command the agent's MCP server should run.
+const OTHER_ID_RESTART: &str = "the agent's one muster MCP server, run straight from it, and to \
+    restart the session.";
 /// Separates the sentences of a refusal.
 const SENTENCE_BREAK: &str = " ";
 /// Says no todo of this agent's is in progress, before the project's name.
@@ -151,9 +154,13 @@ pub fn refusal(
         .collect();
     if !fixes.is_empty() {
         let id = bounded(me.as_ref(), ID_MAX_BYTES);
+        let command = Mark::Code.around(format!("{APP_NAME} {MCP_SUBCOMMAND}"));
+        let namers = ValueList::of_values([AS_FLAG, MUSTER_AGENT_ENV, HERDR_PANE_ENV])
+            .marked(Mark::Code)
+            .written(ListForm::Either);
         fixes.push(format!(
-            "{OTHER_ID_LEAD} {id} {OTHER_ID_CAUSE} {AS_FLAG} {OTHER_ID_FIX} {AS_FLAG}, \
-             {OTHER_ID_OR} {AS_FLAG} {id}, {OTHER_ID_TAIL}"
+            "{OTHER_ID_LEAD} {id} {OTHER_ID_CAUSE} {namers} {OTHER_ID_TAIL} {command} \
+             {OTHER_ID_RESTART}"
         ));
     }
     fixes.extend(
@@ -424,7 +431,7 @@ mod tests {
             format!("todo_add(project=\"{SHOP}\", title="),
             "the muster project \"shop\"".to_owned(),
             format!("this hook sees you as \"{ME}\""),
-            format!("without --as, or with --as \"{ME}\", and to restart the session"),
+            "make `muster mcp` the agent's one muster MCP server".to_owned(),
         ] {
             assert!(reason.contains(&expected), "{expected}: {reason}");
         }

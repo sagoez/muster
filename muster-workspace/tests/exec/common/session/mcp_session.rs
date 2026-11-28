@@ -39,8 +39,26 @@ impl McpSession {
         project: &Path,
         place: impl FnOnce(&mut Command),
     ) -> Self {
-        let mut command =
+        let command =
             scratch.command(&["-p", project.to_str().unwrap(), "mcp", "--as", "test-agent"]);
+        Self::launch(scratch, command, place)
+    }
+
+    /// Starts `muster mcp` for `project` over `scratch` with no name of its
+    /// own, so it takes the one its agent, this test process, is given,
+    /// and initializes it.
+    pub fn start_unnamed(scratch: &mut Scratch, project: &Path) -> Self {
+        let command = scratch.command(&["-p", project.to_str().unwrap(), "mcp"]);
+        Self::launch(scratch, command, |_| {})
+    }
+
+    /// Runs `command`, first changed by `place`, as the server and
+    /// initializes it.
+    fn launch(
+        scratch: &mut Scratch,
+        mut command: Command,
+        place: impl FnOnce(&mut Command),
+    ) -> Self {
         place(&mut command);
         let mut child = command
             .stdin(Stdio::piped())
@@ -174,6 +192,19 @@ impl McpSession {
         let response = self.call(name, arguments);
         assert!(response["error"].is_null(), "{name} failed: {response}");
         response["result"].clone()
+    }
+
+    /// Adds a todo titled `title` and claims it, failing unless the claim
+    /// holds; the todo's id.
+    pub fn claimed_todo(&mut self, title: &str) -> String {
+        let added = self.result("todo_add", serde_json::json!({ "title": title }));
+        let id = added["structuredContent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let claimed = self.result("todo_claim", serde_json::json!({ "id": id }));
+        assert_eq!(claimed["isError"], false, "{claimed}");
+        id
     }
 
     /// The text of the first content block of the tool call's result.

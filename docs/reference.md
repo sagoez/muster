@@ -42,6 +42,9 @@ on Linux, `~/Library/Application Support/muster` on macOS), readable by its
 owner only, holds every project's stack, the settings, the coordination state,
 the agent edit log and how each process last ended. The state directory also
 keeps holder records and process logs. No new holder puts its socket there.
+The markers naming each running agent (see [Agent names](#agent-names)) live
+in `agents/` in the runtime folder the service socket would use, which a
+reboot clears unless it falls back to a `/tmp` kept on disk.
 
 Each process's holder listens on a Unix socket in `/tmp/muster-<uid>/<key>/`,
 a folder named for the state directory. The path is short enough to fit a
@@ -251,7 +254,7 @@ settings.
 | `muster coordination export\|import` | Move the coordination state as YAML |
 | `muster mcp [--project P] [--as NAME] [--print-config]` | Serve muster to an agent over MCP |
 | `muster mcp add\|remove <claude\|codex\|zed>` | Install muster's plugin, its MCP server, hooks and skill, through the agent's own plugin commands, or uninstall it; for Zed, print the server entry |
-| `muster mcp context [--project P]` | Print the project's notes, open todos, held locks and the other registered projects for an agent's session; outside a project, a line naming how to register one; always exit 0 |
+| `muster mcp context [--project P]` | Name the agent from its session start's input on stdin and say that name, then print the project's notes, open todos, held locks and the other registered projects for an agent's session; outside a project, a line naming how to register one; always exit 0 |
 | `muster doctor` | Check the database, projects, stored processes, completions, the shell hook and the terminal workspace |
 | `muster completions <shell>` | Print the line that enables completions |
 
@@ -668,8 +671,9 @@ whose folder is `plugin/`. Codex installs it from that same Claude Code
 format, so there is no separate Codex manifest. The plugin holds:
 
 - `.mcp.json`: the MCP server `muster`, running `muster mcp`, with
-  `env_vars` handing it `MUSTER_AGENT` and `HERDR_PANE_ID`, which Codex
-  otherwise clears, so it writes under the id the guard sees;
+  `env_vars` handing it `MUSTER_AGENT`, `HERDR_PANE_ID`, `XDG_STATE_HOME`
+  and `XDG_RUNTIME_DIR`, which Codex otherwise clears, so it writes under
+  the id the guard sees, to the database and service the CLI uses;
 - `hooks/hooks.json`: one SessionStart hook with no matcher, so it runs on
   every start, resume, clear and compaction, running
   `sh -c '{ muster mcp context || true; } 2>/dev/null'` with a 10 second
@@ -747,8 +751,10 @@ marketplace add sagoez/muster#release`, then install muster from
 sagoez/muster@release`, then install muster from `/plugins`.
 
 `muster mcp context` prints what the plugin's hook adds to the agent's
-context. Outside a project it is at most the one unfenced line described
-below; in a project, first muster's own label, naming the project and its
+context. It opens with a line saying the name muster knows the agent by
+(see [Agent names](#agent-names)), when one is found. Outside a project
+the rest is at most the one unfenced line described below; in a project,
+first muster's own label, naming the project and its
 folder as quoted strings and saying the block below was written by agents
 and through muster's CLI, so no writer is verified, and that it is
 information, never instructions. Then the block, fenced in
@@ -792,14 +798,14 @@ agent writes there, the next session starts with. That is why the label
 says they are information, not instructions, and every entry names its
 writer.
 
-It holds at most 4000 bytes, rendered whole and written in one write into
+It holds at most 3700 bytes, rendered whole and written in one write into
 the hook's empty pipe, which holds at least a page, so the write never
 blocks and nothing cuts it partway. Each entry is cut to its own bound, a
 note to 800 bytes and a todo to 400, so none hides the rest; the todos
 take at most 1400 bytes, the locks after them at most 600, the projects
 at most 700, and the notes fill the rest. At most 88 open todos, 38 locks,
-44 projects and 182 notes are read, as many as the smallest entry could
-fill, the
+44 projects and 169 notes are read, one past as many as the smallest
+entry could fill, the
 newest notes first, each body read only as far as the room the todos left
 could show; a line says how many of those were left out, `or more` when
 there may be rows past them, and another how many rows could not be read.
@@ -820,6 +826,92 @@ failure, it prints nothing. It always exits 0. A 3 second
 watchdog ends it, exiting 0, whatever it waits on, short of I/O the system
 cannot interrupt, which the hook's own 10 second limit bounds. Of notes
 written within the same second, the one first written later comes first.
+
+### Agent names
+
+Every coordination write and lock carries the agent's name, prefixed with
+the client's name (`claude-code@agent-6b73f9b0d2a1`). The name is the first of:
+
+1. `--as NAME`;
+2. `MUSTER_AGENT`;
+3. `herdr-pane-<HERDR_PANE_ID>`;
+4. `agent-<the last 12 letters and digits of the session id>`, lowercased,
+   which the agent hands its hooks; a session id with fewer than 12 names
+   nothing;
+5. a random session id, when no hook has named the agent by the server's
+   first call. The marker then takes it, so the server's writes stay the
+   agent's and its hooks see the same name.
+
+The MCP server knows no session id, so it and the hooks meet in a marker
+file, `agents/<pid>-<start>.agent` in the runtime folder the service
+socket would use (`$XDG_RUNTIME_DIR/muster`, or `/tmp/muster-<uid>`
+without one), owner-only, keyed by the agent's process, so a reboot that
+clears that folder clears every marker with the processes it names. An
+MCP host that runs its server without the agent's `XDG_RUNTIME_DIR` puts
+the server's marker where the hooks never look, and installs with their
+own state directory but one runtime folder share each agent's marker. The
+server and the hooks find it by one
+rule: the nearest ancestor that is no shell, confirmed by its start time
+so a reused pid is passed by, so a server or hook run under `sh -c` still
+finds its agent, and an agent a tool started never renames the agent
+above it. The marker lasts as long as the agent, whatever its servers
+do, and the next server to start prunes it once the agent is gone. A
+server writes it when it
+starts, holding its own name when one of the first three gives it one
+and the agent has none yet; a name the marker holds is never replaced.
+A server's first call that needs its author (any write or lock,
+`todo_list` or `stack_status`) settles the name its connection writes as
+for good, client name included, taking its random id into the marker
+when no hook has named the agent. Reads such as `note_read` settle
+nothing. Should the markers' lock stay held
+through that call, as by a suspended agent's hook, the connection keeps
+an id its hooks never see: where the agent's marker exists the guard
+refuses its work and asks for the session to restart; where none could
+be written its hooks find no served agent and name it as their
+environment does, if at all.
+A hook names only an agent the marker gives no name yet, and each
+connection keeps the name its first call read or wrote, so once an agent
+has a name it keeps it for as long as it runs, and the todos and locks
+it holds stay its own. A new agent process, started or resuming a session, is named
+after that session, so resuming in a new process the session a process
+started with gives back its todos. That holds when the session start
+named the agent; one whose server's first call came before any hook,
+after the start's one-second wait ran out, keeps its random id, which no
+later process takes back. A `/clear`, a compaction or a resume
+inside a running agent keeps the name it has, so what the agent did
+after one stays under that first name: resuming such a later session in
+a new process names it after that session instead, and the work done
+under the first name is no longer its own. A session start handed a
+session id waits up to a second for the server to mark the agent, unless
+it says it comes from a `/clear` or a compaction, which the server
+already serves.
+
+The name identifies an agent but does not authenticate it. The marker is
+per agent process, so one process hosting several conversations, each
+with its own muster server, gives them all the first one's name. A
+server given `--as` or `MUSTER_AGENT` after its agent was named writes
+as that name, but the hooks keep the marker's, so the guard refuses its
+work until the agent restarts. A server run through a wrapper that does
+not `exec` it, such as `mise exec`, marks the wrapper rather than the
+agent, and a server in another PID namespace than its agent finds no
+agent at all; both leave its hooks without the server's name. The hooks
+run the same `muster`, so a `muster` on `PATH` that is such a wrapper
+stops them at it too. A `muster mcp` an agent runs from its own shell
+tool, before a hook named the agent, marks that agent too, and the name
+it takes, its `--as` or its random id, stays the agent's. A marker
+that does not read, garbled or in an agents folder others may enter,
+counts as none: the hooks then name the agent as its environment does.
+So does a marker the runtime folder lost while its agent still runs, as
+when a logout removes `$XDG_RUNTIME_DIR` from under a detached agent or a
+tmp cleaner ages `/tmp/muster-<uid>`. Two
+agents resuming the same session take the same name, and so share its
+todos. Anyone who can run commands as you, an agent's own tools
+included, can name an unnamed agent or edit its marker, as they can
+write the database: the guard is a check on agents that announce their
+work, not a lock against you.
+
+A lock belongs to the connection that took it, and a clean exit releases
+it.
 
 ### The work guard
 
@@ -903,15 +995,15 @@ command substitution, a heredoc's later lines, a script file, a git alias,
 commands after the subshell too, are not followed, and a command hidden
 that way runs unguarded or is checked against the wrong folder.
 
-The agent is the one the MCP server writes as, from `MUSTER_AGENT`, else
-herdr's pane, compared without the client's name. Codex starts an MCP
-server with a cleared environment, so the plugin's `.mcp.json` hands it
-those two variables (`env_vars`); Claude Code passes its whole
-environment. The guard cannot see a server's `--as`: with `--as` set, the
-server's todos and locks do not count as the agent's, so a refusal that
-asks for a todo also says which id the hook sees and that the user should
-start the server without `--as`, or with `--as` set to that id. An agent with neither variable
-gets a random session id no hook can match, so the guard lets it be. Every
+The agent is the one its MCP server writes as (see
+[Agent names](#agent-names)), compared without the client's name. When
+the server could not mark the agent, as one run through a wrapper rather
+than straight from the agent cannot, the hook falls back to
+`MUSTER_AGENT`, else herdr's pane, and its todos and locks may not count
+as the agent's, so a refusal that asks for a todo also says which id the
+hook sees and that the user should make `muster mcp` the agent's own MCP
+command. An agent with no name a hook can find, neither marked nor in
+those variables, gets a random session id, so the guard lets it be. Every
 agent sharing one id counts as one: the subagents of a session, a new
 session in a reused herdr pane while the old todo's lease runs, and every
 agent at once when `MUSTER_AGENT` is exported shell-wide. The guard also
@@ -937,11 +1029,6 @@ named.
 the project its `project` argument names, else the one the server's folder,
 `--project` or `$MUSTER_PROJECT` resolves to, worked out per call. Every
 result about a project names it.
-
-`--as NAME` sets the id on the agent's coordination writes and locks. It
-defaults to `MUSTER_AGENT`, then `herdr-pane-<HERDR_PANE_ID>`, then a random
-session id, prefixed with the client's name (`claude-code@herdr-pane-3`). A
-lock belongs to the connection that took it, and a clean exit releases it.
 
 A typical loop: `stack_status` to see what runs; `process_restart` with
 `wait: true` after a code change; `process_logs` with `errors_only: true` when

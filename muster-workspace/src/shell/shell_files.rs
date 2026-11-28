@@ -276,8 +276,7 @@ fn read_record(path: &Path) -> Option<ShellRecord> {
 mod tests {
     use std::{
         os::unix::fs::{PermissionsExt, symlink},
-        process::{self, Command, Stdio},
-        thread,
+        process, thread,
         time::Duration,
     };
 
@@ -288,15 +287,12 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::sleeper::Sleeper;
 
     /// The permission bits of a mode.
     const PERMISSION_BITS: u32 = 0o777;
     /// A mode only the owner can enter.
     const PRIVATE_DIR_MODE: u32 = 0o700;
-    /// A program that runs until it is killed.
-    const SLEEPER: &str = "sleep";
-    /// How long the sleeper would run, in seconds.
-    const SLEEP_SECONDS: &str = "30";
     /// A start token no live process has.
     const WRONG_START: u64 = 1;
     /// The hook load the records are reported from.
@@ -602,19 +598,14 @@ mod tests {
     #[test]
     fn identify_names_a_live_child_and_is_live_turns_false_once_it_exits() {
         let (_scratch, files) = files();
-        let mut child = Command::new(SLEEPER)
-            .arg(SLEEP_SECONDS)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = Pid::try_new(child.id()).unwrap();
+        let mut child = Sleeper::start();
+        let pid = child.pid();
 
         let shell = files.identify(pid).unwrap();
         assert_eq!(shell.pid(), pid);
         assert!(files.is_live(&shell));
 
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.stop();
         assert!(!files.is_live(&shell));
         assert_eq!(files.identify(pid), None);
     }

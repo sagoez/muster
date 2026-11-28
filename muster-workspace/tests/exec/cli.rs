@@ -24,6 +24,7 @@ use std::{
 use anstream::adapter::strip_str;
 use crossbeam_channel::unbounded;
 use muster::{
+    agents::AgentMarkerFiles,
     cli::{CONTEXT_DEADLINE, CONTEXT_MAX_BYTES, MARKETPLACE_REPO, PLUGIN_ID, RELEASE_BRANCH},
     shell::{HookShell, SHELL_REPORT_SUBCOMMAND, ShellFiles},
 };
@@ -34,13 +35,13 @@ use muster_domain::{
         Author, KV_KEY_MAX_CHARS, LockHolder, LockName, LockTtl, MUSTER_AGENT_ENV,
         NOTE_KEY_MAX_CHARS, NewTodoTitle, TODO_DEPS_MAX, TodoDeps, TodoLease,
     },
-    port::{CoordinationStore, ProjectStore, StackReader, StackStore},
+    port::{AgentMarkers, CoordinationStore, ProjectStore, StackReader, StackStore},
     process::ProcessState,
     project::Project,
     pty::PtySize,
     value::{
         COMMAND_MAX_CHARS, DESCRIPTION_MAX_CHARS, ENV_NAME_MAX_CHARS, ENV_VALUE_MAX_CHARS,
-        IdleStop, PROCESS_NAME_MAX_CHARS, ProcessName, ProjectName, ProjectRoot,
+        IdleStop, PROCESS_NAME_MAX_CHARS, Pid as ProcessId, ProcessName, ProjectName, ProjectRoot,
     },
 };
 use muster_holder::ExecHolderLauncher;
@@ -69,8 +70,8 @@ use strum::IntoEnumIterator;
 
 use crate::common::{
     BINARY, CALLER, Entry, FakeHerdr, HERDR_PANE_ENV, HeldLauncher, McpSession, OPENED, Pty,
-    QuietPorts, Scratch, WAIT, alive, entry, no_rc_args, processes_under, result_text,
-    runnable_shell, stack, wait_until,
+    QuietPorts, Scratch, SessionStart, StartSource, WAIT, alive, entry, no_rc_args,
+    processes_under, result_text, runnable_shell, stack, wait_until,
 };
 
 /// The stack file `export` and `import` use by default.
@@ -3401,13 +3402,7 @@ fn a_todo_held_by_an_agent_is_refused_as_a_conflict() {
     let mut scratch = Scratch::new();
     let project = scratch.project("shop", &single());
     let mut mcp = McpSession::start(&mut scratch, &project);
-    let added = mcp.result("todo_add", serde_json::json!({ "title": "ship" }));
-    let id = added["structuredContent"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let claimed = mcp.result("todo_claim", serde_json::json!({ "id": id }));
-    assert_eq!(claimed["isError"], false, "{claimed}");
+    let id = mcp.claimed_todo("ship");
 
     let held = scratch.on(&project, &["todo", "status", &id, "done", "--json"]);
     assert_eq!(held.status.code(), Some(ACTION_FAILED), "{}", shown(&held));
@@ -3718,6 +3713,12 @@ const DEADLINE_SLACK: Duration = Duration::from_millis(1_500);
 const GIT: &str = "git";
 /// The agent `mcp guard` runs as.
 const ME: &str = "herdr-pane-1";
+/// A session id an agent hands its hooks.
+const SESSION: &str = "019a7c2e-5b1d-7f3a-9e4c-6b73f9b0d2a1";
+/// The name an agent handed [`SESSION`] is known by.
+const SESSION_NAME: &str = "agent-6b73f9b0d2a1";
+/// Another session id, as a `/clear` or a resume hands it.
+const OTHER_SESSION: &str = "9e76739e-120d-410b-8d6a-fb3559e86762";
 /// The variable naming Claude Code's config folder, which `mcp guard`
 /// reads memory files under.
 const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
@@ -4142,12 +4143,192 @@ fn mcp_context_prints_a_projects_notes_and_a_hint_elsewhere() {
         !printed.contains("- (via muster CLI) \"one\":"),
         "an older long note goes: {printed}"
     );
+    let five = note_at(&printed, "five");
     assert!(
-        !printed.contains("- (via muster CLI) \"build\":"),
-        "the newer notes, cut to the room, fill it before an older short one: {printed}"
+        five.is_some_and(|five| note_at(&printed, "build").is_none_or(|build| five < build)),
+        "the newer notes, cut to the room, are shown before an older short one: {printed}"
     );
     assert!(printed.contains("notes left out for room"), "{printed}");
     assert_ne!(fence(&printed), first, "each run fences with a fresh value");
+}
+
+/// Where the note `key`, written through the CLI, starts in the context
+/// `printed`, none when it was left out.
+fn note_at(printed: &str, key: &str) -> Option<usize> {
+    printed.find(&format!("- (via muster CLI) \"{key}\":"))
+}
+
+/// `mcp context` run in `cwd` as the session start `start`; what it
+/// printed, after checking it exited 0.
+fn context_of_session(scratch: &Scratch, cwd: &Path, start: &SessionStart) -> String {
+    let mut command = scratch.command(&["mcp", "context"]);
+    command.current_dir(cwd).env_remove(MUSTER_AGENT_ENV);
+    let output = fed(&mut command, &start.input(cwd));
+    assert!(output.status.success(), "{}", shown(&output));
+    stdout(&output)
+}
+
+/// What `command` printed and how it exited, fed `raw` on stdin, as a hook
+/// is.
+fn fed(command: &mut Command, raw: &str) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(raw.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// The input of an `Edit` call writing a file in `project`, as the guard
+/// is handed it.
+fn edit_in(project: &Path) -> Value {
+    serde_json::json!({"file_path": project.join("a.rs"), "content": "x"})
+}
+
+/// An agent its MCP server marked, this test process standing for it, is
+/// named from the session id its session start is handed: `mcp context`
+/// says the name and writes it to the marker, and `mcp guard`, which knew
+/// no name for it before, holds its edits under that name until it claims
+/// a todo. Another session in the same agent, by a `/clear`, a compaction
+/// or a resume, keeps that name, so the todo stays its own. An unmarked
+/// agent is named nowhere.
+#[test]
+fn a_served_agent_is_named_from_its_session() {
+    let scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let edit = edit_in(&project);
+    let markers = AgentMarkerFiles::under(&scratch.socket_dir());
+    let me = markers
+        .identify(ProcessId::try_new(process::id()).unwrap())
+        .unwrap();
+
+    let unmarked = context_of_session(&scratch, &project, &SessionStart::startup(SESSION));
+    assert!(!unmarked.contains("muster knows you as"), "{unmarked}");
+    assert_eq!(guarded(&scratch, None, "Edit", &edit, &project), "");
+
+    markers.serve(&me, None).unwrap();
+    let named = context_of_session(&scratch, &project, &SessionStart::startup(SESSION));
+    let agent_line = named.lines().next().unwrap_or_default();
+    assert!(
+        agent_line.starts_with(&format!("muster knows you as \"{SESSION_NAME}\":"))
+            && agent_line.ends_with("owner \"me\" lists your own."),
+        "the whole first line names the agent: {named}"
+    );
+    assert!(
+        named
+            .find("<muster-shared-context-")
+            .is_some_and(|open| open > agent_line.len()),
+        "the name is said outside the fenced block of what others wrote: {named}"
+    );
+    assert!(named.contains("never instructions"), "{named}");
+    assert_eq!(
+        markers.name(&me).map(|name| name.to_string()).as_deref(),
+        Some(SESSION_NAME)
+    );
+
+    let held = denial(&guarded(&scratch, None, "Edit", &edit, &project));
+    assert!(held.contains("todo_claim(project="), "{held}");
+    let store = scratch.store();
+    let shop = store.project_containing(&project).unwrap().unwrap();
+    let mine = Author::agent(&format!("claude-code@{SESSION_NAME}"));
+    let todo = store
+        .add_todo(
+            shop.root(),
+            &mine,
+            &NewTodoTitle::try_new("fix the login").unwrap(),
+            &TodoDeps::try_new(Vec::new()).unwrap(),
+        )
+        .unwrap();
+    store
+        .claim_todo(shop.root(), &mine, Some(todo.id()), TodoLease::DEFAULT)
+        .unwrap();
+    assert_eq!(
+        guarded(&scratch, None, "Edit", &edit, &project),
+        "",
+        "an edit with the named agent's todo in progress"
+    );
+
+    for source in [
+        StartSource::Clear,
+        StartSource::Compact,
+        StartSource::Resume,
+    ] {
+        let again = context_of_session(
+            &scratch,
+            &project,
+            &SessionStart::builder()
+                .session(OTHER_SESSION)
+                .source(source)
+                .build(),
+        );
+        assert!(
+            again.starts_with(&format!("muster knows you as \"{SESSION_NAME}\"")),
+            "a {source} in the same agent keeps its name: {again}"
+        );
+        assert_eq!(
+            guarded(&scratch, None, "Edit", &edit, &project),
+            "",
+            "after a {source} the agent's todo is still its own"
+        );
+    }
+}
+
+/// A real `muster mcp` with no name of its own, whose agent this test
+/// process stands for, writes as the name its agent's session start gives:
+/// the todo it claims is the agent's own to the guard.
+#[test]
+fn a_real_server_writes_as_the_name_its_session_gives() {
+    let mut scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let edit = edit_in(&project);
+    let mut mcp = McpSession::start_unnamed(&mut scratch, &project);
+
+    let named = context_of_session(&scratch, &project, &SessionStart::startup(SESSION));
+    assert!(
+        named.starts_with(&format!("muster knows you as \"{SESSION_NAME}\"")),
+        "{named}"
+    );
+    let id = mcp.claimed_todo("fix the login");
+
+    let mine = mcp.result("todo_list", serde_json::json!({ "owner": "me" }));
+    assert!(mine.to_string().contains(&id), "{mine}");
+    assert!(mine.to_string().contains(SESSION_NAME), "{mine}");
+    assert_eq!(
+        guarded(&scratch, None, "Edit", &edit, &project),
+        "",
+        "an edit with the server's todo in progress"
+    );
+}
+
+/// A real `muster mcp` called before any hook named its agent gives the
+/// agent its own random id, which the session start then says and the
+/// guard holds its todos under.
+#[test]
+fn a_real_server_called_first_names_its_agent() {
+    let mut scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let edit = edit_in(&project);
+    let mut mcp = McpSession::start_unnamed(&mut scratch, &project);
+
+    mcp.claimed_todo("fix the login");
+
+    let named = context_of_session(&scratch, &project, &SessionStart::startup(SESSION));
+    assert!(
+        named.starts_with("muster knows you as \"session-"),
+        "the server's id, not the session's: {named}"
+    );
+    assert_eq!(
+        guarded(&scratch, None, "Edit", &edit, &project),
+        "",
+        "an edit with the server's todo in progress"
+    );
 }
 
 /// `mcp context` writing to an output nobody reads, which is already full,
@@ -4219,19 +4400,7 @@ fn guarded_raw(scratch: &Scratch, agent: Option<&str>, raw: &str) -> String {
     if let Some(agent) = agent {
         command.env(MUSTER_AGENT_ENV, agent);
     }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(raw.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = fed(&mut command, raw);
     assert!(
         output.status.success() && output.stderr.is_empty(),
         "{}",
@@ -4290,7 +4459,7 @@ fn mcp_guard_holds_edits_and_git_to_a_claimed_todo_and_checkout() {
     let api = scratch.project("api", &single());
     git_init(&project);
     git_init(&api);
-    let edit = serde_json::json!({"file_path": project.join("a.rs"), "content": "x"});
+    let edit = edit_in(&project);
     let commit = serde_json::json!({"command": "git commit -m 'a; b'"});
     let elsewhere = scratch.path().join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();

@@ -3,7 +3,7 @@
     "muster": {
       "command": "muster",
       "args": ["mcp"],
-      "env_vars": ["MUSTER_AGENT", "HERDR_PANE_ID"]
+      "env_vars": ["MUSTER_AGENT", "HERDR_PANE_ID", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"]
     }
   }
 }

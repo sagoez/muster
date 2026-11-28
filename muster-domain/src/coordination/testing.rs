@@ -1,0 +1,153 @@
+//! Coordination fakes other crates' tests share.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+
+use crate::{
+    coordination::{AgentId, AgentMarkerError, AgentProcess},
+    port::AgentMarkers,
+    value::{Pid, StartToken},
+};
+
+/// The pid of the agent a fake marks.
+const AGENT_PID: u32 = 4242;
+/// Its start token.
+const AGENT_START: u64 = 7;
+/// Why a refused write failed.
+const REFUSAL: &str = "the markers lock is held";
+
+/// Agent markers in memory, keeping the rules the files keep, with the
+/// agent every hook finds above it set by the test.
+#[derive(Debug, Default)]
+pub struct FakeAgentMarkers {
+    /// Each marked agent's name, once it has one.
+    markers: Mutex<HashMap<AgentProcess, Option<AgentId>>>,
+    /// The agent [`AgentMarkers::agent_of`] finds above every hook.
+    above: Mutex<Option<AgentProcess>>,
+    /// Whether every write fails, as a marker whose lock stays held does.
+    refusing: AtomicBool,
+    /// How many lookups of the agent above find none first, as while its
+    /// ancestors do not read yet.
+    hidden_for: AtomicUsize,
+    /// How many times the agent above was looked up.
+    lookups: AtomicUsize,
+    /// How many times an agent was asked whether it is served.
+    checks: AtomicUsize,
+}
+
+impl FakeAgentMarkers {
+    /// The agent the fake's tests serve.
+    pub fn agent() -> AgentProcess {
+        AgentProcess::builder()
+            .pid(Pid::try_new(AGENT_PID).unwrap())
+            .start(StartToken::try_new(AGENT_START).unwrap())
+            .build()
+    }
+
+    /// Markers whose hooks run under [`Self::agent`].
+    pub fn above_agent() -> Self {
+        let fake = Self::default();
+        *lock(&fake.above) = Some(Self::agent());
+        fake
+    }
+
+    /// Makes every later write fail, as a held markers lock does.
+    pub fn refuse_writes(&self) {
+        self.refusing.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets later writes through again.
+    pub fn allow_writes(&self) {
+        self.refusing.store(false, Ordering::SeqCst);
+    }
+
+    /// Makes the first `lookups` of the agent above find none.
+    pub fn hide_agent_for(&self, lookups: usize) {
+        self.hidden_for.store(lookups, Ordering::SeqCst);
+    }
+
+    /// How many times the agent above was looked up.
+    pub fn lookups(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
+
+    /// How many times an agent was asked whether it is served.
+    pub fn checks(&self) -> usize {
+        self.checks.load(Ordering::SeqCst)
+    }
+
+    /// The markers, poison or not.
+    fn markers(&self) -> MutexGuard<'_, HashMap<AgentProcess, Option<AgentId>>> {
+        lock(&self.markers)
+    }
+
+    /// The failure a write of `agent`'s marker meets while refusing.
+    ///
+    /// # Errors
+    /// Returns [`AgentMarkerError::Write`] while the fake refuses writes.
+    fn refusal(&self, agent: &AgentProcess) -> Result<(), AgentMarkerError> {
+        if self.refusing.load(Ordering::SeqCst) {
+            return Err(AgentMarkerError::Write {
+                pid: agent.pid(),
+                reason: REFUSAL.to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl AgentMarkers for FakeAgentMarkers {
+    fn agent_of(&self, _pid: Pid) -> Option<AgentProcess> {
+        let earlier = self.lookups.fetch_add(1, Ordering::SeqCst);
+        if earlier < self.hidden_for.load(Ordering::SeqCst) {
+            return None;
+        }
+        *lock(&self.above)
+    }
+
+    fn serve(&self, agent: &AgentProcess, name: Option<&AgentId>) -> Result<(), AgentMarkerError> {
+        self.refusal(agent)?;
+        let mut markers = self.markers();
+        if !markers.get(agent).is_some_and(Option::is_some) {
+            markers.insert(*agent, name.cloned());
+        }
+        Ok(())
+    }
+
+    fn name(&self, agent: &AgentProcess) -> Option<AgentId> {
+        self.markers().get(agent).cloned().flatten()
+    }
+
+    fn name_session(&self, agent: &AgentProcess, name: &AgentId) -> Result<bool, AgentMarkerError> {
+        self.refusal(agent)?;
+        let mut markers = self.markers();
+        match markers.get_mut(agent) {
+            Some(marker @ None) => {
+                *marker = Some(name.clone());
+                Ok(true)
+            },
+            Some(Some(_)) | None => Ok(false),
+        }
+    }
+
+    fn is_served(&self, agent: &AgentProcess) -> bool {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        self.markers().contains_key(agent)
+    }
+}
+
+/// What `mutex` guards, poison or not.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An environment naming nothing, whatever the test runner's holds.
+#[must_use]
+pub fn no_env(_key: &str) -> Option<String> {
+    None
+}

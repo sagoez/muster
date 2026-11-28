@@ -350,7 +350,8 @@ pub enum Command {
         #[arg(long)]
         print_config: bool,
         /// The agent's id on coordination writes and locks; defaults to
-        /// MUSTER_AGENT, then herdr's pane, then a random session id.
+        /// MUSTER_AGENT, then herdr's pane, then the name its hooks give it from
+        /// the agent's session, then a random session id.
         #[arg(long = "as", value_name = "NAME")]
         agent: Option<String>,
     },

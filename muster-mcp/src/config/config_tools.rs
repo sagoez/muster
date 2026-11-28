@@ -58,7 +58,7 @@ impl MusterMcp {
             return Err(ToolError::SettingNotForAgents(key).into());
         }
         let change = SettingChange::parse(key, arg.value())?;
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let settings = self
             .blocking(move |deps| {
                 deps.allow_stack_edit(ToolName::ConfigSet)?;

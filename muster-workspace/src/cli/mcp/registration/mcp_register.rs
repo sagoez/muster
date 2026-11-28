@@ -242,6 +242,7 @@ mod tests {
         constants::{APP_NAME, APP_VERSION, MCP_CONNECTION_KEY, MCP_SUBCOMMAND},
         coordination::{HERDR_PANE_ENV, MUSTER_AGENT_ENV},
     };
+    use muster_os::private_dir::{RUNTIME_DIR_ENV, STATE_HOME_ENV};
     use serde_json::Value;
     use strum::IntoEnumIterator;
 
@@ -313,10 +314,11 @@ mod tests {
             json!({
                 "command": APP_NAME,
                 "args": [MCP_SUBCOMMAND],
-                "env_vars": [MUSTER_AGENT_ENV, HERDR_PANE_ENV],
+                "env_vars": [MUSTER_AGENT_ENV, HERDR_PANE_ENV, STATE_HOME_ENV, RUNTIME_DIR_ENV],
             }),
-            "the bare muster from PATH, handed the variables its id comes from, which Codex \
-             clears for a server, so the guard and the server name one agent alike"
+            "the bare muster from PATH, handed the variables its id comes from and those \
+             placing its state and socket, which Codex clears for a server, so the server, \
+             the hooks and the CLI share one database and name one agent alike"
         );
 
         let hooks = manifest(&folder.join(PLUGIN_HOOKS));

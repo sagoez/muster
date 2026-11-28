@@ -8,6 +8,39 @@ use sysinfo::{
     Pid as SysinfoPid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
 };
 
+/// Names of the programs that are shells. Finding the shell a process runs
+/// in passes over wrappers such as `env`, `timeout` or `mise`; finding the
+/// agent above it ([`agent_above`]) passes over only shells, so a wrapper
+/// is taken for the agent.
+const SHELL_NAMES: &[&str] = &[
+    "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "ksh93", "mksh", "oksh", "pdksh", "yash",
+    "posh", "csh", "tcsh", "nu", "elvish", "xonsh", "pwsh", "osh", "ysh", "rc", "es",
+];
+/// What a login shell's name starts with.
+const LOGIN_SHELL_MARK: char = '-';
+/// The most ancestors climbed looking for the agent above a process, past
+/// any chain of shells an agent runs its hooks or servers under.
+const MAX_AGENT_DEPTH: usize = 32;
+
+/// Whether a process named `name` runs a shell, a login shell's leading
+/// mark aside.
+pub fn is_shell(name: &str) -> bool {
+    SHELL_NAMES.contains(&name.trim_start_matches(LOGIN_SHELL_MARK))
+}
+
+/// The agent `pid` runs under: its nearest ancestor that is no shell, as an
+/// agent runs its hooks, and may run its MCP servers, under `sh -c`. The
+/// hooks and the server find it by this one rule, so they meet in one
+/// marker. None when the ancestors do not read, or the first that is no
+/// shell may be one whose name did not read.
+pub fn agent_above(pid: Pid) -> Option<Pid> {
+    named_ancestors(&mut System::new(), pid, MAX_AGENT_DEPTH)
+        .into_iter()
+        .find(|(_, name)| name.is_empty() || !is_shell(name))
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(ancestor, _)| ancestor)
+}
+
 /// The parent-to-children links of every process `sysinfo` last refreshed,
 /// for walking the tree under a supervised root.
 pub struct ProcessTree {
@@ -104,35 +137,51 @@ fn refresh_one(system: &mut System, pid: SysinfoPid) {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{self, Command, Stdio};
+    use std::process;
 
     use tempfile::TempDir;
 
     use super::*;
+    use crate::sleeper::Sleeper;
 
-    /// A program that runs until it is killed.
-    const SLEEPER: &str = "sleep";
-    /// How long it would run, in seconds.
-    const SLEEP_SECONDS: &str = "30";
     /// Ancestors any test walk may read.
     const LIMIT: usize = 64;
+
+    /// A process is a shell by its name, a login shell's leading mark
+    /// aside; wrappers and other programs are not.
+    #[test]
+    fn shells_are_told_by_name() {
+        for shell in ["bash", "zsh", "fish", "sh", "dash", "ksh", "-bash", "-zsh"] {
+            assert!(is_shell(shell), "{shell}");
+        }
+        for other in ["env", "timeout", "mise", "muster", "sudo", ""] {
+            assert!(!is_shell(other), "{other}");
+        }
+    }
+
+    /// The agent above a child run straight from this test process, no
+    /// shell between them, is this process.
+    #[test]
+    fn the_agent_above_a_child_is_its_nearest_non_shell_parent() {
+        let mut child = Sleeper::start();
+
+        let above = agent_above(child.pid());
+        child.stop();
+
+        assert_eq!(above, Some(Pid::try_new(process::id()).unwrap()));
+    }
 
     /// A child's ancestors start with this test process, and the walk stops
     /// at its limit.
     #[test]
     fn a_child_s_ancestors_start_with_its_parent_and_stop_at_the_limit() {
-        let mut child = Command::new(SLEEPER)
-            .arg(SLEEP_SECONDS)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = Pid::try_new(child.id()).unwrap();
+        let mut child = Sleeper::start();
+        let pid = child.pid();
         let this = Pid::try_new(process::id()).unwrap();
 
         let all = ancestors(&mut System::new(), pid, LIMIT);
         let one = ancestors(&mut System::new(), pid, 1);
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.stop();
 
         assert_eq!(all.first(), Some(&this), "{all:?}");
         assert_eq!(one, [this]);
@@ -142,17 +191,11 @@ mod tests {
     #[test]
     fn a_process_s_working_dir_is_read() {
         let scratch = TempDir::new().unwrap();
-        let mut child = Command::new(SLEEPER)
-            .arg(SLEEP_SECONDS)
-            .current_dir(scratch.path())
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = Pid::try_new(child.id()).unwrap();
+        let mut child = Sleeper::start_in(scratch.path());
+        let pid = child.pid();
 
         let dir = working_dir(pid);
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.stop();
 
         assert_eq!(dir, Some(scratch.path().canonicalize().unwrap()));
     }
@@ -160,17 +203,12 @@ mod tests {
     /// Each ancestor comes with its process name.
     #[test]
     fn named_ancestors_name_each_process() {
-        let mut child = Command::new(SLEEPER)
-            .arg(SLEEP_SECONDS)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = Pid::try_new(child.id()).unwrap();
+        let mut child = Sleeper::start();
+        let pid = child.pid();
         let this = Pid::try_new(process::id()).unwrap();
 
         let named = named_ancestors(&mut System::new(), pid, 1);
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.stop();
 
         let [(parent, name)] = &named[..] else {
             panic!("one ancestor: {named:?}");

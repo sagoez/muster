@@ -167,6 +167,7 @@ fn serving(
         .edits(Arc::new(store.clone()))
         .notifier(notifier.clone())
         .terminal_workspace(workspace)
+        .served(None)
         .binary(Arc::new(move || binary.lock().unwrap().clone()))
         .build();
     MusterMcp::new(deps)

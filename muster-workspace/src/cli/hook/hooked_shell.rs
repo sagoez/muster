@@ -11,22 +11,13 @@ use muster_domain::{
 use rustix::process::getpid;
 use sysinfo::System;
 
-use crate::process_tree::{named_ancestors, working_dir};
+use crate::process_tree::{is_shell, named_ancestors, working_dir};
 
 /// Most of this process's ancestors searched for the hooked shell: past any
 /// chain of wrappers it runs under.
 pub(crate) const HOOK_SEARCH_DEPTH: usize = 16;
 /// The ancestors a registration looks at: only its direct parent.
 const PARENT_ONLY: usize = 1;
-/// Names of the programs that are shells: the nearest of this process's
-/// ancestors running one is the shell it runs in, and wrappers such as
-/// `env`, `timeout` or `mise` between them are passed over.
-const SHELL_NAMES: &[&str] = &[
-    "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "ksh93", "mksh", "oksh", "pdksh", "yash",
-    "posh", "csh", "tcsh", "nu", "elvish", "xonsh", "pwsh", "osh", "ysh", "rc", "es",
-];
-/// What a login shell's name starts with.
-const LOGIN_SHELL_MARK: char = '-';
 
 /// The hooked shell this process runs straight from, its direct parent when
 /// that is the shell its hook exported, while that shell works in `root` or
@@ -70,12 +61,6 @@ pub(crate) fn nearest_hooked_shell(
         .map(|(pid, _)| *pid)?;
     let exported = exported?.trim().parse::<u32>().ok()?;
     (nearest.into_inner() == exported).then_some(nearest)
-}
-
-/// Whether a process named `name` runs a shell, a login shell's leading
-/// mark aside.
-fn is_shell(name: &str) -> bool {
-    SHELL_NAMES.contains(&name.trim_start_matches(LOGIN_SHELL_MARK))
 }
 
 #[cfg(test)]
@@ -146,18 +131,6 @@ mod tests {
                 None,
                 "{ancestors:?}"
             );
-        }
-    }
-
-    /// A process is a shell by its name, a login shell's leading mark
-    /// aside; wrappers and other programs are not.
-    #[test]
-    fn shells_are_told_by_name() {
-        for shell in ["bash", "zsh", "fish", "sh", "dash", "ksh", "-bash", "-zsh"] {
-            assert!(is_shell(shell), "{shell}");
-        }
-        for other in ["env", "timeout", "mise", "muster", "sudo", ""] {
-            assert!(!is_shell(other), "{other}");
         }
     }
 }

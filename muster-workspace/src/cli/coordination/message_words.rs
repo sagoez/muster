@@ -38,7 +38,7 @@ pub(crate) enum MessageWords {
     /// The long help's account of reach and retention, before the days.
     #[strum(
         serialize = "Messages reach agents of any project on this machine, which their hooks show \
-            them, so --project does not narrow them. They are kept for"
+            them, so it takes no --project. They are kept for"
     )]
     Reach,
     /// After the days a message is kept.
@@ -51,4 +51,10 @@ pub(crate) enum MessageWords {
             without a subcommand"
     )]
     ListingOnly,
+    /// Refuses the global --project, which mail has no use for.
+    #[strum(
+        serialize = "mail reaches agents of every project on this machine, so `muster message` \
+            takes no --project"
+    )]
+    MachineWide,
 }

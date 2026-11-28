@@ -23,16 +23,33 @@ impl MailRoom<'_> {
     /// Sends `message` and raises its recipient's flag only for one seen
     /// before, so sends to names no agent holds leave no file behind. A
     /// flag not raised leaves the message to the next session start or
-    /// turn's end, which read whatever the flag says.
+    /// turn's end, which read whatever the flag says. The flags of agents
+    /// the send's pruning forgot are lowered, so their files go with them.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the message cannot be stored.
     pub fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError> {
         let sent = self.mailbox.send(message)?;
+        for agent in sent.forgotten() {
+            self.flags.lower(agent);
+        }
         if sent.recipient_seen() {
             self.flags.raise(message.recipient());
         }
         Ok(sent)
+    }
+
+    /// Records that a new session of `agent` started, seen in `project`, so
+    /// the mail then waiting shows as sent before it.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the start cannot be recorded.
+    pub fn start_session(
+        &self,
+        agent: &AgentId,
+        project: Option<&ProjectRoot>,
+    ) -> Result<(), ConfigError> {
+        self.mailbox.start_session(agent, project)
     }
 
     /// At most `limit` of what waits for `recipient`, seen in `project`,
@@ -94,9 +111,12 @@ impl MailRoom<'_> {
 
 #[cfg(test)]
 mod tests {
-    use muster_domain::coordination::{
-        Author, MessageBody,
-        testing::{FakeMailFlags, FakeMailbox},
+    use muster_domain::{
+        coordination::{
+            Author, MessageBody,
+            testing::{FakeMailFlags, FakeMailbox},
+        },
+        value::EpochSeconds,
     };
 
     use super::*;
@@ -154,6 +174,30 @@ mod tests {
             .iter()
             .map(|message| message.body().to_string())
             .collect()
+    }
+
+    /// Mail waiting when a new session starts under the name shows as sent
+    /// before it; mail sent after does not.
+    #[test]
+    fn mail_from_before_a_session_shows_as_such() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        send(&room, "for the last agent");
+        mailbox.set_clock(EpochSeconds::new(60));
+        room.start_session(&recipient(), None).unwrap();
+        send(&room, "for this one");
+
+        let delivery = room
+            .collect(&recipient(), None, 4, MailCheck::Always)
+            .unwrap()
+            .unwrap();
+
+        let earlier: Vec<bool> = delivery
+            .messages()
+            .iter()
+            .map(|message| delivery.before_session(message))
+            .collect();
+        assert_eq!(earlier, [true, false]);
     }
 
     /// A send raises the flag; a flagged check takes the mail and lowers
@@ -224,6 +268,22 @@ mod tests {
         assert_eq!(bodies(&unshown), ["hi"]);
         assert!(flags.is_raised(&recipient()));
         assert_eq!(bodies(&shown(&room, 4).unwrap()), ["hi"]);
+    }
+
+    /// A send lowers the flag of every agent its pruning forgot, and leaves
+    /// the rest raised.
+    #[test]
+    fn a_send_lowers_the_flags_of_forgotten_agents() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        let gone = AgentId::parse("herdr-pane-9").unwrap();
+        flags.raise(&gone);
+        mailbox.forget_on_next_send(gone.clone());
+
+        send(&room, "hi");
+
+        assert!(!flags.is_raised(&gone));
+        assert!(flags.is_raised(&recipient()));
     }
 
     /// An empty delivery whose read of what remains fails raises no flag

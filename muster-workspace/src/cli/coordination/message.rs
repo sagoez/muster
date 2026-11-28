@@ -59,6 +59,9 @@ pub struct MessageRun<'a> {
     /// The flags a send raises.
     #[getset(get_copy = "pub")]
     flags: &'a dyn MailFlags,
+    /// Whether the global --project was given, which mail refuses.
+    #[getset(get_copy = "pub")]
+    project_named: bool,
 }
 
 impl MessageRun<'_> {
@@ -66,10 +69,14 @@ impl MessageRun<'_> {
     /// messages, for [`Self::to`] alone when given, after [`Self::cursor`].
     ///
     /// # Errors
-    /// Returns [`CliError::Usage`] for a listing's option given with a
-    /// subcommand, and [`CliError`] for a recipient or body out of form, a
-    /// cursor no page printed, or a store that cannot be read or written.
+    /// Returns [`CliError::Usage`] for --project, or a listing's option
+    /// given with a subcommand, and [`CliError`] for a recipient or body out
+    /// of form, a cursor no page printed, or a store that cannot be read or
+    /// written.
     pub fn run(self) -> Result<Answer, CliError> {
+        if self.project_named {
+            return Err(CliError::Usage(MessageWords::MachineWide.to_string()));
+        }
         let narrowed = self.to.is_some() || self.cursor.is_some() || self.limit.is_some();
         if self.command.is_some() && narrowed {
             return Err(CliError::Usage(MessageWords::ListingOnly.to_string()));
@@ -260,6 +267,7 @@ mod tests {
             .cursor(None)
             .state(store)
             .flags(flags)
+            .project_named(false)
             .build()
     }
 
@@ -370,6 +378,26 @@ mod tests {
         );
     }
 
+    /// The global --project is refused, as mail reaches every project.
+    #[test]
+    fn a_named_project_is_refused() {
+        let (store, _scratch) = fresh_store();
+        let flags = FakeMailFlags::default();
+
+        let refused = MessageRun::builder()
+            .command(None)
+            .to(None)
+            .limit(None)
+            .cursor(None)
+            .state(&store)
+            .flags(&flags)
+            .project_named(true)
+            .build()
+            .run();
+
+        assert!(matches!(refused, Err(CliError::Usage(_))), "{refused:?}");
+    }
+
     /// A recipient the id rules would rewrite, and a blank body, are
     /// refused before anything is stored.
     #[test]
@@ -400,7 +428,7 @@ mod tests {
         let help = message_long_help();
 
         assert!(help.contains("kept for 7 days."), "{help}");
-        assert!(help.contains("--project does not narrow"), "{help}");
+        assert!(help.contains("takes no --project"), "{help}");
     }
 
     /// What stands for a time a run stamped, which changes every run.

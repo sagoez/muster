@@ -36,7 +36,9 @@ impl InboxAnswer<'_> {
     /// already blocked, an agent no name is found for, a flag not raised
     /// for a check that needs one, no database yet, or any failure. Nothing
     /// is marked delivered until [`InboxReply::shown`]; a raised flag with
-    /// nothing waiting is lowered here.
+    /// nothing waiting is lowered here. A session start holding another
+    /// conversation is recorded first, so the mail then waiting shows as
+    /// sent before it.
     pub fn answer(&self, raw: &str) -> Option<InboxReply> {
         let input: InboxInput = serde_json::from_str(raw).ok()?;
         let event = input.event()?;
@@ -67,6 +69,9 @@ impl InboxAnswer<'_> {
             .mailbox(state.as_ref())
             .flags(flags.as_ref())
             .build();
+        if input.changes_the_conversation() {
+            let _ = room.start_session(&me, project.as_ref());
+        }
         let delivery = room
             .collect(&me, project.as_ref(), DELIVERY_MAX, check)
             .ok()??;
@@ -183,6 +188,25 @@ mod tests {
             .unwrap();
         assert!(context.contains("the api is up"), "{context}");
         assert_eq!(answer(&ports, &call), None);
+    }
+
+    /// A session start holding another conversation records when it
+    /// started, even with no mail waiting; a compaction records nothing.
+    #[test]
+    fn a_new_conversation_records_its_session_start() {
+        let (store, _scratch) = fresh_store();
+        let ports = FakePorts::new(store);
+        let state = ports.open_state().unwrap();
+        let compacted = json!({"hook_event_name": "SessionStart", "source": "compact", "cwd": "/"});
+
+        assert_eq!(answer(&ports, &compacted), None);
+        let unmarked = state.waiting(&agent(), None, 0).unwrap();
+        assert_eq!(*unmarked.session_started(), None);
+
+        let started = json!({"hook_event_name": "SessionStart", "source": "startup", "cwd": "/"});
+        assert_eq!(answer(&ports, &started), None);
+        let marked = state.waiting(&agent(), None, 0).unwrap();
+        assert!(marked.session_started().is_some(), "{marked:?}");
     }
 
     /// Mail whose flag never rose waits past every call, and a stop shows it

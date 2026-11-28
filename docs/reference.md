@@ -1054,7 +1054,10 @@ send says so with `seen: false`. A body is not blank and holds at most
 is verified. Messages and the agents seen are kept for 7 days, and at most
 10,000 messages on the machine, the oldest dropped past that, pruned on
 each send; an agent counts as seen when it sends and each time its mail is
-read.
+read. A send to an agent with 200 undelivered messages waiting is refused
+until it reads some, so one agent sending in a loop cannot bury another's
+inbox. A send's pruning also removes the flag files of the agents it
+forgot.
 
 A send raises a flag file for a recipient seen before,
 `mail/<id as hex>.flag` in the runtime directory; mail to a name never
@@ -1075,7 +1078,12 @@ until it is, so a hook the watchdog ends or whose output fails shows it
 again later; two hooks racing may show one message twice, never not at
 all. On Stop
 with mail waiting it blocks the stop once so the agent reads it, never
-when the stop already continues one. A subagent's hooks show nothing, its
+when the stop already continues one. A name such as a herdr pane's passes
+to the next agent in that pane, so a SessionStart that starts, resumes,
+clears or forks a conversation records when it began, and each message
+sent before then is marked as possibly meant for an earlier agent under
+that name; it is still delivered. A compaction keeps the conversation and
+records nothing. A subagent's hooks show nothing, its
 mail waiting for its session. Like the guard it prints nothing on any
 failure, always exits 0, and a 3 second watchdog ends it.
 

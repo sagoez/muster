@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -29,9 +29,32 @@ pub struct FakeMailbox {
     delivered: Mutex<HashMap<AgentId, EntryPosition>>,
     /// Whether every call fails, as a locked database does.
     refusing: AtomicBool,
+    /// The agents the next send's pruning forgets.
+    forgetting: Mutex<Vec<AgentId>>,
+    /// When each agent's session started, as the fake's clock reads it.
+    sessions: Mutex<HashMap<AgentId, EpochSeconds>>,
+    /// The time the fake reads, the epoch until moved.
+    clock: AtomicU64,
 }
 
 impl FakeMailbox {
+    /// Makes the next send forget `agent`, as one unseen past the retention
+    /// is pruned.
+    pub fn forget_on_next_send(&self, agent: AgentId) {
+        lock(&self.forgetting).push(agent);
+    }
+
+    /// Moves the fake's clock to `now`, stamping later sends and session
+    /// starts with it.
+    pub fn set_clock(&self, now: EpochSeconds) {
+        self.clock.store(now.into_inner(), Ordering::SeqCst);
+    }
+
+    /// The time the fake's clock reads.
+    fn now(&self) -> EpochSeconds {
+        EpochSeconds::new(self.clock.load(Ordering::SeqCst))
+    }
+
     /// Makes every later call fail.
     pub fn refuse(&self) {
         self.refusing.store(true, Ordering::SeqCst);
@@ -78,13 +101,27 @@ impl Mailbox for FakeMailbox {
                 .recipient(message.recipient().clone())
                 .project(message.project().clone())
                 .body(message.body().clone())
-                .sent_at(EpochSeconds::new(0))
+                .sent_at(self.now())
                 .build(),
         );
         Ok(Sent::builder()
             .id(id)
             .recipient_seen(lock(&self.delivered).contains_key(message.recipient()))
+            .forgotten(lock(&self.forgetting).drain(..).collect())
             .build())
+    }
+
+    fn start_session(
+        &self,
+        agent: &AgentId,
+        _project: Option<&ProjectRoot>,
+    ) -> Result<(), ConfigError> {
+        self.refusal()?;
+        lock(&self.delivered)
+            .entry(agent.clone())
+            .or_insert_with(|| Self::position(0));
+        lock(&self.sessions).insert(agent.clone(), self.now());
+        Ok(())
     }
 
     fn waiting(
@@ -100,7 +137,11 @@ impl Mailbox for FakeMailbox {
         let mut waiting = self.undelivered(recipient);
         let more = waiting.len() > limit;
         waiting.truncate(limit);
-        Ok(Delivery::builder().messages(waiting).more(more).build())
+        Ok(Delivery::builder()
+            .messages(waiting)
+            .more(more)
+            .session_started(lock(&self.sessions).get(recipient).copied())
+            .build())
     }
 
     fn acknowledge(

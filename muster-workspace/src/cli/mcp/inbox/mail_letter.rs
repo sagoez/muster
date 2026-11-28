@@ -49,6 +49,13 @@ pub enum MailLetter {
     /// Before the time a message was sent.
     #[strum(serialize = "at")]
     At,
+    /// Follows the time of a message sent before the recipient's session
+    /// started.
+    #[strum(
+        serialize = "(before your session started: it may be meant for an earlier agent under \
+            your name)"
+    )]
+    Earlier,
     /// Follows a body cut short.
     #[strum(serialize = "message_list shows it whole")]
     Cut,
@@ -59,11 +66,12 @@ pub enum MailLetter {
 
 impl MailLetter {
     /// The letter showing `delivery`'s messages inside a block fenced with
-    /// `fence`, saying when more wait.
+    /// `fence`, marking those sent before the recipient's session started
+    /// and saying when more wait.
     pub fn of(delivery: &Delivery, fence: &Fence) -> String {
         let mut letter = format!("{}\n{}{fence}{}\n", Self::Lead, Self::Open, Self::TagEnd);
         for message in delivery.messages() {
-            letter.push_str(&Self::message(message));
+            letter.push_str(&Self::message(message, delivery.before_session(message)));
         }
         let _ = write!(letter, "{}{fence}{}", Self::Close, Self::TagEnd);
         if *delivery.more() {
@@ -72,14 +80,18 @@ impl MailLetter {
         letter
     }
 
-    /// One message: who sent it, from where and when, then its body quoted.
-    fn message(message: &Message) -> String {
+    /// One message: who sent it, from where and when, marked when `earlier`
+    /// than the recipient's session, then its body quoted.
+    fn message(message: &Message, earlier: bool) -> String {
         let mut line = format!("{} {}", Self::Sent, credit(message.sender()));
         if let Some(project) = message.project() {
             let folder = project.as_ref().to_string_lossy();
             let _ = write!(line, " {} {}", Self::In, folder_shown(&folder));
         }
         let _ = write!(line, " {} {}", Self::At, message.sent_at().to_wire());
+        if earlier {
+            let _ = write!(line, " {}", Self::Earlier);
+        }
         let ending = format!("{SHORTENED} ({})", Self::Cut);
         let (body, cut) =
             Rendering::Body.fitted(message.body(), BODY_SHOWN_MAX_BYTES, ending.len());
@@ -125,6 +137,9 @@ mod tests {
     const HOOK_TEXT_MAX_CHARS: usize = 10_000;
     /// The folder every test message's deep project ends in.
     const SHOP: &str = "shop";
+    /// When a test recipient's session started, after every test message
+    /// sent at the epoch.
+    const SESSION_START_S: u64 = 60;
 
     /// A message from `sender` saying `body`, sent from a deep project.
     fn message(sender: Author, body: &str) -> Message {
@@ -151,6 +166,7 @@ mod tests {
                 message(AgentId::parse("alice").unwrap().author(), "hi"),
             ])
             .more(true)
+            .session_started(None)
             .build();
 
         let letter = MailLetter::of(&delivery, &Fence::fixed());
@@ -167,10 +183,43 @@ mod tests {
             "{letter}"
         );
         assert!(letter.ends_with(&MailLetter::More.to_string()), "{letter}");
+        assert!(
+            !letter.contains(&MailLetter::Earlier.to_string()),
+            "{letter}"
+        );
+    }
+
+    /// Only mail sent before the recipient's session started is marked as
+    /// possibly meant for an earlier agent.
+    #[test]
+    fn mail_from_before_the_session_is_marked() {
+        let later = Message::builder()
+            .id(EntryPosition::try_new(2).unwrap())
+            .sender(Author::human())
+            .recipient(AgentId::parse("bob").unwrap())
+            .project(None)
+            .body(MessageBody::try_new("for you").unwrap())
+            .sent_at(EpochSeconds::new(SESSION_START_S))
+            .build();
+        let delivery = Delivery::builder()
+            .messages(vec![message(Author::human(), "for the last agent"), later])
+            .more(false)
+            .session_started(Some(EpochSeconds::new(SESSION_START_S)))
+            .build();
+
+        let letter = MailLetter::of(&delivery, &Fence::fixed());
+
+        let earlier = MailLetter::Earlier.to_string();
+        assert_eq!(letter.matches(&earlier).count(), 1, "{letter}");
+        assert!(
+            letter.contains(&format!("00:00:00Z {earlier}:\n")),
+            "{letter}"
+        );
     }
 
     /// The fullest delivery, every body the longest and most escaped a body
-    /// can be, fits what an agent reads of a hook's text.
+    /// can be and every message from before the session, fits what an agent
+    /// reads of a hook's text.
     #[test]
     fn the_fullest_delivery_fits_a_hook() {
         let worst = "<".repeat(MESSAGE_BODY_MAX_BYTES);
@@ -181,6 +230,7 @@ mod tests {
                     .collect(),
             )
             .more(true)
+            .session_started(Some(EpochSeconds::new(SESSION_START_S)))
             .build();
 
         let letter = MailLetter::of(&delivery, &Fence::fresh());
@@ -198,7 +248,7 @@ mod tests {
     fn a_cut_body_and_its_ending_fit_the_bound() {
         let worst = message(Author::human(), &"<".repeat(MESSAGE_BODY_MAX_BYTES));
 
-        let shown = MailLetter::message(&worst);
+        let shown = MailLetter::message(&worst, true);
 
         let body = shown.split_once(":\n").unwrap().1.trim_end_matches('\n');
         assert!(body.ends_with(&MailLetter::Cut.to_string()), "{body}");

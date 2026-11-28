@@ -14,6 +14,10 @@ pub const MESSAGE_RETENTION: Duration = Duration::from_secs(7 * ONE_DAY.as_secs(
 /// The most messages kept on the machine, the oldest dropped past it, so an
 /// agent sending in a loop cannot grow the database the stacks live in.
 pub const MESSAGES_KEPT_MAX: usize = 10_000;
+/// The most undelivered messages one agent may have waiting, so one agent
+/// sending in a loop cannot bury another's inbox; a send past it is refused
+/// until the recipient reads some.
+pub const MAIL_WAITING_MAX: usize = 200;
 
 /// One message an agent or the human sent an agent, as kept until it ages
 /// out. Its position orders every message on the machine, so a recipient's

@@ -33,7 +33,7 @@ pub struct InboxInput {
     #[getset(skip)]
     agent_id: Option<Value>,
     /// Why a session started, on a session start alone. Read through
-    /// [`Self::marker_wait`].
+    /// [`Self::marker_wait`] and [`Self::changes_the_conversation`].
     #[getset(skip)]
     source: Option<Value>,
 }
@@ -80,6 +80,18 @@ impl InboxInput {
             _ => Duration::ZERO,
         }
     }
+
+    /// Whether this is a session start that puts another conversation under
+    /// the agent's name ([`SessionSource::changes_the_conversation`]), so
+    /// mail sent before it may be meant for an earlier one.
+    pub fn changes_the_conversation(&self) -> bool {
+        self.event() == Some(HookEvent::SessionStart)
+            && self
+                .source
+                .as_ref()
+                .and_then(|source| SessionSource::deserialize(source).ok())
+                .is_some_and(SessionSource::changes_the_conversation)
+    }
 }
 
 #[cfg(test)]
@@ -125,5 +137,23 @@ mod tests {
         assert_eq!(unsaid.marker_wait(), SESSION_MARKER_WAIT);
         assert_eq!(compacted.marker_wait(), Duration::ZERO);
         assert_eq!(stop.marker_wait(), Duration::ZERO);
+    }
+
+    /// Only a session start naming a source that changes the conversation
+    /// starts one: not a compaction, a start naming no source, or another
+    /// event carrying a source.
+    #[test]
+    fn only_a_new_conversation_starts_a_session() {
+        let started = read(r#"{"hook_event_name":"SessionStart","source":"startup"}"#);
+        let cleared = read(r#"{"hook_event_name":"SessionStart","source":"clear"}"#);
+        let unsaid = read(r#"{"hook_event_name":"SessionStart"}"#);
+        let compacted = read(r#"{"hook_event_name":"SessionStart","source":"compact"}"#);
+        let stop = read(r#"{"hook_event_name":"Stop","source":"startup"}"#);
+
+        assert!(started.changes_the_conversation());
+        assert!(cleared.changes_the_conversation());
+        assert!(!unsaid.changes_the_conversation());
+        assert!(!compacted.changes_the_conversation());
+        assert!(!stop.changes_the_conversation());
     }
 }

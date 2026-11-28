@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Delivery, EntryPage, EntryPosition, MESSAGE_RETENTION, MESSAGES_KEPT_MAX, Message,
-        MessageBody, Outgoing, SeenAgent, Sent,
+        AgentId, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX, MESSAGE_RETENTION,
+        MESSAGES_KEPT_MAX, Message, MessageBody, Outgoing, SeenAgent, Sent,
     },
     port::Mailbox,
     value::{EpochSeconds, ProjectRoot},
@@ -39,8 +39,8 @@ VALUES (:sender, :recipient, :project, :body, :now) RETURNING id";
 const AGENT_SEEN: &str = "SELECT 1 FROM agents WHERE name = :name";
 /// Drops every message sent before `:cut`.
 const DROP_AGED_MESSAGES: &str = "DELETE FROM messages WHERE sent_at < :cut";
-/// Drops every agent last seen before `:cut`.
-const DROP_AGED_AGENTS: &str = "DELETE FROM agents WHERE seen_at < :cut";
+/// Drops every agent last seen before `:cut`, answering each one's name.
+const DROP_AGED_AGENTS: &str = "DELETE FROM agents WHERE seen_at < :cut RETURNING name";
 /// Drops every message but the newest `:keep`.
 const KEEP_NEWEST: &str = "\
 DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY id DESC LIMIT :keep)";
@@ -53,6 +53,13 @@ const ANY_UNDELIVERED: &str = "\
 SELECT EXISTS (SELECT 1 FROM messages m WHERE m.recipient = :recipient \
   AND m.sent_at >= :kept_since \
   AND m.id > coalesce((SELECT delivered_up_to FROM agents WHERE name = :recipient), 0))";
+/// How many messages to `:recipient` sent at or after `:kept_since` lie past
+/// how far it was delivered, counting at most `:cap`.
+const COUNT_UNDELIVERED: &str = "\
+SELECT count(*) FROM (SELECT 1 FROM messages m WHERE m.recipient = :recipient \
+  AND m.sent_at >= :kept_since \
+  AND m.id > coalesce((SELECT delivered_up_to FROM agents WHERE name = :recipient), 0) \
+  LIMIT :cap)";
 /// Records `:name` as seen at `:now` in `:project`, keeping the project it
 /// was last seen in when this sighting has none, and how far it was
 /// delivered.
@@ -60,6 +67,10 @@ const SEE: &str = "\
 INSERT INTO agents (name, project_id, seen_at) VALUES (:name, :project, :now) \
 ON CONFLICT (name) DO UPDATE SET \
     project_id = coalesce(excluded.project_id, agents.project_id), seen_at = excluded.seen_at";
+/// Marks `:name`'s session started at `:now`, once [`SEE`] has its row.
+const START_SESSION: &str = "UPDATE agents SET session_started_at = :now WHERE name = :name";
+/// When `:name`'s session started, null when none was recorded.
+const SESSION_STARTED: &str = "SELECT session_started_at FROM agents WHERE name = :name";
 /// The agents seen at or after `:since`, the most recently seen first, at
 /// most `:limit`, each with the root of the project it was last seen in.
 const SEEN_AGENTS: &str = "\
@@ -83,6 +94,8 @@ const MESSAGE_BODY: &str = "message body";
 const SEND_TIME: &str = "send time";
 /// What a stored time an agent was seen is called in a refusal.
 const SIGHTING_TIME: &str = "sighting time";
+/// What a stored session start is called in a refusal.
+const SESSION_START_TIME: &str = "session start time";
 
 /// The reads of kept messages: [`SELECT_MESSAGE`] narrowed and ordered by
 /// each one's clause.
@@ -224,19 +237,64 @@ fn see(
 /// Drops every message sent, and every agent last seen, before
 /// [`MESSAGE_RETENTION`] ago, then the oldest messages past what leaves
 /// room for one more under `kept_max`, which a send passes as
-/// [`MESSAGES_KEPT_MAX`].
+/// [`MESSAGES_KEPT_MAX`]. Answers the agents it dropped, a stored name
+/// that is not an agent id left out, as it holds no flag.
 ///
 /// # Errors
 /// Returns a [`ConfigError`] if the messages or agents cannot be written.
-fn prune(conn: &Connection, now: EpochSeconds, kept_max: usize) -> Result<(), ConfigError> {
+fn prune(
+    conn: &Connection,
+    now: EpochSeconds,
+    kept_max: usize,
+) -> Result<Vec<AgentId>, ConfigError> {
     let cut = named_params! { ":cut": kept_since(now) };
     conn.execute(DROP_AGED_MESSAGES, cut).map_err(db_error)?;
-    conn.execute(DROP_AGED_AGENTS, cut).map_err(db_error)?;
+    let names: Vec<String> = conn
+        .prepare(DROP_AGED_AGENTS)
+        .and_then(|mut statement| {
+            statement
+                .query_map(cut, |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })
+        .map_err(db_error)?;
     conn.execute(
         KEEP_NEWEST,
         named_params! { ":keep": count_param(kept_max.saturating_sub(1)) },
     )
     .map_err(db_error)?;
+    Ok(names
+        .iter()
+        .filter_map(|name| AgentId::exactly(name))
+        .collect())
+}
+
+/// Refuses mail for `recipient` once [`MAIL_WAITING_MAX`] messages kept at
+/// `now` wait for it undelivered.
+///
+/// # Errors
+/// Returns [`ConfigError::InboxFull`] for a full inbox, or a
+/// [`ConfigError`] if the messages cannot be read.
+fn ensure_room(
+    conn: &Connection,
+    recipient: &AgentId,
+    now: EpochSeconds,
+) -> Result<(), ConfigError> {
+    let waiting: i64 = conn
+        .query_row(
+            COUNT_UNDELIVERED,
+            named_params! {
+                ":recipient": recipient.as_ref(),
+                ":kept_since": kept_since(now),
+                ":cap": count_param(MAIL_WAITING_MAX),
+            },
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if waiting >= count_param(MAIL_WAITING_MAX) {
+        return Err(ConfigError::InboxFull {
+            recipient: recipient.clone(),
+        });
+    }
     Ok(())
 }
 
@@ -250,7 +308,8 @@ impl Mailbox for SqliteStore {
             .map_or_else(|| sender.clone(), AgentId::author);
         self.write(|conn| {
             let now = epoch_now();
-            prune(conn, now, MESSAGES_KEPT_MAX)?;
+            let forgotten = prune(conn, now, MESSAGES_KEPT_MAX)?;
+            ensure_room(conn, recipient, now)?;
             let project_id = project_id(conn, project)?;
             if let Some(agent) = &agent {
                 see(conn, agent, project_id, now)?;
@@ -280,7 +339,26 @@ impl Mailbox for SqliteStore {
             Ok(Sent::builder()
                 .id(message_id(id)?)
                 .recipient_seen(recipient_seen)
+                .forgotten(forgotten)
                 .build())
+        })
+    }
+
+    fn start_session(
+        &self,
+        agent: &AgentId,
+        project: Option<&ProjectRoot>,
+    ) -> Result<(), ConfigError> {
+        self.write(|conn| {
+            let now = epoch_now();
+            let project_id = project_id(conn, project)?;
+            see(conn, agent, project_id, now)?;
+            conn.execute(START_SESSION, named_params! {
+                ":name": agent.as_ref(),
+                ":now": epoch_param(now),
+            })
+            .map_err(db_error)?;
+            Ok(())
         })
     }
 
@@ -306,7 +384,22 @@ impl Mailbox for SqliteStore {
             )?;
             let more = messages.len() > limit;
             messages.truncate(limit);
-            Ok(Delivery::builder().messages(messages).more(more).build())
+            let started: Option<i64> = conn
+                .query_row(
+                    SESSION_STARTED,
+                    named_params! { ":name": recipient.as_ref() },
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            Ok(Delivery::builder()
+                .messages(messages)
+                .more(more)
+                .session_started(
+                    started
+                        .map(|secs| epoch_from_secs(SESSION_START_TIME, secs))
+                        .transpose()?,
+                )
+                .build())
         })
     }
 
@@ -569,6 +662,57 @@ mod tests {
         assert_eq!(store.latest_messages(0).unwrap().len(), 0);
     }
 
+    /// A delivery carries when the recipient's session started, so mail
+    /// sent before it reads as such and mail sent after does not; no start
+    /// recorded marks nothing.
+    #[test]
+    fn a_delivery_tells_mail_from_before_the_session() {
+        let (store, scratch) = fresh_store();
+        send(&store, "for the last agent");
+        let conn = Connection::open(database(&scratch)).unwrap();
+        conn.execute("UPDATE messages SET sent_at = sent_at - 60", [])
+            .unwrap();
+        let unmarked = store.waiting(&agent(RECIPIENT), None, 4).unwrap();
+        assert_eq!(*unmarked.session_started(), None);
+
+        store.start_session(&agent(RECIPIENT), None).unwrap();
+        send(&store, "for this one");
+
+        let delivery = store.waiting(&agent(RECIPIENT), None, 4).unwrap();
+        let earlier: Vec<bool> = delivery
+            .messages()
+            .iter()
+            .map(|message| delivery.before_session(message))
+            .collect();
+        assert_eq!(earlier, [true, false]);
+    }
+
+    /// A recipient with the most undelivered mail waiting refuses more until
+    /// it reads some, storing nothing; mail to another agent still goes.
+    #[test]
+    fn a_full_inbox_refuses_until_it_is_read() {
+        let (store, _scratch) = fresh_store();
+        for _ in 0..MAIL_WAITING_MAX {
+            send(&store, "ping");
+        }
+
+        let refused = store
+            .send(&letter(agent(SENDER).author(), RECIPIENT, None, "one more"))
+            .unwrap_err();
+
+        assert!(
+            matches!(refused, ConfigError::InboxFull { .. }),
+            "{refused}"
+        );
+        let kept = store.latest_messages(MAIL_WAITING_MAX + 1).unwrap();
+        assert_eq!(kept.len(), MAIL_WAITING_MAX);
+        store
+            .send(&letter(agent(SENDER).author(), "other", None, "fine"))
+            .unwrap();
+        delivered(&store, 1);
+        send(&store, "after a read");
+    }
+
     /// Past the most messages kept, a prune drops the oldest, leaving room
     /// for the one being sent, so a sender in a loop cannot grow the store.
     #[test]
@@ -605,7 +749,7 @@ mod tests {
     }
 
     /// A send drops every message and agent past the retention, and only
-    /// those.
+    /// those, and names the agents it dropped.
     #[test]
     fn a_send_prunes_what_aged_out() {
         let (store, scratch) = fresh_store();
@@ -618,8 +762,9 @@ mod tests {
         conn.execute("UPDATE agents SET seen_at = ?1", params![aged])
             .unwrap();
 
-        send(&store, "new");
+        let sent = send(&store, "new");
 
+        assert!(sent.forgotten().contains(&agent("gone")), "{sent:?}");
         assert_eq!(bodies(store.messages(None, None, 4).unwrap().entries()), [
             "new"
         ]);

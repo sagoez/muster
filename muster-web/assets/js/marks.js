@@ -47,12 +47,14 @@ const ICON_COLORS = {
 /** The icon a process with an unknown slug wears. */
 const FALLBACK_ICON = "terminal";
 
+/** The kind of the person at the CLI, who writes as no agent. */
+export const HUMAN_AUTHOR = "human";
 /** The mark, colour and title of each note author, by its kind. */
 const AUTHORS = {
   claude: { asset: "icons/brands/claude.svg", color: "#d97757", title: "Claude" },
   codex: { asset: "icons/lucide/bot.svg", color: "#10a37f", title: "Codex" },
   agent: { asset: "icons/lucide/bot.svg", color: "#a1a2a8", title: "Agent" },
-  human: { asset: "icons/lucide/user.svg", color: "#f1f1f3", title: "You" },
+  [HUMAN_AUTHOR]: { asset: "icons/lucide/user.svg", color: "#f1f1f3", title: "You" },
 };
 /** The author an unknown kind is drawn as. */
 const FALLBACK_AUTHOR = "agent";

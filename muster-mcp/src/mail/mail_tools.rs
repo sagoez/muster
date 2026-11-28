@@ -66,7 +66,8 @@ impl MusterMcp {
             those hooks only reads it with message_list. Takes to, the agent's name as \
             message_agents lists it, and body, at most <message-body-max-bytes> bytes. Messages \
             reach agents of any project on this machine and are kept for \
-            <message-retention-days> days. Returns {sent_to, seen}, with you (the label your \
+            <message-retention-days> days. A send to an agent with <mail-waiting-max> messages \
+            it has not read is refused until it reads some. Returns {sent_to, seen}, with you (the label your \
             writes carry, not an address: message_agents' you is the name others send you \
             messages to) the first time; seen is false when no agent by that name was ever \
             seen, so the name may be mistyped."

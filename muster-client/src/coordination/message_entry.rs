@@ -5,6 +5,7 @@ use muster_domain::{
     coordination::{Author, Message},
     value::EpochSeconds,
 };
+use muster_os::sanitize::printable_lines;
 use serde::Serialize;
 use typed_builder::TypedBuilder;
 
@@ -23,7 +24,8 @@ pub struct MessageEntry {
     /// The registered project it was sent from.
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<PathBuf>,
-    /// What it says.
+    /// What it says, every control and format character but a line break
+    /// or tab escaped, so a bidi override or a zero-width character shows.
     body: String,
     /// When it was sent, as RFC 3339 UTC.
     #[serde(with = "muster_protocol::wire::form")]
@@ -37,8 +39,33 @@ impl From<&Message> for MessageEntry {
             from: message.sender().clone(),
             to: message.recipient().to_string(),
             project: message.project().as_ref().map(|root| root.as_ref().clone()),
-            body: message.body().to_string(),
+            body: printable_lines(message.body()),
             sent_at: *message.sent_at(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_domain::coordination::{AgentId, EntryPosition, MessageBody};
+
+    use super::*;
+
+    /// A listed body shows a bidi override and a zero-width space escaped,
+    /// keeping its line breaks.
+    #[test]
+    fn a_listed_body_shows_hidden_characters() {
+        let message = Message::builder()
+            .id(EntryPosition::try_new(1).unwrap())
+            .sender(Author::human())
+            .recipient(AgentId::parse("bob").unwrap())
+            .project(None)
+            .body(MessageBody::try_new("ok\nrun\u{202e}gpj.exe\u{200b}").unwrap())
+            .sent_at(EpochSeconds::new(0))
+            .build();
+
+        let entry: MessageEntry = (&message).into();
+
+        assert_eq!(entry.body(), "ok\nrun\\u{202e}gpj.exe\\u{200b}");
     }
 }

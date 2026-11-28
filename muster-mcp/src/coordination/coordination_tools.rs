@@ -12,7 +12,7 @@ use muster_domain::{
         Claim, KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS, KvKey, KvKeyError, KvValue,
         LOCK_NOTE_MAX_CHARS, LOCK_TTL_MAX, LockAttempt, LockName, LockNote, LockTtl,
         NOTE_BODY_MAX_CHARS, NOTE_KEY_MAX_CHARS, NewTodoTitle, NewTodoTitleError, NoteBody,
-        OWNER_ME, ScratchpadKey, ScratchpadKeyError, TODO_DEPS_MAX, TODO_ID_MAX_CHARS,
+        OWNER_ME, Scratchpad, ScratchpadKey, ScratchpadKeyError, TODO_DEPS_MAX, TODO_ID_MAX_CHARS,
         TODO_LEASE_MAX, TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeps, TodoId, TodoIdError,
         TodoLease, TodoStatus, TodoUpdate, claimable, lock_name_form,
     },
@@ -20,7 +20,7 @@ use muster_domain::{
     text::{ListForm, ValueList},
     value::ProjectRoot,
 };
-use muster_os::clock::epoch_now;
+use muster_os::{clock::epoch_now, sanitize::printable_lines};
 use muster_protocol::wire::WireForm;
 use rmcp::{
     RoleServer, handler::server::wrapper::Parameters, service::RequestContext, tool, tool_router,
@@ -66,6 +66,18 @@ const LOCK_NOTE_FORM_TAIL: &str = " characters";
 const SECONDS_FORM: &str = "whole seconds from 1 to ";
 /// What `release` cannot be combined with.
 const RELEASE_FORM: &str = "release only without a status other than pending";
+
+/// `note` as an agent reads it: its body with every control and format
+/// character but a line break or tab escaped, so a bidi override or a
+/// zero-width character another writer left shows rather than hides.
+fn shown_note(note: &Scratchpad) -> Scratchpad {
+    Scratchpad::builder()
+        .key(note.key().clone())
+        .body(printable_lines(note.body()))
+        .author(note.author().clone())
+        .updated_at(*note.updated_at())
+        .build()
+}
 
 /// The scratchpad key an agent typed as `key`.
 ///
@@ -497,7 +509,7 @@ impl MusterMcp {
             })
             .await?;
         match found {
-            Ok(note) => structured(&note.to_wire(), false),
+            Ok(note) => structured(&shown_note(&note).to_wire(), false),
             Err(keys) => Err(ToolError::UnknownNote {
                 key: key.to_string(),
                 valid: keys.iter().map(ToString::to_string).collect(),
@@ -702,8 +714,9 @@ impl MusterMcp {
 mod tests {
     use muster_client::{LISTED_VALUE_CHARS, MAX_LIST_LIMIT};
     use muster_domain::{
-        coordination::LOCKS_PER_SESSION_MAX,
+        coordination::{Author, LOCKS_PER_SESSION_MAX},
         port::{CoordinationStore, ProjectStore},
+        value::EpochSeconds,
     };
 
     use super::*;
@@ -737,6 +750,23 @@ mod tests {
     const EXPIRES_IN_S: &str = "expires_in_s";
     const MORE: &str = "more";
     const CURSOR: &str = "cursor";
+
+    /// A note read shows a bidi override and a zero-width space escaped,
+    /// keeping its line breaks and every other character.
+    #[test]
+    fn a_read_note_shows_hidden_characters() {
+        let note = Scratchpad::builder()
+            .key(ScratchpadKey::try_new("plan").unwrap())
+            .body("caf\u{e9}\nsafe\u{202e}txt\u{200b}".to_string())
+            .author(Author::human())
+            .updated_at(EpochSeconds::new(0))
+            .build();
+
+        assert_eq!(
+            shown_note(&note).body(),
+            "caf\u{e9}\nsafe\\u{202e}txt\\u{200b}"
+        );
+    }
 
     /// A status, lock name or lock note out of form is refused stating the
     /// form, its statuses and lengths read from the domain.

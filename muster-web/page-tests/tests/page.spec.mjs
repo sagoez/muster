@@ -277,6 +277,10 @@ test("the mail panel shows what agents told each other, as text, and follows new
   fake.send({ kind: "mail", seq: 3, messages: [letter(3, "dave", "and tested"), letter(2, "carol", "the api is up")], more: true });
   await expect(page.locator("button#mail-chip")).toContainText("2+ messages");
 
+  const fromCli = { ...letter(4, "erin", "from a terminal"), sender: "human", label: "human" };
+  fake.send({ kind: "mail", seq: 4, messages: [fromCli], more: false });
+  await expect(panel.locator("article").first().locator(".meta b")).toHaveText("muster CLI");
+
   await page.locator("button#notes-chip").click();
   await expect(panel).toHaveCount(0);
   await expect(page.locator("section#notes")).toBeVisible();

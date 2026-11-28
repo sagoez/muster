@@ -17,10 +17,22 @@ pub trait Mailbox {
     /// Returns a [`ConfigError`] if the store cannot be read or written.
     fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError>;
 
+    /// Records that a new session of `agent` started now, seen in
+    /// `project`: a name such as a herdr pane's is reused by the next agent
+    /// there, so a delivery marks the mail sent before this.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be written.
+    fn start_session(
+        &self,
+        agent: &AgentId,
+        project: Option<&ProjectRoot>,
+    ) -> Result<(), ConfigError>;
+
     /// At most `limit` of the messages `recipient` was not yet delivered,
     /// oldest first, left undelivered until [`Mailbox::acknowledge`] marks
     /// them, so a message a hook never got to show waits for the next one.
-    /// Sees `recipient` in `project`.
+    /// Sees `recipient` in `project`, and carries when its session started.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.

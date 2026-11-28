@@ -1,6 +1,6 @@
 // The mail panel: what agents told each other, on every floor.
 import { ago } from "./format.js";
-import { AuthorMark, PANEL, authorTitle, html } from "./marks.js";
+import { AuthorMark, HUMAN_AUTHOR, PANEL, authorTitle, html } from "./marks.js";
 import { now } from "./stream.js";
 
 /** The panel's title and what it says under it. */
@@ -10,6 +10,13 @@ const SUBTITLE = "what agents told each other, on every floor";
 const NO_MAIL = "No messages between agents yet.";
 /** Between a message's sender and its recipient. */
 const TO = "to";
+/** Credits a message sent through the CLI, as agents read it: anyone on the machine may have run it. */
+const VIA_CLI = "muster CLI";
+
+/** Who sent a message of the kind `sender`: the CLI by name, an agent by its kind. */
+function senderTitle(sender) {
+  return sender === HUMAN_AUTHOR ? VIA_CLI : authorTitle(sender);
+}
 
 /** One message: who sent it to whom, from where, when, and its body as text. */
 function Letter({ letter, time }) {
@@ -17,7 +24,7 @@ function Letter({ letter, time }) {
     <span class="who" title=${letter.label}><${AuthorMark} author=${letter.sender} /></span>
     <div>
       <div class="meta">
-        <b title=${letter.label}>${authorTitle(letter.sender)}</b><span>${TO} ${letter.to}</span>
+        <b title=${letter.label}>${senderTitle(letter.sender)}</b><span>${TO} ${letter.to}</span>
         ${letter.project && html`<span>${letter.project}</span>`}<span>${ago(letter.at, time)}</span>
       </div>
       <p>${letter.body}</p>

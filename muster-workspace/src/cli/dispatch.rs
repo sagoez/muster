@@ -413,6 +413,7 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
                 .cursor(cursor.as_deref())
                 .state(store)
                 .flags(invocation.ports().mail_flags().as_ref())
+                .project_named(invocation.project_flag().is_some())
                 .build()
                 .run()
         }),

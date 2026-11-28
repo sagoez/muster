@@ -1,0 +1,709 @@
+use std::path::PathBuf;
+
+use muster_domain::{
+    config::ConfigError,
+    coordination::{
+        AgentId, Delivery, EntryPage, EntryPosition, MESSAGE_RETENTION, MESSAGES_KEPT_MAX, Message,
+        MessageBody, Outgoing, SeenAgent, Sent,
+    },
+    port::Mailbox,
+    value::{EpochSeconds, ProjectRoot},
+};
+use muster_os::clock::epoch_now;
+use rusqlite::{Connection, OptionalExtension, Row, named_params};
+use strum::EnumProperty;
+
+use crate::{
+    coordination::coordination_rows::{author_from, collect},
+    sqlite_store::{
+        SqliteStore, corrupt, count_param, db_error, epoch_from_secs, epoch_param, refused,
+    },
+    state::project_rows::{FOLDER_NOT_ABSOLUTE, find_project},
+};
+
+/// Selects the message columns [`message_from_row`] reads by name, each
+/// with the root of the project it was sent from, of the messages sent at
+/// or after `:kept_since`, so mail past the retention never shows even
+/// when no send has pruned it yet.
+const SELECT_MESSAGE: &str = "\
+SELECT m.id, m.sender, m.recipient, p.root AS project, m.body, m.sent_at \
+FROM messages m LEFT JOIN projects p ON p.id = m.project_id \
+WHERE m.sent_at >= :kept_since";
+/// The property holding what a [`MessageRead`] adds to [`SELECT_MESSAGE`].
+const CLAUSE: &str = "clause";
+/// Stores a message, answering its id.
+const INSERT_MESSAGE: &str = "\
+INSERT INTO messages (sender, recipient, project_id, body, sent_at) \
+VALUES (:sender, :recipient, :project, :body, :now) RETURNING id";
+/// Whether an agent named `:name` was ever seen.
+const AGENT_SEEN: &str = "SELECT 1 FROM agents WHERE name = :name";
+/// Drops every message sent before `:cut`.
+const DROP_AGED_MESSAGES: &str = "DELETE FROM messages WHERE sent_at < :cut";
+/// Drops every agent last seen before `:cut`.
+const DROP_AGED_AGENTS: &str = "DELETE FROM agents WHERE seen_at < :cut";
+/// Drops every message but the newest `:keep`.
+const KEEP_NEWEST: &str = "\
+DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY id DESC LIMIT :keep)";
+/// Moves how far `:recipient` was delivered up to `:through`, never back.
+const ACKNOWLEDGE: &str = "\
+UPDATE agents SET delivered_up_to = max(delivered_up_to, :through) WHERE name = :recipient";
+/// Whether any message to `:recipient` sent at or after `:kept_since` lies
+/// past how far it was delivered.
+const ANY_UNDELIVERED: &str = "\
+SELECT EXISTS (SELECT 1 FROM messages m WHERE m.recipient = :recipient \
+  AND m.sent_at >= :kept_since \
+  AND m.id > coalesce((SELECT delivered_up_to FROM agents WHERE name = :recipient), 0))";
+/// Records `:name` as seen at `:now` in `:project`, keeping the project it
+/// was last seen in when this sighting has none, and how far it was
+/// delivered.
+const SEE: &str = "\
+INSERT INTO agents (name, project_id, seen_at) VALUES (:name, :project, :now) \
+ON CONFLICT (name) DO UPDATE SET \
+    project_id = coalesce(excluded.project_id, agents.project_id), seen_at = excluded.seen_at";
+/// The agents seen at or after `:since`, the most recently seen first, at
+/// most `:limit`, each with the root of the project it was last seen in.
+const SEEN_AGENTS: &str = "\
+SELECT a.name, p.root AS project, a.seen_at FROM agents a \
+LEFT JOIN projects p ON p.id = a.project_id \
+WHERE a.seen_at >= :since ORDER BY a.seen_at DESC, a.name LIMIT :limit";
+/// The position a listing starts after when none is given: before every
+/// message.
+const PAGE_START: i64 = 0;
+/// What a stored recipient or agent name is called in a refusal.
+const AGENT_NAME: &str = "agent name";
+/// Why a stored agent name that is not one as written is refused.
+const NOT_AN_AGENT_ID: &str = "it does not read as an agent id";
+/// What a stored project root is called in a refusal.
+const PROJECT_ROOT: &str = "project root";
+/// What a stored message id is called in a refusal.
+const MESSAGE_ID: &str = "message id";
+/// What a stored message body is called in a refusal.
+const MESSAGE_BODY: &str = "message body";
+/// What a stored send time is called in a refusal.
+const SEND_TIME: &str = "send time";
+/// What a stored time an agent was seen is called in a refusal.
+const SIGHTING_TIME: &str = "sighting time";
+
+/// The reads of kept messages: [`SELECT_MESSAGE`] narrowed and ordered by
+/// each one's clause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumProperty)]
+enum MessageRead {
+    /// The messages after `:after`, to `:recipient` or to anyone when it is
+    /// NULL, oldest first, at most `:limit`.
+    #[strum(props(clause = "\
+AND m.id > :after AND (:recipient IS NULL OR m.recipient = :recipient) \
+ORDER BY m.id LIMIT :limit"))]
+    Page,
+    /// The newest messages to anyone, newest first, at most `:limit`.
+    #[strum(props(clause = "ORDER BY m.id DESC LIMIT :limit"))]
+    Latest,
+    /// The messages to `:recipient` past how far it was delivered, oldest
+    /// first, at most `:limit`.
+    #[strum(props(clause = "\
+AND m.recipient = :recipient \
+AND m.id > (SELECT delivered_up_to FROM agents WHERE name = :recipient) \
+ORDER BY m.id LIMIT :limit"))]
+    Undelivered,
+}
+
+impl MessageRead {
+    /// The whole statement.
+    fn sql(self) -> String {
+        format!(
+            "{SELECT_MESSAGE} {}",
+            self.get_str(CLAUSE).unwrap_or_default()
+        )
+    }
+}
+
+/// The earliest send time still kept at `now`, [`MESSAGE_RETENTION`] before
+/// it, as a seconds column holds it.
+fn kept_since(now: EpochSeconds) -> i64 {
+    epoch_param(now.before(MESSAGE_RETENTION))
+}
+
+/// The position a stored message `id` holds.
+///
+/// # Errors
+/// Returns a refusal for an id no message can hold.
+fn message_id(id: i64) -> Result<EntryPosition, ConfigError> {
+    EntryPosition::try_new(id).map_err(|error| refused(MESSAGE_ID, &error))
+}
+
+/// The row id of the project registered at `root`; none for no project or
+/// one not registered.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the projects cannot be read.
+fn project_id(conn: &Connection, root: Option<&ProjectRoot>) -> Result<Option<i64>, ConfigError> {
+    Ok(root
+        .map(|root| find_project(conn, root))
+        .transpose()?
+        .flatten()
+        .map(|(id, _)| id))
+}
+
+/// The agent id a stored `name` holds, exactly as written.
+///
+/// # Errors
+/// Returns a corruption error for a name that is not an agent id as written.
+fn agent_from(name: &str) -> Result<AgentId, ConfigError> {
+    AgentId::exactly(name).ok_or_else(|| corrupt(AGENT_NAME, NOT_AN_AGENT_ID))
+}
+
+/// The project a stored root names, none for a message or agent with no
+/// project.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the column does not read or holds a root
+/// that is not absolute.
+fn project_from(row: &Row) -> Result<Option<ProjectRoot>, ConfigError> {
+    let root: Option<String> = row.get("project").map_err(db_error)?;
+    root.map(|root| {
+        ProjectRoot::try_new(PathBuf::from(root))
+            .map_err(|_| corrupt(PROJECT_ROOT, FOLDER_NOT_ABSOLUTE))
+    })
+    .transpose()
+}
+
+/// Reads a [`SELECT_MESSAGE`] row.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if a column does not read or holds a value out
+/// of form.
+fn message_from_row(row: &Row) -> Result<Message, ConfigError> {
+    let id: i64 = row.get("id").map_err(db_error)?;
+    let sender: String = row.get("sender").map_err(db_error)?;
+    let recipient: String = row.get("recipient").map_err(db_error)?;
+    let sent_at: i64 = row.get("sent_at").map_err(db_error)?;
+    let body: String = row.get("body").map_err(db_error)?;
+    Ok(Message::builder()
+        .id(message_id(id)?)
+        .sender(author_from(&sender)?)
+        .recipient(agent_from(&recipient)?)
+        .project(project_from(row)?)
+        .body(MessageBody::try_new(body).map_err(|error| refused(MESSAGE_BODY, &error))?)
+        .sent_at(epoch_from_secs(SEND_TIME, sent_at)?)
+        .build())
+}
+
+/// Reads a [`SEEN_AGENTS`] row.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if a column does not read or holds a value out
+/// of form.
+fn seen_agent_from_row(row: &Row) -> Result<SeenAgent, ConfigError> {
+    let name: String = row.get("name").map_err(db_error)?;
+    let seen_at: i64 = row.get("seen_at").map_err(db_error)?;
+    Ok(SeenAgent::builder()
+        .name(agent_from(&name)?)
+        .project(project_from(row)?)
+        .seen_at(epoch_from_secs(SIGHTING_TIME, seen_at)?)
+        .build())
+}
+
+/// Records `agent` as seen at `now` in the project `project_id`.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the agents cannot be written.
+fn see(
+    conn: &Connection,
+    agent: &AgentId,
+    project_id: Option<i64>,
+    now: EpochSeconds,
+) -> Result<(), ConfigError> {
+    conn.execute(SEE, named_params! {
+        ":name": agent.as_ref(),
+        ":project": project_id,
+        ":now": epoch_param(now),
+    })
+    .map_err(db_error)?;
+    Ok(())
+}
+
+/// Drops every message sent, and every agent last seen, before
+/// [`MESSAGE_RETENTION`] ago, then the oldest messages past what leaves
+/// room for one more under `kept_max`, which a send passes as
+/// [`MESSAGES_KEPT_MAX`].
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the messages or agents cannot be written.
+fn prune(conn: &Connection, now: EpochSeconds, kept_max: usize) -> Result<(), ConfigError> {
+    let cut = named_params! { ":cut": kept_since(now) };
+    conn.execute(DROP_AGED_MESSAGES, cut).map_err(db_error)?;
+    conn.execute(DROP_AGED_AGENTS, cut).map_err(db_error)?;
+    conn.execute(
+        KEEP_NEWEST,
+        named_params! { ":keep": count_param(kept_max.saturating_sub(1)) },
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
+impl Mailbox for SqliteStore {
+    fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError> {
+        let (sender, recipient) = (message.sender(), message.recipient());
+        let (project, body) = (message.project().as_ref(), message.body());
+        let agent = AgentId::of(sender);
+        let bare = agent
+            .as_ref()
+            .map_or_else(|| sender.clone(), AgentId::author);
+        self.write(|conn| {
+            let now = epoch_now();
+            prune(conn, now, MESSAGES_KEPT_MAX)?;
+            let project_id = project_id(conn, project)?;
+            if let Some(agent) = &agent {
+                see(conn, agent, project_id, now)?;
+            }
+            let id: i64 = conn
+                .query_row(
+                    INSERT_MESSAGE,
+                    named_params! {
+                        ":sender": bare.label(),
+                        ":recipient": recipient.as_ref(),
+                        ":project": project_id,
+                        ":body": body.as_ref(),
+                        ":now": epoch_param(now),
+                    },
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            let recipient_seen = conn
+                .query_row(
+                    AGENT_SEEN,
+                    named_params! { ":name": recipient.as_ref() },
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(db_error)?
+                .is_some();
+            Ok(Sent::builder()
+                .id(message_id(id)?)
+                .recipient_seen(recipient_seen)
+                .build())
+        })
+    }
+
+    fn waiting(
+        &self,
+        recipient: &AgentId,
+        project: Option<&ProjectRoot>,
+        limit: usize,
+    ) -> Result<Delivery, ConfigError> {
+        self.write(|conn| {
+            let now = epoch_now();
+            let project_id = project_id(conn, project)?;
+            see(conn, recipient, project_id, now)?;
+            let mut messages = collect(
+                conn,
+                &MessageRead::Undelivered.sql(),
+                named_params! {
+                    ":kept_since": kept_since(now),
+                    ":recipient": recipient.as_ref(),
+                    ":limit": count_param(limit.saturating_add(1)),
+                },
+                message_from_row,
+            )?;
+            let more = messages.len() > limit;
+            messages.truncate(limit);
+            Ok(Delivery::builder().messages(messages).more(more).build())
+        })
+    }
+
+    fn acknowledge(
+        &self,
+        recipient: &AgentId,
+        through: Option<EntryPosition>,
+    ) -> Result<bool, ConfigError> {
+        self.write(|conn| {
+            if let Some(through) = through {
+                conn.execute(ACKNOWLEDGE, named_params! {
+                    ":through": through.into_inner(),
+                    ":recipient": recipient.as_ref(),
+                })
+                .map_err(db_error)?;
+            }
+            conn.query_row(
+                ANY_UNDELIVERED,
+                named_params! {
+                    ":recipient": recipient.as_ref(),
+                    ":kept_since": kept_since(epoch_now()),
+                },
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+        })
+    }
+
+    fn messages(
+        &self,
+        recipient: Option<&AgentId>,
+        after: Option<EntryPosition>,
+        limit: usize,
+    ) -> Result<EntryPage<Message>, ConfigError> {
+        self.read(|conn| {
+            let rows = collect(
+                conn,
+                &MessageRead::Page.sql(),
+                named_params! {
+                    ":kept_since": kept_since(epoch_now()),
+                    ":after": after.map_or(PAGE_START, EntryPosition::into_inner),
+                    ":recipient": recipient.map(AsRef::<str>::as_ref),
+                    ":limit": count_param(limit.saturating_add(1)),
+                },
+                |row| message_from_row(row).map(|message| (*message.id(), message)),
+            )?;
+            Ok(EntryPage::of(rows, limit))
+        })
+    }
+
+    fn latest_messages(&self, limit: usize) -> Result<Vec<Message>, ConfigError> {
+        self.read(|conn| {
+            collect(
+                conn,
+                &MessageRead::Latest.sql(),
+                named_params! {
+                    ":kept_since": kept_since(epoch_now()),
+                    ":limit": count_param(limit),
+                },
+                message_from_row,
+            )
+        })
+    }
+
+    fn seen_agents(
+        &self,
+        since: EpochSeconds,
+        limit: usize,
+    ) -> Result<Vec<SeenAgent>, ConfigError> {
+        self.read(|conn| {
+            collect(
+                conn,
+                SEEN_AGENTS,
+                named_params! {
+                    ":since": epoch_param(since),
+                    ":limit": count_param(limit),
+                },
+                seen_agent_from_row,
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use muster_domain::{coordination::Author, port::StackStore, value::ONE_DAY};
+    use rusqlite::{Connection, params};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::test_support::{database, fresh_store, spec};
+
+    /// The agent every test message is sent to.
+    const RECIPIENT: &str = "herdr-pane-3";
+    /// The agent sending them.
+    const SENDER: &str = "agent-6b73f9b0d2a1";
+
+    /// A moment a day past the retention, as a seconds column holds it,
+    /// for a row aged out.
+    fn aged() -> i64 {
+        epoch_param(epoch_now().before(MESSAGE_RETENTION + ONE_DAY))
+    }
+
+    /// The agent id `name`.
+    fn agent(name: &str) -> AgentId {
+        AgentId::parse(name).unwrap()
+    }
+
+    /// The body `text`.
+    fn body(text: &str) -> MessageBody {
+        MessageBody::try_new(text).unwrap()
+    }
+
+    /// Sends `text` from [`SENDER`] to [`RECIPIENT`] outside any project.
+    fn send(store: &SqliteStore, text: &str) -> Sent {
+        store
+            .send(&letter(agent(SENDER).author(), RECIPIENT, None, text))
+            .unwrap()
+    }
+
+    /// The message `text` from `sender` to `to`, sent from `project`.
+    fn letter(sender: Author, to: &str, project: Option<&ProjectRoot>, text: &str) -> Outgoing {
+        Outgoing::builder()
+            .sender(sender)
+            .recipient(agent(to))
+            .project(project.cloned())
+            .body(body(text))
+            .build()
+    }
+
+    /// The bodies of `messages`.
+    fn bodies(messages: &[Message]) -> Vec<&str> {
+        messages
+            .iter()
+            .map(|message| message.body().as_str())
+            .collect()
+    }
+
+    /// Registers a project at a fresh folder under `scratch`.
+    fn project(store: &SqliteStore, scratch: &TempDir) -> ProjectRoot {
+        let dir = scratch.path().join("shop");
+        fs::create_dir_all(&dir).unwrap();
+        let root = ProjectRoot::try_new(dir.canonicalize().unwrap()).unwrap();
+        store
+            .add_process(&root, &spec("web", "true"), &Author::human())
+            .unwrap();
+        root
+    }
+
+    /// A message reaches its recipient once, mail sent before the recipient
+    /// was ever seen included, and the send says whether it was seen.
+    #[test]
+    fn a_message_is_delivered_once() {
+        let (store, _scratch) = fresh_store();
+
+        assert!(!send(&store, "first").recipient_seen());
+        let first = delivered(&store, 4);
+        assert_eq!(bodies(first.messages()), ["first"]);
+        assert_eq!(first.messages()[0].sender(), &agent(SENDER).author());
+        assert!(!first.more());
+
+        assert!(send(&store, "second").recipient_seen());
+        let next = delivered(&store, 4);
+        assert_eq!(bodies(next.messages()), ["second"]);
+        assert!(delivered(&store, 4).messages().is_empty());
+    }
+
+    /// Mail read but never acknowledged waits for the next read, and an
+    /// acknowledgement says whether more remain and never moves the mark
+    /// back, so a slower hook acknowledging older mail loses nothing.
+    #[test]
+    fn mail_waits_until_it_is_acknowledged() {
+        let (store, _scratch) = fresh_store();
+        send(&store, "one");
+        send(&store, "two");
+
+        let unshown = store.waiting(&agent(RECIPIENT), None, 1).unwrap();
+        assert_eq!(bodies(unshown.messages()), ["one"]);
+        let again = store.waiting(&agent(RECIPIENT), None, 2).unwrap();
+        assert_eq!(bodies(again.messages()), ["one", "two"]);
+
+        assert!(
+            !store
+                .acknowledge(&agent(RECIPIENT), again.through())
+                .unwrap()
+        );
+        assert!(
+            !store
+                .acknowledge(&agent(RECIPIENT), unshown.through())
+                .unwrap()
+        );
+        assert!(delivered(&store, 4).messages().is_empty());
+
+        send(&store, "three");
+        assert!(store.acknowledge(&agent(RECIPIENT), None).unwrap());
+    }
+
+    /// What waits for the recipient, now shown and acknowledged.
+    fn delivered(store: &SqliteStore, limit: usize) -> Delivery {
+        let delivery = store.waiting(&agent(RECIPIENT), None, limit).unwrap();
+        store
+            .acknowledge(&agent(RECIPIENT), delivery.through())
+            .unwrap();
+        delivery
+    }
+
+    /// A delivery holds at most its limit, oldest first, and says more wait;
+    /// the next one carries them.
+    #[test]
+    fn a_delivery_stops_at_its_limit() {
+        let (store, _scratch) = fresh_store();
+        for text in ["one", "two", "three"] {
+            send(&store, text);
+        }
+
+        let first = delivered(&store, 2);
+        assert_eq!(bodies(first.messages()), ["one", "two"]);
+        assert!(first.more());
+        let rest = delivered(&store, 2);
+        assert_eq!(bodies(rest.messages()), ["three"]);
+        assert!(!rest.more());
+    }
+
+    /// A listing pages by position, for one recipient or for anyone, and
+    /// keeps what was delivered.
+    #[test]
+    fn messages_list_by_recipient_and_page() {
+        let (store, _scratch) = fresh_store();
+        send(&store, "one");
+        store
+            .send(&letter(Author::human(), "reviewer", None, "other"))
+            .unwrap();
+        send(&store, "two");
+        delivered(&store, 4);
+
+        let all = store.messages(None, None, 2).unwrap();
+        assert_eq!(bodies(all.entries()), ["one", "other"]);
+        let rest = store.messages(None, *all.next(), 2).unwrap();
+        assert_eq!(bodies(rest.entries()), ["two"]);
+        assert_eq!(rest.next(), &None);
+
+        let mine = store.messages(Some(&agent(RECIPIENT)), None, 4).unwrap();
+        assert_eq!(bodies(mine.entries()), ["one", "two"]);
+        let theirs = store.messages(Some(&agent("reviewer")), None, 4).unwrap();
+        assert_eq!(theirs.entries()[0].sender(), &Author::human());
+    }
+
+    /// The latest messages are the newest to anyone, newest first, at most
+    /// the limit.
+    #[test]
+    fn the_latest_messages_are_the_newest_first() {
+        let (store, _scratch) = fresh_store();
+        for text in ["one", "two", "three"] {
+            send(&store, text);
+        }
+
+        assert_eq!(bodies(&store.latest_messages(2).unwrap()), ["three", "two"]);
+        assert_eq!(store.latest_messages(0).unwrap().len(), 0);
+    }
+
+    /// Past the most messages kept, a prune drops the oldest, leaving room
+    /// for the one being sent, so a sender in a loop cannot grow the store.
+    #[test]
+    fn a_prune_keeps_only_the_newest_past_the_cap() {
+        let (store, scratch) = fresh_store();
+        for text in ["one", "two", "three", "four"] {
+            send(&store, text);
+        }
+
+        let conn = Connection::open(database(&scratch)).unwrap();
+        prune(&conn, epoch_now(), 3).unwrap();
+
+        assert_eq!(bodies(&store.latest_messages(10).unwrap()), [
+            "four", "three"
+        ]);
+    }
+
+    /// Mail past the retention is never delivered, listed or counted as
+    /// waiting, though no send has pruned it yet.
+    #[test]
+    fn mail_past_the_retention_never_shows() {
+        let (store, scratch) = fresh_store();
+        send(&store, "old");
+        let aged = aged();
+        Connection::open(database(&scratch))
+            .unwrap()
+            .execute("UPDATE messages SET sent_at = ?1", params![aged])
+            .unwrap();
+
+        assert!(delivered(&store, 4).messages().is_empty());
+        assert!(!store.acknowledge(&agent(RECIPIENT), None).unwrap());
+        assert!(store.messages(None, None, 4).unwrap().entries().is_empty());
+        assert!(store.latest_messages(4).unwrap().is_empty());
+    }
+
+    /// A send drops every message and agent past the retention, and only
+    /// those.
+    #[test]
+    fn a_send_prunes_what_aged_out() {
+        let (store, scratch) = fresh_store();
+        send(&store, "old");
+        store.waiting(&agent("gone"), None, 0).unwrap();
+        let conn = Connection::open(database(&scratch)).unwrap();
+        let aged = aged();
+        conn.execute("UPDATE messages SET sent_at = ?1", params![aged])
+            .unwrap();
+        conn.execute("UPDATE agents SET seen_at = ?1", params![aged])
+            .unwrap();
+
+        send(&store, "new");
+
+        assert_eq!(bodies(store.messages(None, None, 4).unwrap().entries()), [
+            "new"
+        ]);
+        let seen: Vec<String> = store
+            .seen_agents(EpochSeconds::new(0), 4)
+            .unwrap()
+            .iter()
+            .map(|seen| seen.name().to_string())
+            .collect();
+        assert_eq!(seen, [SENDER]);
+    }
+
+    /// A message keeps the registered project it was sent from; a folder
+    /// that is no project is kept as none, and an agent keeps the project
+    /// it was last seen in when a later sighting has none.
+    #[test]
+    fn a_project_is_kept_when_registered() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch);
+        let loose = ProjectRoot::try_new(scratch.path().to_path_buf()).unwrap();
+
+        store
+            .send(&letter(
+                agent(SENDER).author(),
+                RECIPIENT,
+                Some(&root),
+                "here",
+            ))
+            .unwrap();
+        store
+            .send(&letter(
+                agent(SENDER).author(),
+                RECIPIENT,
+                Some(&loose),
+                "there",
+            ))
+            .unwrap();
+        store.waiting(&agent(SENDER), None, 0).unwrap();
+
+        let listed = store.messages(None, None, 4).unwrap();
+        assert_eq!(listed.entries()[0].project(), &Some(root.clone()));
+        assert_eq!(listed.entries()[1].project(), &None);
+        let [seen] = store
+            .seen_agents(EpochSeconds::new(0), 4)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(seen.project(), &Some(root));
+    }
+
+    /// The names of the agents `store` saw since `since`.
+    fn seen_names(store: &SqliteStore, since: EpochSeconds) -> Vec<String> {
+        store
+            .seen_agents(since, 4)
+            .unwrap()
+            .iter()
+            .map(|seen| seen.name().to_string())
+            .collect()
+    }
+
+    /// Agents list the most recently seen first and only those seen since
+    /// the given moment; a sender is seen by its send, and its message
+    /// names it without its client.
+    #[test]
+    fn agents_list_by_when_they_were_seen() {
+        let (store, scratch) = fresh_store();
+        store.waiting(&agent("early"), None, 0).unwrap();
+        Connection::open(database(&scratch))
+            .unwrap()
+            .execute("UPDATE agents SET seen_at = seen_at - 100", [])
+            .unwrap();
+        let before_send = epoch_now();
+        store
+            .send(&letter(
+                agent(SENDER).with_client(Some("claude-code")).author(),
+                RECIPIENT,
+                None,
+                "hi",
+            ))
+            .unwrap();
+
+        assert_eq!(seen_names(&store, EpochSeconds::new(0)), [SENDER, "early"]);
+        assert_eq!(seen_names(&store, before_send), [SENDER]);
+        let sent = store.messages(None, None, 4).unwrap();
+        assert_eq!(sent.entries()[0].sender(), &agent(SENDER).author());
+    }
+}

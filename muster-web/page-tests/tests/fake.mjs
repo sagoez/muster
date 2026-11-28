@@ -155,6 +155,13 @@ export function snapshot(seq, projects, extra = {}) {
     here: projects[0]?.name ?? null,
     projects,
     notes: {},
+    mail: [],
+    more_mail: false,
     ...extra,
   };
+}
+
+/** A message numbered `id` from a Claude agent to `to`, saying `body`. */
+export function letter(id, to, body) {
+  return { id, sender: "claude", label: "claude@alice", to, project: "/work/demo", body, at: 1 };
 }

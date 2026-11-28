@@ -1,4 +1,5 @@
-//! `muster note`, `kv`, `lock` and `todo`: the shared coordination state.
+//! `muster note`, `kv`, `lock`, `todo` and `message`: the shared
+//! coordination state and the mail between agents.
 
 pub(crate) mod kv;
 pub(crate) mod kv_command;
@@ -6,6 +7,9 @@ pub(crate) mod lock;
 pub(crate) mod lock_command;
 #[cfg(test)]
 mod memory_coordination;
+pub(crate) mod message;
+pub(crate) mod message_command;
+mod message_words;
 pub(crate) mod note;
 pub(crate) mod note_command;
 mod page_cursor;
@@ -14,5 +18,6 @@ pub(crate) mod todo_command;
 
 pub use kv_command::*;
 pub use lock_command::*;
+pub use message_command::*;
 pub use note_command::*;
 pub use todo_command::*;

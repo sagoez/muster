@@ -235,13 +235,14 @@ code { font-family: var(--mono); }
 .mini .failed { box-shadow: inset 0 0 0 1px #ff6b4a88; }
 
 .dock { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-top: 1px solid var(--hair); gap: 12px; }
+.dock .chips { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .chip { all: unset; cursor: pointer; display: flex; align-items: center; gap: 10px; background: var(--tile); border-radius: 12px; padding: 7px 14px 7px 8px; box-shadow: inset 0 1px 0 #ffffff0a; min-width: 0; }
 .chip:hover { background: #202125; }
 .chip:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .chip .more { margin-left: 6px; color: var(--ink-3); font-size: 12px; white-space: nowrap; }
 .chip .note-icon { width: 32px; height: 32px; border-radius: 9px; background: #232428; color: var(--brass); display: grid; place-items: center; flex: none; box-shadow: inset 0 1px 0 #ffffff0d; }
 .chip p { margin: 0; font-size: 13px; line-height: 1.25; min-width: 0; }
-.chip p span { display: block; color: var(--ink-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 380px; }
+.chip p span { display: block; color: var(--ink-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
 /* Counts read like ro.am's toolbar: a line icon in its state's colour and a number, nothing else. */
 .tally { display: flex; gap: 2px; background: var(--tile); border-radius: 14px; padding: 5px; box-shadow: inset 0 1px 0 #ffffff0a; flex: none; }
 .tally:empty { visibility: hidden; }

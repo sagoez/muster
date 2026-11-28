@@ -19,8 +19,8 @@ use crate::{
         config::config_subcommand::ConfigCommand,
         control::{process_args::ProcessArgs, start_args::StartArgs, wait_args::WaitArgs},
         coordination::{
-            kv_command::KvCommand, lock_command::LockCommand, note_command::NoteCommand,
-            todo_command::TodoCommand,
+            kv_command::KvCommand, lock_command::LockCommand, message::message_long_help,
+            message_command::MessageCommand, note_command::NoteCommand, todo_command::TodoCommand,
         },
         hook::shell_init::SHELL_INIT_SUBCOMMAND,
         logs::log_filter_args::LogFilterArgs,
@@ -318,6 +318,24 @@ pub enum Command {
     Lock {
         #[command(subcommand)]
         command: Option<LockCommand>,
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List the messages agents sent each other, or send one.
+    #[command(long_about = message_long_help())]
+    Message {
+        #[command(subcommand)]
+        command: Option<MessageCommand>,
+        /// List only the messages sent to this agent.
+        #[arg(long)]
+        to: Option<String>,
+        /// Messages one page lists, a default page when not given.
+        #[arg(long)]
+        limit: Option<PageSize>,
+        /// List from after this cursor, the one an earlier page printed.
+        #[arg(long)]
+        cursor: Option<String>,
         /// Print the result as JSON.
         #[arg(long, global = true)]
         json: bool,

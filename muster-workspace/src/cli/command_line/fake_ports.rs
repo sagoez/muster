@@ -10,7 +10,10 @@ use muster_client::{
 };
 use muster_domain::{
     config::ConfigError,
-    port::{AgentMarkers, LocalState, ShellRegistry, StateChangeNotifier, TerminalWorkspace},
+    coordination::testing::FakeMailFlags,
+    port::{
+        AgentMarkers, LocalState, MailFlags, ShellRegistry, StateChangeNotifier, TerminalWorkspace,
+    },
     value::{Pid, ProjectRoot},
 };
 use muster_os::{no_state_dir::NoStateDir, private_dir::claimed_by};
@@ -47,6 +50,8 @@ pub(crate) struct FakePorts {
     state_home: TempDir,
     /// The agent markers, in a scratch runtime directory of their own.
     markers: ScratchMarkers,
+    /// The mail flags, in memory.
+    mail_flags: Arc<FakeMailFlags>,
     /// The effective user the ports run as.
     user: u32,
     /// The terminal workspace the ports run in, if any.
@@ -74,6 +79,7 @@ impl FakePorts {
             notifier: Arc::new(RecordingNotifier::default()),
             state_home,
             markers: ScratchMarkers::new(),
+            mail_flags: Arc::new(FakeMailFlags::default()),
             user: geteuid().as_raw(),
             workspace: None,
             hooked: None,
@@ -158,6 +164,10 @@ impl CliPorts for FakePorts {
 
     fn agent_markers(&self) -> Arc<dyn AgentMarkers> {
         Arc::new(AgentMarkerFiles::clone(&self.markers))
+    }
+
+    fn mail_flags(&self) -> Arc<dyn MailFlags> {
+        self.mail_flags.clone()
     }
 
     fn hooked_shell_in(&self, root: &ProjectRoot) -> Option<Pid> {

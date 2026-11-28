@@ -156,6 +156,7 @@ impl Hub {
                 pins
             },
             HubEvent::Notes { root, notes } => self.floor.read_notes(&root, &notes),
+            HubEvent::Mail(messages) => self.floor.read_mail(&messages),
             HubEvent::Logs { now, readings } => self.floor.read_logs(now, &readings),
             HubEvent::Subscribe(reply) => {
                 let subscription = if self.subscribers.full() {

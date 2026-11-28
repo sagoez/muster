@@ -28,7 +28,7 @@ const SELECT_PROJECT: &str =
 /// What an unreadable project's refusal calls it, before its folder.
 const PROJECT_AT: &str = "project at ";
 /// Why a stored folder that is not absolute is refused.
-const FOLDER_NOT_ABSOLUTE: &str = "its folder is not an absolute path";
+pub(crate) const FOLDER_NOT_ABSOLUTE: &str = "its folder is not an absolute path";
 /// Why a blank stored name is refused.
 const NAME_EMPTY: &str = "its name is empty";
 /// Why a stored name that could drive a terminal is refused.

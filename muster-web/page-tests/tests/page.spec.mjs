@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { face, floor, snapshot, startFake } from "./fake.mjs";
+import { face, floor, letter, snapshot, startFake } from "./fake.mjs";
 
 const MARKUP_LINE = "<img src=x onerror=window.__pwned=1>";
 const SIZES = [
@@ -250,6 +250,36 @@ test("a project named after an Object key, added after the snapshot, shows its f
   await expect(page.locator('button.person[data-name="api"]')).toBeVisible();
   await expect(page.locator("button#notes-chip")).toContainText("Nothing left yet");
   expect(errors).toEqual([]);
+});
+
+test("the mail panel shows what agents told each other, as text, and follows new mail", async ({ page }) => {
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { mail: [letter(1, "bob", MARKUP_LINE)] })];
+  await page.goto(fake.url);
+  await expect(page.locator("button#mail-chip")).toContainText(MARKUP_LINE);
+
+  await page.locator("button#mail-chip").click();
+  const panel = page.locator("section#mail");
+  await expect(panel).toContainText("to bob");
+  await expect(panel).toContainText(MARKUP_LINE);
+  await expect(panel.locator("img")).toHaveCount(0);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+
+  fake.send({
+    kind: "mail",
+    seq: 2,
+    messages: [letter(2, "carol", "the api is up"), letter(1, "bob", MARKUP_LINE)],
+    more: false,
+  });
+  await expect(panel.locator("article")).toHaveCount(2);
+  await expect(panel.locator("article").first()).toContainText("the api is up");
+  await expect(page.locator("button#mail-chip")).toContainText("2 messages");
+
+  fake.send({ kind: "mail", seq: 3, messages: [letter(3, "dave", "and tested"), letter(2, "carol", "the api is up")], more: true });
+  await expect(page.locator("button#mail-chip")).toContainText("2+ messages");
+
+  await page.locator("button#notes-chip").click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator("section#notes")).toBeVisible();
 });
 
 test("a removed project's notes do not show on a new project of that name", async ({ page }) => {

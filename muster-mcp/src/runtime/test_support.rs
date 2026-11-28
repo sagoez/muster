@@ -12,6 +12,7 @@ use std::{
 use getset::{Getters, MutGetters};
 use muster_client::{fake_service::FakeService, recording_notifier::RecordingNotifier};
 use muster_domain::{
+    coordination::testing::FakeMailFlags,
     port::{StackEditLog, TerminalWorkspace},
     value::ProjectRoot,
 };
@@ -162,6 +163,8 @@ fn serving(
         .service(Arc::new(service))
         .projects(Arc::new(store.clone()))
         .coordination(Arc::new(store.clone()))
+        .mailbox(Arc::new(store.clone()))
+        .mail_flags(Arc::new(FakeMailFlags::default()))
         .stacks(Arc::new(store.clone()))
         .settings(Arc::new(store.clone()))
         .edits(Arc::new(store.clone()))

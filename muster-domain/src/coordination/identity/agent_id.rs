@@ -103,6 +103,13 @@ impl AgentId {
         slug(raw).map(Self)
     }
 
+    /// `raw` as an id only when it already is one exactly as written, so a
+    /// name the id rules would reduce to another agent's never reads as it.
+    #[must_use]
+    pub fn exactly(raw: &str) -> Option<Self> {
+        Self::parse(raw).filter(|id| id.0 == raw)
+    }
+
     /// The id `author` writes under, without its client name; none for the
     /// human.
     #[must_use]
@@ -322,6 +329,19 @@ mod tests {
             Some("agent-1".to_owned())
         );
         assert_eq!(AgentId::parse("human"), None);
+    }
+
+    /// Only a name that already is an id reads exactly: one the rules would
+    /// reduce, to a slug or another agent's id, does not.
+    #[test]
+    fn only_an_id_as_written_reads_exactly() {
+        assert_eq!(
+            AgentId::exactly("herdr-pane-3").map(|id| id.to_string()),
+            Some("herdr-pane-3".to_owned())
+        );
+        assert_eq!(AgentId::exactly(" herdr-pane-3"), None);
+        assert_eq!(AgentId::exactly("Bob Smith"), None);
+        assert_eq!(AgentId::exactly("human"), None);
     }
 
     /// The author is an agent carrying the label, never the human.

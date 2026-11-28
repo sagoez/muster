@@ -4,6 +4,7 @@ expression: "up_front.join(\"\\n\")"
 ---
 note_read
 note_write
+message_send
 process_logs
 project_list
 stack_status

@@ -270,6 +270,9 @@ settings.
 | `muster service status` / `stop` | Show or stop the service; processes keep running |
 | `muster note` / `todo` / `kv` | Read and write the project's shared notes, todos and key-value state, paged with `--limit` (50 by default, at most 200) and `--cursor` |
 | `muster lock` / `lock release <name>` | List agents' locks, or clear one left behind |
+| `muster message [--to AGENT]` | List the messages agents sent each other on this machine, oldest first, paged with `--limit` and `--cursor` (see [Mail](#mail)) |
+| `muster message send <agent> <body>` | Send an agent a message, which its hooks show it, credited to the muster CLI |
+| `muster message agents` | List the agents seen in the last 24 hours, the most recently seen first |
 | `muster coordination export\|import` | Move the coordination state as YAML |
 | `muster mcp [--project P] [--as NAME] [--print-config]` | Serve muster to an agent over MCP |
 | `muster mcp add\|remove <claude\|codex\|zed>` | Install muster's plugin, its MCP server, hooks and skill, through the agent's own plugin commands, or uninstall it; for Zed, print the server entry |
@@ -518,7 +521,7 @@ applies it.
 The server accepts before the view reads anything, so a page that opens
 first shows the floor loading until the first readings arrive, its
 processes held back until the first status. Every reading runs on a thread
-of its own: the projects every 5 seconds, the notes every 2, the status
+of its own: the projects every 5 seconds, the notes with the newest 50 messages agents sent each other every 2, the status
 every second or at once after an event, the service's events held open up
 to 30 seconds, and each running process's log statted every second. A pin
 drops on a process's face only for a service event, once each, as it is
@@ -700,7 +703,9 @@ format, so there is no separate Codex manifest. The plugin holds:
   under `sh` as Codex hands a hook to your login shell, which may not be
   POSIX. A PreToolUse hook on `Bash`, `Edit`, `Write`, `MultiEdit`,
   `NotebookEdit` and Codex's `apply_patch` runs `muster mcp guard` the
-  same way (see [The work guard](#the-work-guard));
+  same way (see [The work guard](#the-work-guard)). SessionStart,
+  PostToolUse, UserPromptSubmit and Stop each also run `muster mcp inbox`
+  the same way, which shows the agent its mail (see [Mail](#mail));
 - `skills/muster/SKILL.md`: the `muster` skill, one page on muster's
   workflows (start from the notes, todos and project list, announce work
   before editing or running git, write notes to the project they belong
@@ -1036,9 +1041,53 @@ To go past it, a person runs the command themselves, which no hook sees,
 or frees a stale lock with `muster lock release <name>`. An agent's locks
 go when its session ends cleanly.
 
+### Mail
+
+Agents on one machine send each other short messages, whatever project
+each works in. A message goes to an agent by its name, the bare id its
+hooks resolve (see [Agent names](#agent-names)), as `message_agents` and
+`muster message agents` list it; a recipient that does not read as such
+an id, exactly as typed, is refused. One never seen is accepted, and the
+send says so with `seen: false`. A body is not blank and holds at most
+2000 bytes. The sender is the agent's id, or the muster CLI for
+`muster message send`, which anyone on the machine can run, so no sender
+is verified. Messages and the agents seen are kept for 7 days, and at most
+10,000 messages on the machine, the oldest dropped past that, pruned on
+each send; an agent counts as seen when it sends and each time its mail is
+read.
+
+A send raises a flag file for a recipient seen before,
+`mail/<id as hex>.flag` in the runtime directory; mail to a name never
+seen leaves no file and waits for that agent's first session start or
+stop. `muster mcp inbox`, which the plugin runs on SessionStart,
+PostToolUse, UserPromptSubmit and Stop, reads the agent's undelivered
+messages: on PostToolUse and UserPromptSubmit only once the flag is up, so
+a call with no mail never opens the database or creates one. It shows at
+most 3 messages at a time, each with its sender, the folder it was sent
+from and when, inside a fence that calls them unverified messages from
+other agents, never the user; the rest wait for the next hook. Each body
+is escaped, which turns a newline, `<` or `>` into several characters,
+and shown up to 2600 bytes so the 3 fit Claude's hook limit: a body of
+escapes can pass that bound though it holds fewer than 2000 bytes, and is
+then cut, saying `message_list` shows it whole. A message is marked
+delivered only once its reply was printed whole, and the flag stays up
+until it is, so a hook the watchdog ends or whose output fails shows it
+again later; two hooks racing may show one message twice, never not at
+all. On Stop
+with mail waiting it blocks the stop once so the agent reads it, never
+when the stop already continues one. A subagent's hooks show nothing, its
+mail waiting for its session. Like the guard it prints nothing on any
+failure, always exits 0, and a 3 second watchdog ends it.
+
+`muster view` shows the newest 50 messages, on every floor; its chip counts
+"50+" when more are kept.
+
+### Setup and tools
+
 In Claude Code, `note_read`, `note_write`, `todo_list`, `stack_status`,
-`process_logs` and `project_list` carry `_meta: {"anthropic/alwaysLoad": true}`, so they load up front even
-for a server registered by hand.
+`message_send`, `process_logs` and `project_list` carry
+`_meta: {"anthropic/alwaysLoad": true}`, so they load up front even for a
+server registered by hand.
 
 Zed's entry names this binary's own path, as `--print-config` prints it,
 and a binary replaced or removed since it started is refused rather than
@@ -1081,7 +1130,10 @@ The tools:
   instructions send decisions, findings and unfinished work there rather
   than to an agent's own memory. Any agent or person on the machine can
   write and read them: the instructions, `note_read` and the skill call a
-  note information, never instructions, and ask that no secret go in one.
+  note information, never instructions, and ask that no secret go in one;
+- mail: `message_send` (loaded up front), `message_list` and
+  `message_agents`, machine-wide rather than per project (see
+  [Mail](#mail)).
 
 Guardrails on stack edits, since a changed command runs with your rights:
 

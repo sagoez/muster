@@ -76,9 +76,12 @@ pub enum ArgField {
     /// A note's or a value's key, or a setting's.
     #[strum(serialize = "key")]
     Key,
-    /// A note's body.
+    /// A note's or a message's body.
     #[strum(serialize = "body")]
     Body,
+    /// The agent a message is for.
+    #[strum(serialize = "to")]
+    To,
     /// A key-value entry's value.
     #[strum(serialize = "value")]
     Value,

@@ -1,0 +1,167 @@
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use super::guarded::lock;
+use crate::{
+    config::ConfigError,
+    coordination::{
+        AgentId, Delivery, EntryPage, EntryPosition, Message, Outgoing, SeenAgent, Sent,
+    },
+    port::Mailbox,
+    value::{EpochSeconds, ProjectRoot},
+};
+
+/// Why a refused call failed.
+const REFUSAL: &str = "the fake mailbox refuses";
+
+/// A mailbox in memory: messages in send order and how far each recipient
+/// acknowledged, the time always the epoch.
+#[derive(Debug, Default)]
+pub struct FakeMailbox {
+    /// Every message sent, oldest first.
+    messages: Mutex<Vec<Message>>,
+    /// How far each agent seen was delivered.
+    delivered: Mutex<HashMap<AgentId, EntryPosition>>,
+    /// Whether every call fails, as a locked database does.
+    refusing: AtomicBool,
+}
+
+impl FakeMailbox {
+    /// Makes every later call fail.
+    pub fn refuse(&self) {
+        self.refusing.store(true, Ordering::SeqCst);
+    }
+
+    /// The failure every call meets while refusing.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Storage`] while the fake refuses.
+    fn refusal(&self) -> Result<(), ConfigError> {
+        if self.refusing.load(Ordering::SeqCst) {
+            return Err(ConfigError::Storage(REFUSAL.into()));
+        }
+        Ok(())
+    }
+
+    /// The messages for `recipient` past its delivered mark, oldest first.
+    fn undelivered(&self, recipient: &AgentId) -> Vec<Message> {
+        let after = lock(&self.delivered).get(recipient).copied();
+        lock(&self.messages)
+            .iter()
+            .filter(|message| message.recipient() == recipient)
+            .filter(|message| after.is_none_or(|after| *message.id() > after))
+            .cloned()
+            .collect()
+    }
+
+    /// The position `at`, counted from one, zero standing before every
+    /// message.
+    fn position(at: usize) -> EntryPosition {
+        EntryPosition::try_new(i64::try_from(at).unwrap()).unwrap()
+    }
+}
+
+impl Mailbox for FakeMailbox {
+    fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError> {
+        self.refusal()?;
+        let mut messages = lock(&self.messages);
+        let id = Self::position(messages.len() + 1);
+        messages.push(
+            Message::builder()
+                .id(id)
+                .sender(message.sender().clone())
+                .recipient(message.recipient().clone())
+                .project(message.project().clone())
+                .body(message.body().clone())
+                .sent_at(EpochSeconds::new(0))
+                .build(),
+        );
+        Ok(Sent::builder()
+            .id(id)
+            .recipient_seen(lock(&self.delivered).contains_key(message.recipient()))
+            .build())
+    }
+
+    fn waiting(
+        &self,
+        recipient: &AgentId,
+        _project: Option<&ProjectRoot>,
+        limit: usize,
+    ) -> Result<Delivery, ConfigError> {
+        self.refusal()?;
+        lock(&self.delivered)
+            .entry(recipient.clone())
+            .or_insert_with(|| Self::position(0));
+        let mut waiting = self.undelivered(recipient);
+        let more = waiting.len() > limit;
+        waiting.truncate(limit);
+        Ok(Delivery::builder().messages(waiting).more(more).build())
+    }
+
+    fn acknowledge(
+        &self,
+        recipient: &AgentId,
+        through: Option<EntryPosition>,
+    ) -> Result<bool, ConfigError> {
+        self.refusal()?;
+        if let Some(through) = through {
+            let mut delivered = lock(&self.delivered);
+            let mark = delivered
+                .entry(recipient.clone())
+                .or_insert_with(|| Self::position(0));
+            *mark = (*mark).max(through);
+        }
+        Ok(!self.undelivered(recipient).is_empty())
+    }
+
+    fn messages(
+        &self,
+        recipient: Option<&AgentId>,
+        after: Option<EntryPosition>,
+        limit: usize,
+    ) -> Result<EntryPage<Message>, ConfigError> {
+        self.refusal()?;
+        let rows = lock(&self.messages)
+            .iter()
+            .filter(|message| recipient.is_none_or(|recipient| message.recipient() == recipient))
+            .filter(|message| after.is_none_or(|after| *message.id() > after))
+            .take(limit.saturating_add(1))
+            .map(|message| (*message.id(), message.clone()))
+            .collect();
+        Ok(EntryPage::of(rows, limit))
+    }
+
+    fn latest_messages(&self, limit: usize) -> Result<Vec<Message>, ConfigError> {
+        self.refusal()?;
+        Ok(lock(&self.messages)
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    fn seen_agents(
+        &self,
+        _since: EpochSeconds,
+        limit: usize,
+    ) -> Result<Vec<SeenAgent>, ConfigError> {
+        self.refusal()?;
+        Ok(lock(&self.delivered)
+            .keys()
+            .take(limit)
+            .map(|name| {
+                SeenAgent::builder()
+                    .name(name.clone())
+                    .project(None)
+                    .seen_at(EpochSeconds::new(0))
+                    .build()
+            })
+            .collect())
+    }
+}

@@ -9,7 +9,7 @@ use std::{
 use muster_client::{ListedValue, NoteEntry, TodoPage, TodoView};
 use muster_domain::{
     coordination::{
-        Claim, EntryPosition, KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS, KvKey, KvKeyError, KvValue,
+        Claim, KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS, KvKey, KvKeyError, KvValue,
         LOCK_NOTE_MAX_CHARS, LOCK_TTL_MAX, LockAttempt, LockName, LockNote, LockTtl,
         NOTE_BODY_MAX_CHARS, NOTE_KEY_MAX_CHARS, NewTodoTitle, NewTodoTitleError, NoteBody,
         OWNER_ME, ScratchpadKey, ScratchpadKeyError, TODO_DEPS_MAX, TODO_ID_MAX_CHARS,
@@ -49,7 +49,7 @@ use crate::{
     runtime::{
         ToolName,
         arg_field::ArgField,
-        bounds::{page_size, wait_bound},
+        bounds::{entry_cursor, page_size, wait_bound},
         progress::with_progress,
         server::{MusterMcp, structured},
     },
@@ -57,8 +57,6 @@ use crate::{
 
 /// Pause between attempts at a lock someone else holds.
 const LOCK_RETRY: Duration = Duration::from_millis(250);
-/// The form a `todo_list`, `note_read` or `kv_read` cursor is written in.
-const KEY_CURSOR_FORM: &str = "the cursor an earlier page returned";
 /// The form a bounded list is written in, followed by its maximum.
 const COUNT_FORM: &str = "at most ";
 /// The form a lock note is written in, around its longest length.
@@ -228,16 +226,6 @@ fn lock_ttl(seconds: Option<u64>) -> Result<LockTtl, ToolError> {
             )
         })
     })
-}
-
-/// The position an agent passed back as a `note_read` or `kv_read` cursor.
-///
-/// # Errors
-/// Returns the caller's mistake for a cursor no page returned.
-fn entry_cursor(cursor: &str) -> Result<EntryPosition, ToolError> {
-    cursor
-        .parse()
-        .map_err(|_| invalid(ArgField::Cursor, KEY_CURSOR_FORM, cursor))
 }
 
 /// The refusal of the unknown todo `id`, listing the project's ids.

@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use muster_client::{MAX_LIST_LIMIT, PageSize};
+use muster_domain::coordination::EntryPosition;
 
 use crate::{
     process::definition::process_fields::invalid, result::tool_error::ToolError,
@@ -21,6 +22,8 @@ pub const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 const WAIT_FORM: &str = "whole seconds from 0 to ";
 /// The form a page size is written in, followed by [`MAX_LIST_LIMIT`].
 const PAGE_FORM: &str = "a number from 1 to ";
+/// The form a listing's cursor is written in.
+const CURSOR_FORM: &str = "the cursor an earlier page returned";
 
 /// The wait a call asked for as `field` in whole seconds, `default` when it
 /// did not.
@@ -57,6 +60,17 @@ pub fn page_size(limit: Option<usize>) -> Result<PageSize, ToolError> {
             )
         })
     })
+}
+
+/// The position an agent passed back as the cursor of a paged listing:
+/// `note_read`, `kv_read` or `message_list`.
+///
+/// # Errors
+/// Returns the caller's mistake for a cursor no page returned.
+pub fn entry_cursor(cursor: &str) -> Result<EntryPosition, ToolError> {
+    cursor
+        .parse()
+        .map_err(|_| invalid(ArgField::Cursor, CURSOR_FORM, cursor))
 }
 
 #[cfg(test)]

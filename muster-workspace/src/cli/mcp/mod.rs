@@ -1,12 +1,16 @@
 //! `muster mcp`: serving the MCP server, setting it up with an agent
 //! through the agent's own plugin commands, the context the plugin's
-//! session-start hook prints, the guard its tool hook runs, and the quoting
-//! both share.
+//! session-start hook prints, the guard its tool hook runs, the inbox its
+//! mail hooks run, the stdin, watchdog and output plumbing those hooks
+//! share, and their quoting.
 
 pub(crate) mod context;
 pub(crate) mod guard;
 pub(crate) mod hook_agent;
+pub(crate) mod hook_event;
+pub(crate) mod hook_run;
 pub(crate) mod hook_session;
+pub(crate) mod inbox;
 pub(crate) mod mcp_command;
 pub(crate) mod mcp_launch;
 pub(crate) mod quoted;

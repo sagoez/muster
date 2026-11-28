@@ -1,12 +1,12 @@
 use std::{path::PathBuf, sync::Arc};
 
 use getset::Getters;
-use muster_application::StackEditor;
+use muster_application::{MailRoom, StackEditor};
 use muster_client::{ProjectTarget, ServiceAccess};
 use muster_domain::{
     port::{
-        CoordinationStore, ProjectStore, SettingsStore, StackEditLog, StackStore,
-        StateChangeNotifier, TerminalWorkspace,
+        CoordinationStore, MailFlags, Mailbox, ProjectStore, SettingsStore, StackEditLog,
+        StackStore, StateChangeNotifier, TerminalWorkspace,
     },
     project::Project,
 };
@@ -35,6 +35,10 @@ pub struct McpDeps {
     projects: Arc<dyn ProjectStore + Send + Sync>,
     /// The shared notes, todos and key-values.
     coordination: Arc<dyn CoordinationStore + Send + Sync>,
+    /// The messages agents send each other.
+    mailbox: Arc<dyn Mailbox + Send + Sync>,
+    /// The flags telling an agent's hooks mail waits.
+    mail_flags: Arc<dyn MailFlags>,
     /// Each project's stack definition.
     stacks: Arc<dyn StackStore + Send + Sync>,
     /// The machine's settings.
@@ -60,6 +64,14 @@ impl McpDeps {
             .stacks(self.stacks.as_ref())
             .settings(self.settings.as_ref())
             .notifier(self.notifier.as_ref())
+            .build()
+    }
+
+    /// The mail room over the mailbox and its flags.
+    pub fn mail_room(&self) -> MailRoom<'_> {
+        MailRoom::builder()
+            .mailbox(self.mailbox.as_ref())
+            .flags(self.mail_flags.as_ref())
             .build()
     }
 

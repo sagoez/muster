@@ -1,4 +1,7 @@
+use std::time::Duration;
+
 use serde::Deserialize;
+use serde_json::Value;
 use strum::{EnumIter, EnumProperty};
 
 /// The property marking a source the agent's MCP server may still be
@@ -31,6 +34,19 @@ impl SessionSource {
     /// session is taken up, when servers start beside the hooks.
     pub fn may_precede_the_server(self) -> bool {
         self.get_bool(MAY_PRECEDE_THE_SERVER).unwrap_or_default()
+    }
+
+    /// How long a session start whose input names `raw` as its source
+    /// waits for the server to mark the agent: `wait` while the server may
+    /// still be starting, or when no source reads, and none for a session
+    /// the server already serves. Shared by every SessionStart hook.
+    pub fn marker_wait(raw: Option<&Value>, wait: Duration) -> Duration {
+        let source = raw.and_then(|source| Self::deserialize(source).ok());
+        if source.is_none_or(Self::may_precede_the_server) {
+            wait
+        } else {
+            Duration::ZERO
+        }
     }
 }
 

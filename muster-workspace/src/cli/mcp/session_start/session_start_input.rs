@@ -42,25 +42,11 @@ impl SessionStartInput {
         self.session_id.as_ref().and_then(HookSession::id)
     }
 
-    /// Why the session started, none when the input does not say in a form
-    /// muster reads.
-    fn source(&self) -> Option<SessionSource> {
-        self.source
-            .clone()
-            .and_then(|source| serde_json::from_value(source).ok())
-    }
-
     /// How long to wait for the agent's server to mark it: `wait` while it
-    /// may still be starting, none for a session the server already serves.
+    /// may still be starting, none for a session the server already serves
+    /// ([`SessionSource::marker_wait`]).
     pub fn marker_wait(&self, wait: Duration) -> Duration {
-        if self
-            .source()
-            .is_none_or(SessionSource::may_precede_the_server)
-        {
-            wait
-        } else {
-            Duration::ZERO
-        }
+        SessionSource::marker_wait(self.source.as_ref(), wait)
     }
 
     /// The input on stdin, none from a terminal, as when a person runs

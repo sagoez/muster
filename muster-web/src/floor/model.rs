@@ -6,7 +6,7 @@ use std::{
 
 use muster_client::listening_ports;
 use muster_domain::{
-    coordination::Scratchpad,
+    coordination::{Message, Scratchpad},
     value::{ProcessName, ProjectName, ProjectRoot},
 };
 use muster_protocol::{
@@ -24,7 +24,7 @@ use super::{
         StatusReading,
     },
     tenant::Tenant,
-    view::{FloorView, NoteView, Unconfirmed},
+    view::{FloorView, MailView, NoteView, Unconfirmed, VIEW_MAIL_MAX},
 };
 
 /// How long a process speaks after its log last changed.
@@ -97,6 +97,13 @@ pub(crate) struct Floor {
     /// The projects, in the store's order.
     #[builder(default, setter(skip))]
     tenants: Vec<Tenant>,
+    /// The newest messages agents sent each other, as last read, at most
+    /// [`VIEW_MAIL_MAX`].
+    #[builder(default, setter(skip))]
+    mail: Vec<MailView>,
+    /// Whether more messages are kept than [`Self::mail`] shows.
+    #[builder(default, setter(skip))]
+    more_mail: bool,
 }
 
 impl Floor {
@@ -136,6 +143,8 @@ impl Floor {
             here: self.here(),
             projects: self.views(),
             notes,
+            mail: self.mail.clone(),
+            more_mail: self.more_mail,
         };
         self.sequenced(snapshot)
     }
@@ -411,6 +420,30 @@ impl Floor {
         vec![self.sequenced(FloorMessage::Notes { project, notes })]
     }
 
+    /// Takes in the newest messages agents sent each other, newest first,
+    /// read one past [`VIEW_MAIL_MAX`]: the newest of them, and whether
+    /// more are kept, when either changed, else nothing.
+    pub(crate) fn read_mail(&mut self, messages: &[Message]) -> Vec<Sequenced> {
+        if self.cleared() {
+            return Vec::new();
+        }
+        let more = messages.len() > VIEW_MAIL_MAX;
+        let mail: Vec<MailView> = messages
+            .iter()
+            .take(VIEW_MAIL_MAX)
+            .map(MailView::from)
+            .collect();
+        if self.mail == mail && self.more_mail == more {
+            return Vec::new();
+        }
+        self.mail.clone_from(&mail);
+        self.more_mail = more;
+        vec![self.sequenced(FloorMessage::Mail {
+            messages: mail,
+            more,
+        })]
+    }
+
     /// Takes in the logs' stats at `now`: a running process whose log
     /// changed since its last stat speaks until [`SPEAKING_FOR`] after, and
     /// one whose time is up falls quiet. Called each time the logs are
@@ -528,12 +561,22 @@ impl Floor {
         (changed, named)
     }
 
-    /// Empties the floor for a state that holds no projects it can read,
-    /// marked `trouble`, and says whether any project left.
+    /// Whether the floor stands emptied for a state it cannot show, so a
+    /// poller still holding the old database adds nothing back to it.
+    fn cleared(&self) -> bool {
+        self.store
+            .is_some_and(|trouble| trouble != Health::Unreadable)
+    }
+
+    /// Empties the floor, its mail included, for a state that holds no
+    /// projects it can read, marked `trouble`, and says whether any project
+    /// left.
     fn clear(&mut self, trouble: Health) -> bool {
         self.store = Some(trouble);
         let had = !self.tenants.is_empty();
         self.tenants.clear();
+        self.mail.clear();
+        self.more_mail = false;
         had
     }
 
@@ -679,7 +722,7 @@ mod tests {
     use std::{slice, time::UNIX_EPOCH};
 
     use muster_domain::{
-        coordination::{Author, ScratchpadKey},
+        coordination::{AgentId, Author, EntryPosition, MessageBody, ScratchpadKey},
         process::{ProcessIcon, ProcessState, Readiness},
         project::Project,
         value::EpochSeconds,
@@ -1276,6 +1319,76 @@ mod tests {
         assert_eq!(shop["unreadable"], false);
         assert_eq!(shop["processes"][0]["room"], "running");
         assert_eq!(shop["processes"][0]["unconfirmed"], Value::Null);
+    }
+
+    /// The mail between agents is sent when it changes and not when a read
+    /// finds the same, a page connecting later gets it in its snapshot, and a
+    /// state that goes away takes it with it.
+    #[test]
+    fn the_mail_is_sent_when_it_changes() {
+        let mut floor = settled(vec![web(ProcessState::Running, Readiness::None)]);
+        let message = letter(7);
+
+        let sent = floor.read_mail(slice::from_ref(&message));
+        assert_eq!(kinds(&sent), ["mail"]);
+        let mail = json_of(&sent[0]);
+        assert_eq!(mail["messages"][0]["body"], "the api is up");
+        assert_eq!(mail["messages"][0]["to"], "bob");
+        assert_eq!(mail["messages"][0]["label"], "claude@alice");
+        assert_eq!(mail["more"], false);
+        assert!(floor.read_mail(slice::from_ref(&message)).is_empty());
+
+        let snapshot = json_of(&floor.snapshot());
+        assert_eq!(snapshot["mail"][0]["id"], 7);
+        assert_eq!(snapshot["more_mail"], false);
+
+        let gone = floor.read_projects(ProjectsReading::Trouble(StateTrouble::NoState));
+        assert_eq!(kinds(&gone), ["snapshot"]);
+        assert_eq!(json_of(&gone[0])["mail"], json!([]));
+    }
+
+    /// Mail a poller still holding the old database reads after the floor
+    /// was emptied for a newer schema stays out until the state reads again.
+    #[test]
+    fn mail_stays_out_of_an_emptied_floor() {
+        let mut floor = settled(vec![web(ProcessState::Running, Readiness::None)]);
+        floor.read_projects(ProjectsReading::Trouble(StateTrouble::NewerSchema));
+
+        assert!(floor.read_mail(&[letter(7)]).is_empty());
+        assert_eq!(json_of(&floor.snapshot())["mail"], json!([]));
+
+        floor.read_projects(ProjectsReading::Read(Vec::new()));
+        assert_eq!(kinds(&floor.read_mail(&[letter(7)])), ["mail"]);
+    }
+
+    /// The message with id `id` from alice to bob.
+    fn letter(id: i64) -> Message {
+        Message::builder()
+            .id(EntryPosition::try_new(id).unwrap())
+            .sender(Author::agent("claude@alice"))
+            .recipient(AgentId::parse("bob").unwrap())
+            .project(None)
+            .body(MessageBody::try_new("the api is up").unwrap())
+            .sent_at(EpochSeconds::new(100))
+            .build()
+    }
+
+    /// A read past the most shown sends only the newest of them and says
+    /// more are kept, so the page never counts the cap as every message.
+    #[test]
+    fn mail_past_the_cap_says_more_are_kept() {
+        let mut floor = settled(vec![web(ProcessState::Running, Readiness::None)]);
+        let read: Vec<Message> = (1..=i64::try_from(VIEW_MAIL_MAX).unwrap() + 1)
+            .rev()
+            .map(letter)
+            .collect();
+
+        let sent = floor.read_mail(&read);
+
+        let mail = json_of(&sent[0]);
+        assert_eq!(mail["messages"].as_array().unwrap().len(), VIEW_MAIL_MAX);
+        assert_eq!(mail["more"], true);
+        assert_eq!(json_of(&floor.snapshot())["more_mail"], true);
     }
 
     /// A project new to the floor arrives with its notes, empty, so a page

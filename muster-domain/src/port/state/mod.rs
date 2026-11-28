@@ -2,6 +2,7 @@
 
 mod coordination_store;
 mod local_state;
+mod mailbox;
 mod project_store;
 mod settings_reader;
 mod settings_store;
@@ -12,6 +13,7 @@ mod state_change_notifier;
 
 pub use coordination_store::*;
 pub use local_state::*;
+pub use mailbox::*;
 pub use project_store::*;
 pub use settings_reader::*;
 pub use settings_store::*;

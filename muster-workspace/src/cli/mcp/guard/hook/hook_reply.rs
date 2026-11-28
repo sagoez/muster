@@ -3,12 +3,11 @@
 
 use serde_json::json;
 
-/// The event the guard answers, as both agents name it.
-pub const PRE_TOOL_USE: &str = "PreToolUse";
-/// The key holding an event's own answer.
-const SPECIFIC_OUTPUT: &str = "hookSpecificOutput";
-/// The key naming the event answered.
-const EVENT_NAME: &str = "hookEventName";
+use crate::cli::mcp::{
+    hook_event::HookEvent,
+    hook_run::{EVENT_NAME, SPECIFIC_OUTPUT},
+};
+
 /// The key of a PreToolUse decision.
 const DECISION: &str = "permissionDecision";
 /// The decision refusing the call.
@@ -20,7 +19,7 @@ const DECISION_REASON: &str = "permissionDecisionReason";
 pub fn denial(reason: &str) -> String {
     json!({
         SPECIFIC_OUTPUT: {
-            EVENT_NAME: PRE_TOOL_USE,
+            EVENT_NAME: <&str>::from(HookEvent::PreToolUse),
             DECISION: DENY,
             DECISION_REASON: reason,
         }

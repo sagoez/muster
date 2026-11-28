@@ -1,0 +1,11 @@
+---
+source: muster-workspace/src/cli/coordination/message.rs
+expression: steady(&unseen)
+---
+◇ sent to bob
+▲ no agent by that name was ever seen; check `muster message agents`
+---
+{
+  "seen": false,
+  "sent_to": "bob"
+}

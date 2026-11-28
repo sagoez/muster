@@ -1,6 +1,5 @@
 ---
 source: muster-workspace/src/cli/command_line/args.rs
-assertion_line: 343
 expression: "helps.join(\"\\n\\n\").replace(env!(\"CARGO_PKG_VERSION\"), VERSION_MARK)"
 ---
 $ muster -h
@@ -40,6 +39,7 @@ Agents and coordination:
   todo          List or manage shared todos
   kv            Read or write shared key-value state
   lock          List agents' locks, or release one
+  message       List the messages agents sent each other, or send one
   coordination  Export or restore the shared coordination state
   notices       Show agents' stack edits and recent failures
 
@@ -790,6 +790,52 @@ Arguments:
   <NAME>  Lock name
 
 Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help
+
+
+$ muster message -h
+List the messages agents sent each other, or send one
+
+Usage: muster message [OPTIONS] [COMMAND]
+
+Commands:
+  send    Send an agent a message, which its hooks show it
+  agents  List the agents seen lately, the most recently seen first
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --to <TO>            List only the messages sent to this agent
+      --limit <LIMIT>      Messages one page lists, a default page when not given
+      --cursor <CURSOR>    List from after this cursor, the one an earlier page printed
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster message send -h
+Send an agent a message, which its hooks show it
+
+Usage: muster message send [OPTIONS] <TO> <BODY>
+
+Arguments:
+  <TO>    The agent's name, as `muster message agents` lists it
+  <BODY>  What to tell it
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster message agents -h
+List the agents seen lately, the most recently seen first
+
+Usage: muster message agents [OPTIONS]
+
+Options:
+      --limit <LIMIT>      Agents listed [default: 50]
   -p, --project <PROJECT>  The project to act on, by name or folder
       --json               Print the result as JSON
   -h, --help               Print help

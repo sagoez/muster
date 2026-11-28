@@ -1,4 +1,4 @@
-use muster_domain::config::ConfigError;
+use muster_domain::config::{ConfigError, StartOrderError};
 use muster_protocol::service::ServiceErrorKind;
 use serde::Serialize;
 
@@ -109,7 +109,14 @@ impl From<&ConfigError> for FailureKind {
             | ConfigError::HoldsProject { .. }
             | ConfigError::InsideProject { .. }
             | ConfigError::TooManyProcesses { .. }
-            | ConfigError::TooManyLocks => Self::Conflict,
+            | ConfigError::TooManyLocks
+            | ConfigError::StartOrder(StartOrderError::Needed { .. }) => Self::Conflict,
+            ConfigError::StartOrder(
+                StartOrderError::Repeated { .. }
+                | StartOrderError::TooMany { .. }
+                | StartOrderError::Unknown { .. }
+                | StartOrderError::Cycle { .. },
+            ) => Self::InvalidInput,
             ConfigError::InvalidSetting { .. }
             | ConfigError::InvalidDefaultSize { .. }
             | ConfigError::TooLarge { .. }

@@ -4,7 +4,7 @@ use getset::Getters;
 use typed_builder::TypedBuilder;
 
 use crate::{
-    config::{DeclaredPorts, FieldEdit, ProcessField},
+    config::{DeclaredPorts, FieldEdit, ProcessField, StartAfter},
     process::{ProcessIcon, ReadyCheck, RestartPolicy, StopSignal},
     value::{CommandLine, Description, EnvName, EnvValue, StopGrace},
 };
@@ -50,6 +50,10 @@ pub struct ProcessChange {
     /// The ports it listens on, replacing the set; an empty set clears it.
     #[builder(default)]
     ports: Option<DeclaredPorts>,
+    /// The processes it starts after, replacing the list; an empty list
+    /// clears it.
+    #[builder(default)]
+    after: Option<StartAfter>,
 }
 
 impl ProcessChange {
@@ -75,6 +79,7 @@ impl ProcessChange {
             (self.stop_grace.is_some(), ProcessField::StopGrace),
             (!self.ready.is_keep(), ProcessField::Ready),
             (self.ports.is_some(), ProcessField::Ports),
+            (self.after.is_some(), ProcessField::After),
         ]
         .into_iter()
         .filter_map(|(edited, field)| edited.then_some(field))
@@ -83,8 +88,8 @@ impl ProcessChange {
 
     /// Whether a running process only takes this change when it next starts:
     /// a new command, working directory, environment, stop policy or
-    /// readiness check. A description, icon, autostart, restart policy or
-    /// ports need no restart.
+    /// readiness check. A description, icon, autostart, restart policy,
+    /// ports or start order need no restart.
     pub fn needs_restart(&self) -> bool {
         self.command.is_some()
             || !self.working_dir.is_keep()
@@ -99,7 +104,7 @@ impl ProcessChange {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::LocalPort;
+    use crate::value::{LocalPort, ProcessName};
 
     /// An icon edit names the icon field, sets or clears it, and needs no
     /// restart.
@@ -182,6 +187,19 @@ mod tests {
             [ProcessField::Ports],
             "clearing the ports is a change too"
         );
+    }
+
+    /// The start order is read only when the process next starts, so a
+    /// change to it restarts nothing, and clearing it is a change too.
+    #[test]
+    fn an_after_change_needs_no_restart_and_names_the_after_field() {
+        let after = StartAfter::listed([ProcessName::try_new("db").unwrap()]).unwrap();
+        for edit in [after, StartAfter::default()] {
+            let change = ProcessChange::builder().after(Some(edit)).build();
+
+            assert!(!change.needs_restart());
+            assert_eq!(change.fields(), [ProcessField::After]);
+        }
     }
 
     /// What a process reads at launch needs a restart; its description,

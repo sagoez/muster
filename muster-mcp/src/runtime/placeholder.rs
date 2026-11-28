@@ -4,7 +4,7 @@
 
 use muster_client::{DEFAULT_LIST_LIMIT, LISTED_VALUE_CHARS, MAX_LIST_LIMIT};
 use muster_domain::{
-    config::{DECLARED_PORTS_MAX, ENV_VARS_MAX, PROCESSES_MAX},
+    config::{DECLARED_PORTS_MAX, ENV_VARS_MAX, PROCESSES_MAX, START_AFTER_MAX},
     coordination::{
         KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS, LOCK_NAME_MAX_CHARS, LOCK_TTL_DEFAULT, LOCK_TTL_MAX,
         LOCKS_PER_SESSION_MAX, NOTE_BODY_MAX_CHARS, NOTE_KEY_MAX_CHARS, TODO_DEPS_MAX,
@@ -78,6 +78,8 @@ pub(super) enum Placeholder {
     EnvVarsMax,
     /// The most ports a process declares.
     DeclaredPortsMax,
+    /// The most processes one `after` list names.
+    StartAfterMax,
     /// The longest environment variable name.
     EnvNameMaxChars,
     /// The longest environment variable value.
@@ -162,6 +164,7 @@ impl Placeholder {
             Self::ProcessesMax => PROCESSES_MAX.to_string(),
             Self::EnvVarsMax => ENV_VARS_MAX.to_string(),
             Self::DeclaredPortsMax => DECLARED_PORTS_MAX.to_string(),
+            Self::StartAfterMax => START_AFTER_MAX.to_string(),
             Self::EnvNameMaxChars => ENV_NAME_MAX_CHARS.to_string(),
             Self::EnvValueMaxChars => ENV_VALUE_MAX_CHARS.to_string(),
             Self::LocksPerSessionMax => LOCKS_PER_SESSION_MAX.to_string(),

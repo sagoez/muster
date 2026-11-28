@@ -135,8 +135,9 @@ impl MusterMcp {
             settle. Returns {project, process, outcome, reason, status, notices, wait_ended, \
             alerts}, or with wait {process, wait, alerts}, plus outcome already-running when the \
             service found it running or starting and started nothing. outcome is started, already-running, \
-            refused (with reason), crashed, exited, not-started, still-starting or \
-            unsupervised. Flagged isError when it failed, crashed or exited while waiting; a \
+            refused (with reason), crashed, exited, not-started, still-starting, \
+            unsupervised, or waiting when its launch is held until the processes it starts \
+            after are up, not an error. Flagged isError when it failed, crashed or exited while waiting; a \
             wait that ran out of time is status waiting, not an error: continue with \
             process_wait."
     )]
@@ -305,10 +306,16 @@ impl MusterMcp {
             seconds, at most <max-stop-grace-s>) and ready, a readiness check whose timeout is \
             a number of seconds, such as {\"log\": \"Listening on\", \"timeout\": 60}, \
             {\"port\": 3000, \"timeout\": 30} or {\"http\": \
-            \"http://localhost:3000/health\", \"timeout\": 30}, and ports, the TCP ports it \
+            \"http://localhost:3000/health\", \"timeout\": 30}, ports, the TCP ports it \
             listens on, such as [3000, 5173], each once and at most <declared-ports-max> of \
             them: a start is refused, naming who holds it, while \
-            one of them or the readiness port is taken. Durations are numbers of \
+            one of them or the readiness port is taken, and after, the processes of this stack \
+            that must be up before it starts, such as [\"db\"], each once and at most \
+            <start-after-max> of them: ready when they have a \
+            readiness check, else running. Starting it starts those too, and it waits, its \
+            state waiting and stack_status naming them as waiting_on, until they are up; a \
+            name the stack lacks, or processes starting after each other in a loop, are \
+            refused. Durations are numbers of \
             seconds in both directions, as results report them, in whole milliseconds: \
             text such as \"30s\" and a fraction such as 0.0004 are refused. Fields left out \
             take the \
@@ -352,9 +359,11 @@ impl MusterMcp {
             removes it), environment_set (an object of variables to add or replace), environment_unset (an \
             array of names to remove), autostart, restart, stop_signal, stop_grace (a number \
             of seconds, at most <max-stop-grace-s>) and ready (as process_add takes it, its \
-            timeout in seconds; null removes the readiness check) and ports (the TCP ports it \
+            timeout in seconds; null removes the readiness check), ports (the TCP ports it \
             listens on, each once and at most <declared-ports-max>, replacing the ones \
-            declared; [] clears them). The change is shown \
+            declared; [] clears them) and after (the processes it starts after, as \
+            process_add takes them, replacing the ones listed; [] clears them). The change \
+            is shown \
             to the human as a notice naming the fields changed. A running process keeps its \
             current run: restart it to apply the change; a ports change applies to its next \
             start without one. Returns {project, process: the \
@@ -404,7 +413,8 @@ impl MusterMcp {
             runs, waiting at most <call-bound-s> seconds. Returns {project, name, stopped (it \
             was running and has ended), still_stopping (it had not ended when the wait ended; \
             it still ends), alerts}. The removal is shown to the human as a notice. An unknown \
-            name is flagged isError, listing the valid names, and so is any call while the \
+            name is flagged isError, listing the valid names, and so is a process others start \
+            after, naming them, and any call while the \
             user's mcp-stack-edits setting is read-only."
     )]
     pub(super) async fn process_remove(&self, Parameters(arg): Parameters<NameArg>) -> ToolResult {
@@ -1358,6 +1368,61 @@ mod tests {
             .iter()
             .map(|port| port.into_inner())
             .collect()
+    }
+
+    /// `process_add` stores the start order it is given, `process_set`
+    /// replaces it and an empty list clears it; a name the stack lacks or a
+    /// loop is refused as `invalid-input`.
+    #[test]
+    fn process_add_and_set_take_a_start_order() {
+        let fixture = fixture();
+        register(&fixture);
+        runtime().block_on(async {
+            let added = content(
+                fixture
+                    .server()
+                    .process_add(Parameters(
+                        serde_json::from_value(serde_json::json!({
+                            "name": "api",
+                            "command": "bin/api",
+                            "after": ["web"],
+                        }))
+                        .unwrap(),
+                    ))
+                    .await,
+            );
+            assert_eq!(added[PROCESS]["after"], serde_json::json!(["web"]));
+
+            for (after, says) in [
+                (serde_json::json!(["wbe"]), "'wbe', which is not a process"),
+                (serde_json::json!(["web", "web"]), "'web' is listed twice"),
+                (serde_json::json!([""]), "after"),
+            ] {
+                let text = refusal(
+                    fixture
+                        .server()
+                        .process_set(set(serde_json::json!({ "name": "api", "after": after })))
+                        .await,
+                );
+                assert!(text.contains(says), "{text}");
+            }
+            let looped = refusal(
+                fixture
+                    .server()
+                    .process_set(set(serde_json::json!({ "name": "web", "after": ["api"] })))
+                    .await,
+            );
+            assert!(looped.contains("in a loop"), "{looped}");
+
+            let cleared = content(
+                fixture
+                    .server()
+                    .process_set(set(serde_json::json!({ "name": "api", "after": [] })))
+                    .await,
+            );
+            assert_eq!(cleared[PROCESS]["after"], serde_json::json!([]));
+            assert_eq!(cleared[CHANGED], true);
+        });
     }
 
     /// `process_add` stores the ports it is given, `process_set` replaces

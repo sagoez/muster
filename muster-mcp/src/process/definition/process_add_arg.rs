@@ -12,7 +12,8 @@ use typed_builder::TypedBuilder;
 
 use super::{
     process_fields::{
-        choice, command, description, environment, ports, process_name, stop_grace, working_dir,
+        choice, command, description, environment, ports, process_name, start_after, stop_grace,
+        working_dir,
     },
     ready_arg::ReadyArg,
     seconds_arg::SecondsArg,
@@ -75,6 +76,13 @@ pub struct ProcessAddArg {
     #[builder(default)]
     #[schemars(with = "Option<Vec<u16>>")]
     ports: Option<Vec<Number>>,
+    /// Processes of this stack that must be up before it starts, such as
+    /// ["db"], each once and at most <start-after-max>: ready when they have
+    /// a readiness check, else running.
+    /// Starting it starts them too, and it waits, shown waiting, until they
+    /// are up.
+    #[builder(default)]
+    after: Option<Vec<String>>,
 }
 
 impl ProcessAddArg {
@@ -122,6 +130,13 @@ impl ProcessAddArg {
                 self.ports
                     .as_deref()
                     .map(ports)
+                    .transpose()?
+                    .unwrap_or_default(),
+            )
+            .after(
+                self.after
+                    .as_deref()
+                    .map(start_after)
                     .transpose()?
                     .unwrap_or_default(),
             )

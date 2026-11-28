@@ -33,7 +33,7 @@ use crate::{
             stale_release::StaleRelease,
         },
         pane::Pane,
-        run::shutdown_generation::ShutdownGeneration,
+        run::{shutdown_generation::ShutdownGeneration, waiting_start::WaitingStart},
         stack::config_membership::ConfigMembership,
     },
 };
@@ -82,7 +82,7 @@ impl Supervisor {
             .processes()
             .iter()
             .map(|process| *process.id())
-            .filter(|pane| self.is_live(*pane) || self.is_starting(*pane))
+            .filter(|pane| self.is_live(*pane) || self.is_on_its_way(*pane))
             .collect();
         let found = |state: fn(ProcessState) -> bool| -> Vec<ProcessName> {
             self.workspace
@@ -114,7 +114,7 @@ impl Supervisor {
             .iter()
             .filter(|process| {
                 let pane = *process.id();
-                !before.contains(&pane) && (self.is_live(pane) || self.is_starting(pane))
+                !before.contains(&pane) && (self.is_live(pane) || self.is_on_its_way(pane))
             })
             .map(|process| process.name().clone())
             .collect();
@@ -265,7 +265,11 @@ impl Supervisor {
             .is_some_and(|process| *process.state() == ProcessState::Restarting);
         let before = self.generations.get(&pane).copied();
         self.spawn_with(pane, environment);
-        if counted_by_spawn || self.generations.get(&pane).copied() == before {
+        if counted_by_spawn {
+            return;
+        }
+        if self.generations.get(&pane).copied() == before {
+            self.hold_as_restart(pane);
             return;
         }
         if self.is_live(pane) {
@@ -302,6 +306,7 @@ impl Supervisor {
     /// end is cleared, as a stop of a running process clears it, so the
     /// next service does not restore the run the stop cut short as a crash.
     fn settle_stopped(&mut self, pane: PaneId) {
+        self.waiting.remove(&pane);
         self.bump_generation(pane);
         self.deactivate(pane);
         self.store_end(pane, None);
@@ -572,23 +577,35 @@ impl Supervisor {
     /// with, now and on its policy restarts, once the launch goes ahead; a
     /// refused launch leaves the environment of the last one in place. Every
     /// launch, a policy respawn included, is refused while a port it needs
-    /// is taken, and always while its stored definition has a problem.
-    fn spawn_with(&mut self, pane: PaneId, environment: Option<&LaunchEnvironment>) {
-        if self.is_starting(pane)
-            || self.refuse_unsupervised_launch(pane)
+    /// is taken, and always while its stored definition has a problem, and
+    /// held while a process it starts after is not up. A refusal ends a hold,
+    /// so a launch refused once released never goes ahead unasked.
+    pub(super) fn spawn_with(&mut self, pane: PaneId, environment: Option<&LaunchEnvironment>) {
+        if self.is_starting(pane) {
+            return;
+        }
+        if self.refuse_unsupervised_launch(pane)
             || self.refuse_stored_problem(pane)
             || self.refuse_blocked_launch(pane)
         {
+            self.end_hold(pane);
+            return;
+        }
+        if self.hold_for_start_order(pane, environment) {
             return;
         }
         let Some(prior_state) = self.workspace.process(pane).map(|process| *process.state()) else {
             self.notify(NoticeLevel::Error, None, SPAWN_UNKNOWN_PROCESS);
             return;
         };
-        if let Some(environment) = environment {
+        let held = self.waiting.remove(&pane);
+        if let Some(environment) =
+            environment.or_else(|| held.as_ref().and_then(|start| start.environment().as_ref()))
+        {
             self.set_launch_environment(pane, environment);
         }
-        let restarting = prior_state == ProcessState::Restarting;
+        let restarting = prior_state == ProcessState::Restarting
+            || held.as_ref().is_some_and(WaitingStart::restarting);
         let Some(request) = self.spawn_request(pane, restarting) else {
             return;
         };
@@ -696,6 +713,9 @@ impl Supervisor {
         let installed =
             self.install_spawned(pane, generation, result, restarting, launch.into_early());
         self.apply_pending(pane, membership, suspend.filter(|_| installed), intent);
+        // After the pending intent, so a launch it suspended or removed is
+        // not counted up; a target that is stopping still counts as up.
+        self.release_waiting();
     }
 
     /// Installs a settled launch's process, or applies its failure under the
@@ -1031,6 +1051,7 @@ impl Supervisor {
         self.taps.remove(&pane);
         self.replays.remove(&pane);
         self.readiness.remove(&pane);
+        self.waiting.remove(&pane);
         self.panes.remove(&pane);
         // Advance the spawn generation rather than dropping it. A retired pane can
         // still have a `ForceStop` or a delayed `Respawn` queued in a timer thread;

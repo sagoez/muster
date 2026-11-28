@@ -207,8 +207,9 @@ What each part does:
   the state directory, behind the `ShellRegistry` port.
   `muster __shell-report` is the hidden command the hook runs.
 - **Driven adapters** - `muster-store` (one `SqliteStore` implements every
-  store port; its schema holds the `process_ports` table of declared ports
-  and the `idle_stop_*` columns of `settings` and `projects`),
+  store port; its schema holds the `process_ports` table of declared ports,
+  the `process_after` table of each process's start order and the
+  `idle_stop_*` columns of `settings` and `projects`),
   `muster-terminal` (the VT emulator, keyboard tracker and log line
   renderer), `muster-herdr` (the `TerminalWorkspace` port over the herdr
   CLI, each call bounded and its child killed and reaped), and in

@@ -5,7 +5,7 @@ use std::{
 
 use getset::Getters;
 use muster_domain::{
-    config::{DeclaredPorts, Environment, ProcessSpec, RepeatedPort, stays_under_root},
+    config::{DeclaredPorts, Environment, ProcessSpec, RepeatedPort, StartAfter, stays_under_root},
     process::{ProcessIcon, ReadyCheck, RestartPolicy, StopPolicy},
     value::{
         COMMAND_MAX_CHARS, CommandLine, CommandLineError, DESCRIPTION_MAX_CHARS, Description,
@@ -63,6 +63,11 @@ pub struct ProcessEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     ports: Option<Vec<u16>>,
+    /// The processes it starts after, in order; left out when it waits on
+    /// none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[builder(default)]
+    after: Option<Vec<String>>,
 }
 
 impl ProcessEntry {
@@ -123,8 +128,26 @@ impl From<&ProcessSpec> for ProcessEntry {
             ready: spec.ready().as_ref().map(ReadyEntry::from),
             ports: (!spec.ports().is_empty())
                 .then(|| spec.ports().iter().map(|port| port.into_inner()).collect()),
+            after: (!spec.after().is_empty())
+                .then(|| spec.after().iter().map(ToString::to_string).collect()),
         }
     }
+}
+
+/// Reads the entry's start order, refusing a name no process could have and
+/// one listed twice; whether each names a process is the import's to check.
+///
+/// # Errors
+/// Returns [`EntryError::InvalidAfter`] for a name no process could have,
+/// and [`EntryError::StartOrder`] for a repeat or a list past its cap.
+fn start_after(raw: Vec<String>) -> Result<StartAfter, EntryError> {
+    let names = raw
+        .into_iter()
+        .map(|target| {
+            ProcessName::try_new(target).map_err(|error| EntryError::InvalidAfter(error.into()))
+        })
+        .collect::<Result<Vec<_>, EntryError>>()?;
+    StartAfter::listed(names).map_err(|error| EntryError::StartOrder(Box::new(error)))
 }
 
 /// Reads the entry's ports, refusing zero, a port listed twice and more than
@@ -239,6 +262,7 @@ impl TryFrom<ProcessEntry> for ProcessSpec {
             )
             .ready(entry.ready.map(ReadyCheck::try_from).transpose()?)
             .ports(declared_ports(entry.ports.unwrap_or_default())?)
+            .after(start_after(entry.after.unwrap_or_default())?)
             .build())
     }
 }

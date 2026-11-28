@@ -24,3 +24,5 @@ processes:
     stop:
       signal: interrupt
       grace_period: 10s
+    after:
+      - web

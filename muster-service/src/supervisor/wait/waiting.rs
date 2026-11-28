@@ -1300,7 +1300,7 @@ impl Supervisor {
     /// it rides on ended before it registered.
     fn not_running(&self, waiter: &Waiter) -> Option<WaitStatus> {
         let pane = waiter.pane();
-        if self.is_live(pane) || self.is_starting(pane) {
+        if self.is_live(pane) || self.is_on_its_way(pane) {
             return None;
         }
         if let Some(end) = self
@@ -1450,7 +1450,8 @@ impl Supervisor {
         );
     }
 
-    /// Passes `pane`'s readiness check and records the event.
+    /// Passes `pane`'s readiness check and records the event, then launches
+    /// what was waiting for it.
     fn pass_readiness(&mut self, pane: PaneId) {
         let Some(readiness) = self.readiness.get_mut(&pane) else {
             return;
@@ -1458,6 +1459,7 @@ impl Supervisor {
         readiness.settle(readiness.state().on_passed());
         let took = humantime::format_duration(whole_millis(readiness.since().elapsed()));
         self.record_event(Some(pane), EventKind::Ready, format!("ready in {took}"));
+        self.release_waiting();
     }
 
     /// Times out `pane`'s readiness check: a warning notice and an event; the

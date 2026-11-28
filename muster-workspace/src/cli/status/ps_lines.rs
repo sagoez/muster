@@ -12,7 +12,7 @@ use muster_client::listening_ports;
 use muster_domain::{
     config::{ProcessSpec, Stack},
     project::Project,
-    text::{ListForm, ValueList},
+    text::{ListForm, Mark, ValueList},
     value::printable,
 };
 use muster_os::path::home_relative;
@@ -41,6 +41,8 @@ use crate::cli::{
 const PORT_PREFIX: &str = ":";
 /// What a starting process's line says until it is ready.
 const NOT_READY_YET: &str = "not ready yet";
+/// Opens the note naming what a waiting process starts after.
+const WAITING_FOR: &str = "waiting for";
 /// Opens how long a process has run.
 const UP_WORD: &str = "up";
 /// Follows the CPU share a process uses.
@@ -159,6 +161,14 @@ fn process_row(
             None => held,
         }
     });
+    let waiting = (!process.waiting_on().is_empty()).then(|| {
+        format!(
+            "{WAITING_FOR} {}",
+            ValueList::of_values(process.waiting_on())
+                .marked(Mark::Quote)
+                .written(ListForm::Commas)
+        )
+    });
     let command = context
         .commands()
         .then(|| {
@@ -167,7 +177,7 @@ fn process_row(
                 .map(|spec| format!("{COMMAND_MARK}{}", spec.command().as_ref()))
         })
         .flatten();
-    [reason, blocked, command]
+    [reason, blocked, waiting, command]
         .into_iter()
         .flatten()
         .fold(row, Row::with_note)

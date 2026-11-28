@@ -28,6 +28,9 @@ pub enum ProcessState {
     /// Its last start was refused because a port it needs is taken; nothing
     /// runs until a later start finds the port free.
     Blocked,
+    /// Asked to start, and launched once every process it starts after is
+    /// up; nothing runs meanwhile.
+    Waiting,
 }
 
 impl ProcessState {
@@ -41,9 +44,10 @@ impl ProcessState {
     }
 
     /// Whether a child of this process may still be running, supervised or
-    /// not, so stopping it is meaningful.
+    /// not, or is due to start once those it starts after are up, so stopping
+    /// it is meaningful.
     pub fn may_be_running(self) -> bool {
-        self.is_active() || self == Self::Unsupervised
+        self.is_active() || matches!(self, Self::Unsupervised | Self::Waiting)
     }
 }
 
@@ -74,6 +78,8 @@ mod tests {
         assert!(ProcessState::Unsupervised.may_be_running());
         assert!(ProcessState::Running.may_be_running());
         assert!(!ProcessState::Exited.may_be_running());
+        assert!(ProcessState::Waiting.may_be_running());
+        assert!(!ProcessState::Waiting.is_active());
         assert_eq!(ProcessState::Unsupervised.to_string(), "unsupervised");
         assert_eq!(ProcessState::Starting.to_string(), "starting");
     }

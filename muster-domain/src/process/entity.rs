@@ -4,7 +4,7 @@ use getset::Getters;
 use typed_builder::TypedBuilder;
 
 use crate::{
-    config::{DeclaredPorts, Environment, ProcessSpec, launch_ports},
+    config::{DeclaredPorts, Environment, ProcessSpec, StartAfter, launch_ports},
     process::{ProcessIcon, ProcessState, ReadyCheck, RestartPolicy, StopPolicy},
     value::{CommandLine, Description, LocalPort, PaneId, ProcessName},
 };
@@ -46,6 +46,9 @@ pub struct Process {
     /// The TCP ports it listens on, checked free before each launch.
     #[builder(default)]
     ports: DeclaredPorts,
+    /// The processes that must be up before it starts.
+    #[builder(default)]
+    after: StartAfter,
 }
 
 impl Process {
@@ -67,6 +70,7 @@ impl Process {
         self.autostart = *spec.autostart();
         self.ready = spec.ready().clone();
         self.ports = spec.ports().clone();
+        self.after = spec.after().clone();
     }
 
     /// The ports a launch checks are free: those declared and the readiness
@@ -89,6 +93,7 @@ impl Process {
             .stop(self.stop)
             .ready(self.ready.clone())
             .ports(self.ports.clone())
+            .after(self.after.clone())
             .build()
     }
 }

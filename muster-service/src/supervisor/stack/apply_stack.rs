@@ -11,7 +11,8 @@ impl Supervisor {
     /// stopped through its stop policy and retires once it exits, and one that
     /// cannot run goes at once. A process whose name comes back while it
     /// retires is kept again. The stack's project replaces this one, so its
-    /// own idle stop applies to a pending stop at once.
+    /// own idle stop applies to a pending stop at once, and a process waiting
+    /// on those it starts after launches once its new order is met.
     pub fn apply_stack(&mut self, stack: &Stack) {
         self.project = stack.project().clone();
         let sync = StackSync::apply(&self.workspace, stack.processes(), |pane| {
@@ -38,6 +39,7 @@ impl Supervisor {
             self.set_membership(pane, ConfigMembership::RetireOnExit);
             self.stop_pane(pane);
         }
+        self.release_waiting();
     }
 }
 

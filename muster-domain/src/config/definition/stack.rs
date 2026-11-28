@@ -4,7 +4,7 @@ use getset::Getters;
 use typed_builder::TypedBuilder;
 
 use crate::{
-    config::{ConfigError, ImportMode, ImportPlan, ProcessSpec},
+    config::{ConfigError, ImportMode, ImportPlan, ProcessSpec, StartAfter, StartOrderError},
     project::Project,
     value::ProcessName,
 };
@@ -133,6 +133,86 @@ impl Stack {
             .removed(removed)
             .build())
     }
+
+    /// Refuses a start order no supervisor could follow, or that an export
+    /// could not import again: a list naming a process twice, a process
+    /// starting after one the project does not define, or processes starting
+    /// after each other in a loop, a process after itself included.
+    ///
+    /// # Errors
+    /// Returns the refusals of [`StartAfter::listed`] for a stored list,
+    /// [`StartOrderError::Unknown`] for the first name no process has, then
+    /// [`StartOrderError::Cycle`] for the first loop found.
+    pub fn check_order(&self) -> Result<(), StartOrderError> {
+        for spec in &self.processes {
+            StartAfter::listed(spec.after().iter().cloned())?;
+            if let Some(target) = spec
+                .after()
+                .iter()
+                .find(|target| self.process(target).is_none())
+            {
+                return Err(StartOrderError::Unknown {
+                    name: spec.name().clone(),
+                    target: target.clone(),
+                    valid: self.names(),
+                });
+            }
+        }
+        let mut done = HashSet::new();
+        for start in 0..self.processes.len() {
+            if let Some(names) = self.loop_through(start, &mut Vec::new(), &mut done) {
+                return Err(StartOrderError::Cycle { names });
+            }
+        }
+        Ok(())
+    }
+
+    /// The processes that start after `name`, in stack order, itself left out.
+    pub fn dependents_of(&self, name: &ProcessName) -> Vec<ProcessName> {
+        let key = name.key();
+        self.processes
+            .iter()
+            .filter(|spec| spec.name().key() != key && spec.after().names_process(name))
+            .map(|spec| spec.name().clone())
+            .collect()
+    }
+
+    /// The loop of processes starting after each other that a walk from the
+    /// process at `at` reaches, along `path`; `done` holds those whose every
+    /// walk was already followed.
+    fn loop_through(
+        &self,
+        at: usize,
+        path: &mut Vec<usize>,
+        done: &mut HashSet<usize>,
+    ) -> Option<Vec<ProcessName>> {
+        if let Some(start) = path.iter().position(|&visited| visited == at) {
+            return Some(
+                path[start..]
+                    .iter()
+                    .map(|&index| self.processes[index].name().clone())
+                    .collect(),
+            );
+        }
+        if done.contains(&at) {
+            return None;
+        }
+        path.push(at);
+        for target in self.processes[at].after() {
+            let key = target.key();
+            if let Some(next) = self
+                .processes
+                .iter()
+                .position(|spec| spec.name().key() == key)
+                && let Some(found) = self.loop_through(next, path, done)
+            {
+                return Some(found);
+            }
+        }
+        path.pop();
+        done.insert(at);
+        None
+    }
 }
 
 /// The names of `specs`, in order.
@@ -146,7 +226,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::Environment,
+        config::{Environment, StartAfter},
         process::{ReadyCheck, ReadyProbe, RestartPolicy, StopPolicy, StopSignal},
         value::{CommandLine, PositiveDuration, ProjectName, ProjectRoot, StopGrace},
     };
@@ -316,6 +396,96 @@ mod tests {
             .unwrap();
 
         assert_eq!(*plan.updated(), names(&["web"]));
+    }
+
+    /// `name` running `true`, starting after `after`.
+    fn after(name: &str, after: &[&str]) -> ProcessSpec {
+        spec(name, "true").with_after(StartAfter::listed(names(after)).unwrap())
+    }
+
+    /// A start order naming only defined processes, with no loop, passes;
+    /// one naming a process the project lacks is refused naming both and
+    /// listing the defined names.
+    #[test]
+    fn an_order_must_name_defined_processes() {
+        let fine = stack(vec![
+            after("api", &["db", "cache"]),
+            spec("db", "true"),
+            after("cache", &["db"]),
+        ]);
+        assert_eq!(fine.check_order(), Ok(()));
+
+        let refused = stack(vec![after("api", &["dbb"]), spec("db", "true")])
+            .check_order()
+            .unwrap_err();
+        assert_eq!(refused, StartOrderError::Unknown {
+            name: names(&["api"])[0].clone(),
+            target: names(&["dbb"])[0].clone(),
+            valid: names(&["api", "db"]),
+        });
+        assert_eq!(
+            refused.to_string(),
+            "'api' starts after 'dbb', which is not a process in this project; processes: 'api', 'db'"
+        );
+    }
+
+    /// A process after itself, or processes after each other in a longer
+    /// loop, are refused naming the loop in the order it waits.
+    #[test]
+    fn an_order_refuses_a_loop() {
+        assert_eq!(
+            stack(vec![after("api", &["api"])]).check_order(),
+            Err(StartOrderError::Cycle {
+                names: names(&["api"])
+            })
+        );
+        let looped = stack(vec![
+            spec("web", "true"),
+            after("api", &["db"]),
+            after("db", &["cache"]),
+            after("cache", &["api"]),
+        ]);
+        let refused = looped.check_order().unwrap_err();
+        assert_eq!(refused, StartOrderError::Cycle {
+            names: names(&["api", "db", "cache"])
+        });
+        assert_eq!(
+            refused.to_string(),
+            "'api', 'db', 'cache' start after each other in a loop, so none would ever start"
+        );
+    }
+
+    /// A stored list naming a process twice, which no write lets in, is
+    /// refused, so an export never writes a file its import refuses.
+    #[test]
+    fn an_order_refuses_a_stored_repeat() {
+        let repeated = spec("api", "true").with_after(StartAfter::stored(names(&["db", "db"])));
+        assert_eq!(
+            stack(vec![repeated, spec("db", "true")]).check_order(),
+            Err(StartOrderError::Repeated {
+                target: names(&["db"])[0].clone()
+            })
+        );
+    }
+
+    /// The processes starting after one are listed in stack order, by key.
+    #[test]
+    fn dependents_are_those_naming_the_process() {
+        let stacked = stack(vec![
+            after("api", &["db"]),
+            spec("db", "true"),
+            after("worker", &["db", "api"]),
+        ]);
+
+        assert_eq!(
+            stacked.dependents_of(&names(&["db"])[0]),
+            names(&["api", "worker"])
+        );
+        assert_eq!(
+            stacked.dependents_of(&names(&["api"])[0]),
+            names(&["worker"])
+        );
+        assert!(stacked.dependents_of(&names(&["worker"])[0]).is_empty());
     }
 
     #[test]

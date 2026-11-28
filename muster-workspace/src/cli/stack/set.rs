@@ -7,7 +7,7 @@ use muster_client::{
     process::{resolve_among, runs_now},
 };
 use muster_domain::{
-    config::{ConfigError, DeclaredPorts, FieldEdit, ProcessChange},
+    config::{ConfigError, DeclaredPorts, FieldEdit, ProcessChange, StartAfter},
     coordination::Author,
     text::{ListForm, ValueList},
     value::{CommandLine, Description},
@@ -48,6 +48,8 @@ const READY_CHANGED: &str = "ready";
 const READY_CLEARED: &str = "ready cleared";
 const PORTS_CHANGED: &str = "ports";
 const PORTS_CLEARED: &str = "ports cleared";
+const AFTER_CHANGED: &str = "after";
+const AFTER_CLEARED: &str = "after cleared";
 /// Follows a running process's name in the restart hint.
 const IS_RUNNING: &str = "is running;";
 /// Follows `muster restart` in the hint that applies a change to a running
@@ -151,6 +153,11 @@ pub fn set(invocation: &Invocation<'_>, args: SetArgs) -> Result<SetView, CliErr
             (None, true) => Some(DeclaredPorts::default()),
             (None, false) => None,
         })
+        .after(match (args.flags().after()?, args.no_after()) {
+            (Some(after), _) => Some(after),
+            (None, true) => Some(StartAfter::default()),
+            (None, false) => None,
+        })
         .build();
     let stack = store
         .stack(root)?
@@ -187,6 +194,7 @@ fn asks_nothing(args: &SetArgs) -> bool {
         && args.unset_env().is_empty()
         && !args.no_ready()
         && !args.no_ports()
+        && !args.no_after()
         && args.flags().is_empty()
 }
 
@@ -252,6 +260,14 @@ fn change_words(change: &ProcessChange) -> Vec<String> {
         Some(ports) => words.push(format!(
             "{PORTS_CHANGED} {}",
             ValueList::of_values(ports).written(ListForm::Commas)
+        )),
+        None => {},
+    }
+    match change.after() {
+        Some(after) if after.is_empty() => words.push(AFTER_CLEARED.to_string()),
+        Some(after) => words.push(format!(
+            "{AFTER_CHANGED} {}",
+            ValueList::of_values(after.names()).written(ListForm::Commas)
         )),
         None => {},
     }
@@ -475,6 +491,79 @@ mod tests {
             both.map(|error| error.kind()),
             Some(ErrorKind::ArgumentConflict)
         );
+    }
+
+    /// `add --after` stores the start order as given, `set --after` replaces
+    /// it and `--no-after` clears it; a name the stack lacks, a name given
+    /// twice and a loop are each refused as invalid input, storing nothing.
+    #[test]
+    fn add_and_set_take_a_start_order() {
+        let (fakes, dir, _scratch) = shop();
+        let invocation = Invocation::new(Some(dir.to_str().unwrap().to_string()), &fakes);
+        add(&invocation, add_args(&["db", "--", "bin/db"])).unwrap();
+        add(&invocation, add_args(&["cache", "--", "bin/cache"])).unwrap();
+
+        let added = add(
+            &invocation,
+            add_args(&[
+                "web",
+                "--after",
+                "db",
+                "--after",
+                "cache",
+                "--",
+                "npm run dev",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(added.process().after(), &[name("db"), name("cache")]);
+
+        let changed = set(&invocation, set_args(&["web", "--after", "cache"])).unwrap();
+        assert!(
+            !changed.needs_restart(),
+            "a start order change restarts nothing"
+        );
+        assert_eq!(changed.changes(), &["after cache"]);
+        assert_eq!(changed.process().after(), &[name("cache")]);
+
+        let cleared = set(&invocation, set_args(&["web", "--no-after"])).unwrap();
+        assert_eq!(cleared.changes(), &["after cleared"]);
+        assert!(cleared.process().after().is_empty());
+
+        for (words, says) in [
+            (
+                &["web", "--after", "dbb"][..],
+                "'dbb', which is not a process",
+            ),
+            (
+                &["web", "--after", "db", "--after", "db"][..],
+                "'db' is listed twice",
+            ),
+            (&["db", "--after", "db"][..], "in a loop"),
+        ] {
+            let refused = set(&invocation, set_args(words))
+                .map(|_| ())
+                .expect_err("set is refused");
+            assert_eq!(
+                CliExit::from(refused.kind()),
+                CliExit::InvalidInput,
+                "{refused}"
+            );
+            assert!(refused.to_string().contains(says), "{refused}");
+        }
+        let stored = set(&invocation, set_args(&["web", "--no-after"])).unwrap();
+        assert!(!stored.changed(), "no refused write was stored");
+
+        let both = parse(&["set", "web", "--after", "db", "--no-after"]).err();
+        assert_eq!(
+            both.map(|error| error.kind()),
+            Some(ErrorKind::ArgumentConflict)
+        );
+    }
+
+    /// The process name `raw`.
+    fn name(raw: &str) -> ProcessName {
+        ProcessName::try_new(raw).unwrap()
     }
 
     /// A port outside 1 to 65535 is an invalid value (exit 4) naming the

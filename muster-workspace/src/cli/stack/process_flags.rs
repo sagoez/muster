@@ -1,13 +1,15 @@
 use getset::CopyGetters;
 use muster_domain::{
-    config::{ConfigError, DeclaredPorts},
+    config::{ConfigError, DeclaredPorts, StartAfter},
     process::{PatternKind, ReadyCheck, ReadyProbe, RestartPolicy, StopSignal},
-    value::{EnvName, EnvValue, LocalPort, LocalUrl, PositiveDuration, StopGrace},
+    value::{EnvName, EnvValue, LocalPort, LocalUrl, PositiveDuration, ProcessName, StopGrace},
 };
 use muster_protocol::holder::LineMatcher;
 
 use crate::cli::{
-    command_line::args::{positive_duration, restart_parser, stop_grace, stop_signal_parser},
+    command_line::args::{
+        positive_duration, process_name, restart_parser, stop_grace, stop_signal_parser,
+    },
     failure::error::CliError,
 };
 
@@ -64,6 +66,11 @@ pub struct ProcessFlags {
     /// (repeatable); on `set`, the ports given replace the stored ones.
     #[arg(long = "port", value_name = "PORT")]
     port: Vec<LocalPort>,
+    /// A process that must be up before it starts: ready, when it has a
+    /// readiness check, else running (repeatable); starting it starts that
+    /// one too. On `set`, the processes given replace the stored ones.
+    #[arg(long = "after", value_name = "PROCESS", value_parser = process_name)]
+    after: Vec<ProcessName>,
 }
 
 impl ProcessFlags {
@@ -122,9 +129,21 @@ impl ProcessFlags {
         DeclaredPorts::listed(self.port.iter().copied()).map(Some)
     }
 
+    /// The `--after` processes in the order given, when any was.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::StartOrder`] for a process given twice.
+    pub fn after(&self) -> Result<Option<StartAfter>, ConfigError> {
+        if self.after.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(StartAfter::listed(self.after.iter().cloned())?))
+    }
+
     /// Whether no flag was given.
     pub fn is_empty(&self) -> bool {
         self.port.is_empty()
+            && self.after.is_empty()
             && self.env.is_empty()
             && self.autostart().is_none()
             && self.restart.is_none()

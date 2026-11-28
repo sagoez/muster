@@ -77,6 +77,11 @@ impl Supervisor {
                                 .filter(|_| !state.may_be_running())
                                 .cloned(),
                         )
+                        .waiting_on(if state == ProcessState::Waiting {
+                            self.waiting_on(pane)
+                        } else {
+                            Vec::new()
+                        })
                         .build(),
                 )
             })

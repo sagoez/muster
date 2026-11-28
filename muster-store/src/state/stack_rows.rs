@@ -6,7 +6,7 @@ use std::{
 use muster_domain::{
     config::{
         AppliedChange, ConfigError, DeclaredPorts, Environment, ImportMode, ImportPlan,
-        ProcessChange, ProcessSpec, Registration, Stack, StackEdit,
+        ProcessChange, ProcessSpec, Registration, Stack, StackEdit, StartAfter, StartOrderError,
     },
     coordination::Author,
     port::{StackReader, StackStore},
@@ -44,6 +44,8 @@ const STOP_GRACE: &str = "stop grace";
 const READY_TIMEOUT: &str = "readiness timeout";
 /// A port a process declares, as its errors name it.
 const DECLARED_PORT: &str = "declared port";
+/// A process another starts after, as its errors name it.
+const AFTER_TARGET: &str = "after target";
 
 /// The text a path column holds.
 ///
@@ -62,8 +64,9 @@ fn select_process() -> String {
     )
 }
 
-/// Reads a [`select_process`] row, taking its variables from `environments`
-/// and its ports from `ports`. A working directory that leaves the root, or a
+/// Reads a [`select_process`] row, taking its variables from `environments`,
+/// its ports from `ports` and its start order from `after`. A working
+/// directory that leaves the root, or a
 /// name, variables or ports past a cap, read as stored, so the process can be
 /// changed, removed or exported; [`ProcessSpec::stored_problem`] keeps it
 /// from starting.
@@ -71,6 +74,7 @@ fn process_from_row(
     row: &Row,
     environments: &mut HashMap<i64, Environment>,
     ports: &mut HashMap<i64, DeclaredPorts>,
+    after: &mut HashMap<i64, StartAfter>,
 ) -> Result<ProcessSpec, ConfigError> {
     let id: i64 = row.get(ProcessColumn::Id.as_ref()).map_err(db_error)?;
     let name: String = row.get(ProcessColumn::Name.as_ref()).map_err(db_error)?;
@@ -148,7 +152,53 @@ fn process_from_row(
         )
         .ready(ready)
         .ports(ports.remove(&id).unwrap_or_default())
+        .after(after.remove(&id).unwrap_or_default())
         .build())
+}
+
+/// Every start order of the project's processes, by process row id, each in
+/// the order it was listed, read in one query.
+///
+/// # Errors
+/// Returns a database failure, or the refusal of a stored target that is
+/// not a usable name.
+fn after_of(conn: &Connection, project_id: i64) -> Result<HashMap<i64, StartAfter>, ConfigError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT pa.process_id, pa.target FROM process_after pa \
+             JOIN processes p ON p.id = pa.process_id WHERE p.project_id = ?1 \
+             ORDER BY pa.process_id, pa.position",
+        )
+        .map_err(db_error)?;
+    let mut rows = statement.query(params![project_id]).map_err(db_error)?;
+    let mut targets: HashMap<i64, Vec<ProcessName>> = HashMap::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let process_id: i64 = row.get("process_id").map_err(db_error)?;
+        let target: String = row.get("target").map_err(db_error)?;
+        let target = ProcessName::try_new(target).map_err(|error| refused(AFTER_TARGET, &error))?;
+        targets.entry(process_id).or_default().push(target);
+    }
+    Ok(targets
+        .into_iter()
+        .map(|(process_id, names)| (process_id, StartAfter::stored(names)))
+        .collect())
+}
+
+/// Writes `spec`'s start order for the process row `process_id`.
+///
+/// # Errors
+/// Returns a database failure.
+fn insert_after(conn: &Connection, process_id: i64, spec: &ProcessSpec) -> Result<(), ConfigError> {
+    let mut statement = conn
+        .prepare("INSERT INTO process_after (process_id, position, target) VALUES (?1, ?2, ?3)")
+        .map_err(db_error)?;
+    for (position, target) in spec.after().iter().enumerate() {
+        let position = i64::try_from(position).map_err(|error| refused(AFTER_TARGET, &error))?;
+        statement
+            .execute(params![process_id, position, target.as_ref()])
+            .map_err(db_error)?;
+    }
+    Ok(())
 }
 
 /// Every declared port of the project's processes, by process row id, read in
@@ -227,6 +277,7 @@ fn environments_of(
 fn stack_of(conn: &Connection, (project_id, project): ProjectRow) -> Result<Stack, ConfigError> {
     let mut environments = environments_of(conn, project_id)?;
     let mut ports = ports_of(conn, project_id)?;
+    let mut after = after_of(conn, project_id)?;
     let mut statement = conn
         .prepare(&format!(
             "{} WHERE {} = ?1 ORDER BY {}",
@@ -238,12 +289,26 @@ fn stack_of(conn: &Connection, (project_id, project): ProjectRow) -> Result<Stac
     let mut rows = statement.query(params![project_id]).map_err(db_error)?;
     let mut processes = Vec::new();
     while let Some(row) = rows.next().map_err(db_error)? {
-        processes.push(process_from_row(row, &mut environments, &mut ports)?);
+        processes.push(process_from_row(
+            row,
+            &mut environments,
+            &mut ports,
+            &mut after,
+        )?);
     }
     Ok(Stack::builder()
         .project(project)
         .processes(processes)
         .build())
+}
+
+/// Refuses a write that leaves `project`'s start order broken, read back
+/// inside the caller's transaction, which a refusal rolls back.
+///
+/// # Errors
+/// Returns the [`StartOrderError`] the stack's order breaks with.
+fn check_order(conn: &Connection, project: ProjectRow) -> Result<(), ConfigError> {
+    Ok(stack_of(conn, project)?.check_order()?)
 }
 
 /// How many processes the project `project_id` holds, readable or not.
@@ -372,7 +437,8 @@ fn insert_process(
             }
         })?;
     insert_environment(conn, process_id, spec)?;
-    insert_ports(conn, process_id, spec)
+    insert_ports(conn, process_id, spec)?;
+    insert_after(conn, process_id, spec)
 }
 
 /// Overwrites the definition of the process whose name shares `spec`'s key,
@@ -402,8 +468,13 @@ fn update_process(
         process_id
     ])
     .map_err(db_error)?;
+    conn.execute("DELETE FROM process_after WHERE process_id = ?1", params![
+        process_id
+    ])
+    .map_err(db_error)?;
     insert_environment(conn, process_id, spec)?;
-    insert_ports(conn, process_id, spec)
+    insert_ports(conn, process_id, spec)?;
+    insert_after(conn, process_id, spec)
 }
 
 /// Deletes the process whose name shares `name`'s key; its variables cascade.
@@ -504,6 +575,7 @@ impl StackStore for SqliteStore {
             let (project_id, registration) = register(conn, root, false)?;
             Stack::check_count(process_count(conn, project_id)? + 1)?;
             insert_process(conn, project_id, spec)?;
+            check_order(conn, (project_id, registration.project().clone()))?;
             bump_revision(conn, project_id)?;
             record_edit(conn, project_id, &StackEdit::Added {
                 author: author.clone(),
@@ -523,7 +595,7 @@ impl StackStore for SqliteStore {
         self.write(|conn| {
             let project = require_project(conn, root)?;
             let project_id = project.0;
-            let before = stack_of(conn, project)?.require(name)?.clone();
+            let before = stack_of(conn, project.clone())?.require(name)?.clone();
             let changed = before.clone().with_change(change)?;
             let fields = before.differing_fields(&changed);
             if fields.is_empty() {
@@ -533,6 +605,7 @@ impl StackStore for SqliteStore {
                     .build());
             }
             update_process(conn, project_id, &changed)?;
+            check_order(conn, project)?;
             bump_revision(conn, project_id)?;
             record_edit(conn, project_id, &StackEdit::Changed {
                 author: author.clone(),
@@ -552,7 +625,16 @@ impl StackStore for SqliteStore {
         self.write(|conn| {
             let project = require_project(conn, root)?;
             let project_id = project.0;
-            let removed = stack_of(conn, project)?.require(name)?.clone();
+            let stack = stack_of(conn, project)?;
+            let removed = stack.require(name)?.clone();
+            let dependents = stack.dependents_of(name);
+            if !dependents.is_empty() {
+                return Err(StartOrderError::Needed {
+                    name: removed.name().clone(),
+                    dependents,
+                }
+                .into());
+            }
             delete_process(conn, project_id, name)?;
             bump_revision(conn, project_id)?;
             record_edit(conn, project_id, &StackEdit::Removed {
@@ -572,7 +654,8 @@ impl StackStore for SqliteStore {
         self.write(|conn| {
             let (project_id, registration) = register(conn, root, false)?;
             let project: Project = registration.project().clone();
-            let plan = stack_of(conn, (project_id, project))?.plan_import(processes, mode)?;
+            let plan =
+                stack_of(conn, (project_id, project.clone()))?.plan_import(processes, mode)?;
             for name in plan.removed() {
                 delete_process(conn, project_id, name)?;
             }
@@ -586,6 +669,7 @@ impl StackStore for SqliteStore {
                     insert_process(conn, project_id, spec)?;
                 }
             }
+            check_order(conn, (project_id, project))?;
             bump_revision(conn, project_id)?;
             Ok((registration, plan))
         })
@@ -1567,6 +1651,160 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(store.project_at(&root).unwrap(), None);
+    }
+
+    /// The start order naming `raw`, in that order.
+    fn after(raw: &[&str]) -> StartAfter {
+        StartAfter::listed(raw.iter().map(|target| name(target))).unwrap()
+    }
+
+    /// The `process_after` rows left in the database.
+    fn after_rows(store: &SqliteStore) -> i64 {
+        store
+            .read(|conn| {
+                conn.query_row("SELECT count(*) FROM process_after", [], |row| row.get(0))
+                    .map_err(db_error)
+            })
+            .unwrap()
+    }
+
+    /// The start order of the process `process` in the project at `root`.
+    fn after_of_process(store: &SqliteStore, root: &ProjectRoot, process: &str) -> StartAfter {
+        store
+            .stack(root)
+            .unwrap()
+            .unwrap()
+            .require(&name(process))
+            .unwrap()
+            .after()
+            .clone()
+    }
+
+    /// A start order reads back in the order it was listed; a change
+    /// replaces it, an empty one clears it, and its rows go with the process.
+    #[test]
+    fn a_start_order_round_trips_in_its_order_and_goes_with_its_process() {
+        let (store, scratch) = fresh_store();
+        let root = root(&scratch);
+        for (process, waits_on) in [("db", &[][..]), ("cache", &[]), ("api", &["db", "cache"])] {
+            store
+                .add_process(
+                    &root,
+                    &spec(process, "true").with_after(after(waits_on)),
+                    &Author::human(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            after_of_process(&store, &root, "api"),
+            after(&["db", "cache"])
+        );
+        assert_eq!(after_rows(&store), 2);
+
+        let reorder = ProcessChange::builder()
+            .after(Some(after(&["cache", "db"])))
+            .build();
+        store
+            .change_process(&root, &name("api"), &reorder, &Author::human())
+            .unwrap();
+        assert_eq!(
+            after_of_process(&store, &root, "api"),
+            after(&["cache", "db"])
+        );
+
+        let clear = ProcessChange::builder()
+            .after(Some(StartAfter::default()))
+            .build();
+        assert!(
+            store
+                .change_process(&root, &name("api"), &clear, &Author::human())
+                .unwrap()
+                .changed()
+        );
+        assert!(after_of_process(&store, &root, "api").is_empty());
+        assert_eq!(after_rows(&store), 0);
+
+        store
+            .change_process(&root, &name("api"), &reorder, &Author::human())
+            .unwrap();
+        assert!(store.remove_project(&root).unwrap());
+        assert_eq!(after_rows(&store), 0);
+    }
+
+    /// A write naming a process the project lacks, or closing a loop, is
+    /// refused and leaves the stack as it was; a process others start after
+    /// is not removed while they name it, nor dropped by an import.
+    #[test]
+    fn a_write_breaking_the_start_order_is_refused_and_rolled_back() {
+        let (store, scratch) = fresh_store();
+        let root = root(&scratch);
+        store
+            .add_process(&root, &spec("db", "true"), &Author::human())
+            .unwrap();
+        store
+            .add_process(
+                &root,
+                &spec("api", "true").with_after(after(&["db"])),
+                &Author::human(),
+            )
+            .unwrap();
+
+        let unknown = store
+            .add_process(
+                &root,
+                &spec("web", "true").with_after(after(&["dbb"])),
+                &Author::human(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                unknown,
+                ConfigError::StartOrder(StartOrderError::Unknown { .. })
+            ),
+            "{unknown:?}"
+        );
+        assert_eq!(store.stack(&root).unwrap().unwrap().names(), [
+            name("db"),
+            name("api")
+        ]);
+
+        let looped = ProcessChange::builder()
+            .after(Some(after(&["api"])))
+            .build();
+        let refused = store
+            .change_process(&root, &name("db"), &looped, &Author::human())
+            .unwrap_err();
+        assert!(
+            matches!(&refused, ConfigError::StartOrder(StartOrderError::Cycle { names }) if names == &[name("db"), name("api")]),
+            "{refused:?}"
+        );
+        assert!(after_of_process(&store, &root, "db").is_empty());
+
+        let needed = store
+            .remove_process(&root, &name("db"), &Author::human())
+            .unwrap_err();
+        assert_eq!(
+            needed.to_string(),
+            "'db' is in the after of 'api'; take it out of there before removing it"
+        );
+        let dropped = store
+            .import(
+                &root,
+                &[spec("api", "true").with_after(after(&["db"]))],
+                ImportMode::Replace,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                dropped,
+                ConfigError::StartOrder(StartOrderError::Unknown { .. })
+            ),
+            "{dropped:?}"
+        );
+        assert_eq!(store.stack(&root).unwrap().unwrap().names(), [
+            name("db"),
+            name("api")
+        ]);
     }
 
     /// Declared ports read back ascending whatever order they were given in,

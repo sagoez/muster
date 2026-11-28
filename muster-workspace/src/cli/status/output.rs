@@ -619,7 +619,9 @@ fn outcome_detail(
                 facts.push(RESTARTING_FOLLOW_UP.to_string());
             }
         },
-        Outcome::StillStarting | Outcome::StillStopping => notes.push(PS_FOLLOW_UP.to_string()),
+        Outcome::StillStarting | Outcome::StillStopping | Outcome::Waiting => {
+            notes.push(PS_FOLLOW_UP.to_string());
+        },
         Outcome::Refused | Outcome::NotStarted | Outcome::Unsupervised => {
             if let Some(reason) = process.reason() {
                 said.push(reason.clone());
@@ -1927,6 +1929,39 @@ mod tests {
             ps_lines(&[starter(), shop(), blog()], true, &starter_reasons())
         );
         insta::assert_snapshot!("ps_lines_none_loaded", ps_lines(&[], true, &[]));
+    }
+
+    /// A waiting process reads `waiting`, with what it waits for under it.
+    #[test]
+    fn ps_names_what_a_waiting_process_waits_for() {
+        let api = process("api", ProcessState::Waiting, None, None);
+        let api = ProcessStatus::builder()
+            .name(api.name().clone())
+            .state(*api.state())
+            .pid(None)
+            .uptime(None)
+            .restarts(0)
+            .usage(None)
+            .attached(0)
+            .last_exit(None)
+            .stop_grace(*api.stop_grace())
+            .waiting_on(vec![name("db"), name("cache")])
+            .build();
+        let waiting = ProjectStatus::builder()
+            .project(shop_project())
+            .occupancy(occupancy(0, None))
+            .processes(vec![api, process("db", ProcessState::Starting, None, None)])
+            .build();
+
+        let rendered = ps_lines(&[waiting], false, &[]);
+
+        assert!(rendered.contains("api  waiting"), "{rendered}");
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.trim() == "waiting for 'db', 'cache'"),
+            "{rendered}"
+        );
     }
 
     /// `ps` never prints an empty `-` cell nor the word `crashed`, and only

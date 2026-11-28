@@ -83,6 +83,7 @@ pub fn add(invocation: &Invocation<'_>, args: AddArgs) -> Result<AddView, CliErr
         .stop_grace(args.flags().stop_grace())
         .ready(args.flags().ready()?)
         .ports(args.flags().ports()?.unwrap_or_default())
+        .after(args.flags().after()?.unwrap_or_default())
         .build();
     let (registration, spec) = invocation
         .editor(store.as_ref())

@@ -51,6 +51,9 @@ pub struct DefinitionView {
     /// The TCP ports it declares it listens on, ascending.
     #[getset(get = "pub")]
     ports: Vec<u16>,
+    /// The processes it starts after, in the order they were listed.
+    #[getset(get = "pub")]
+    after: Vec<ProcessName>,
 }
 
 impl From<&ProcessSpec> for DefinitionView {
@@ -81,6 +84,7 @@ impl DefinitionView {
             stop: StopView::from(spec.stop()),
             ready: spec.ready().as_ref().map(ReadyView::from),
             ports: spec.ports().iter().map(|port| port.into_inner()).collect(),
+            after: spec.after().names().clone(),
         }
     }
 }
@@ -134,7 +138,7 @@ mod tests {
                 "description": null, "icon": null, "environment": {"PORT": "5173"},
                 "autostart": true, "restart": "on-failure",
                 "stop": {"signal": "terminate", "grace": 5.5},
-                "ready": null, "ports": [3000, 8080]
+                "ready": null, "ports": [3000, 8080], "after": []
             })
         );
         let vite = spec.clone().with_icon(Some(ProcessIcon::Vite));

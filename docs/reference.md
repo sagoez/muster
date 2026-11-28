@@ -123,15 +123,18 @@ words. A process has:
   `--ready-port PORT` or `--ready-http URL` on localhost, and
   `--ready-timeout`. A run that misses it raises a warning and keeps running;
 - `--port PORT`, repeatable, the TCP ports it listens on, at most 16 distinct
-  ports from 1 to 65535.
+  ports from 1 to 65535;
+- `--after PROCESS`, repeatable, a process of the same stack it starts after (see
+  [Start order](#start-order)).
 
 A field left out takes the matching `default-*` setting, and the process stores
 that value. `muster add` never starts anything.
 
 `muster set <name>` changes only what it is given: `--command` or a new
 command after `--`, `--env` and `--unset-env`, `--icon NAME`, and
-`--no-cwd`, `--no-description`, `--no-icon`, `--no-ready` and `--no-ports`
-to clear. `--port` replaces the stored set. A running process keeps its
+`--no-cwd`, `--no-description`, `--no-icon`, `--no-ready`, `--no-ports` and
+`--no-after` to clear. `--port` and `--after` replace the stored list. A
+running process keeps its
 current run until `muster restart`, and `set` says when one is needed. A
 `set` that changes nothing succeeds and says so (`"changed": false`).
 `muster rm` stops each process it removes and waits for it. A name cannot
@@ -140,6 +143,19 @@ be changed; remove and add again.
 A command that starts processes, and a wait for `running`, holds on until each
 child has run for half a second, so one that exits at once is reported failed
 or exited, not started.
+
+### Start order
+
+A process with `--after db` launches only once `db` is up: past its readiness
+check when it has one, otherwise running. Until then it shows as `waiting` in
+`muster ps`, with what it waits for under it (`waiting_on` with `--json`), and
+it waits as long as that takes, even past a readiness timeout. Starting it
+starts each process it starts after that runs nothing, `up` included. Once it
+runs, the order is done with it: a crash or restart of `db` leaves it alone.
+Stopping it, or `muster down`, ends the wait. A name the stack lacks, or
+processes starting after each other in a loop, are refused when the stack is
+edited, and `muster rm` refuses a process others start after until their
+`after` no longer names it.
 
 ## Stack file
 
@@ -183,7 +199,10 @@ processes:
 `icon` is optional, one of the names `muster add --icon` accepts, and a name
 muster does not know is refused on import. `ready` is optional and takes one of
 `log` (with `regex: true`), `port` or `http`, plus a `timeout`. `ports` is
-optional, ascending, and left out when empty. The file never names the
+optional, ascending, and left out when empty. `after` is optional, kept in
+the order written, left out when empty, and each name must be a process the
+stack holds once imported: one of the file's, or with `--merge` one the
+project keeps. The file never names the
 project: the folder that imports it is the project.
 [examples/muster.yml](../examples/muster.yml) is a complete example.
 
@@ -288,7 +307,7 @@ Every line that says how something went carries a mark:
 | Mark | Colour | Means |
 |---|---|---|
 | `◇` | green | done or healthy: an action that worked, a process running and ready |
-| `▲` | yellow | a warning, the command goes on: starting, not ready, restarting, unsupervised |
+| `▲` | yellow | a warning, the command goes on: starting, waiting, not ready, restarting, unsupervised |
 | `■` | red | a problem: failed, or the command stopped |
 | `○` | dim | idle: stopped, pending, paused |
 

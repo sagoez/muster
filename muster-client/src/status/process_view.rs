@@ -56,6 +56,9 @@ pub struct ProcessView {
     /// Why its last start was refused, while it is not running.
     #[getset(get = "pub")]
     blocked_on: Option<PortBlockView>,
+    /// The processes it starts after that are not up yet, while it waits.
+    #[getset(get = "pub")]
+    waiting_on: Vec<ProcessName>,
 }
 
 impl From<&ProcessStatus> for ProcessView {
@@ -78,6 +81,7 @@ impl From<&ProcessStatus> for ProcessView {
             stop_grace: whole_seconds_up(*status.stop_grace()),
             ports: listening_ports(status),
             blocked_on: status.blocked_on().as_ref().map(PortBlockView::from),
+            waiting_on: status.waiting_on().clone(),
         }
     }
 }

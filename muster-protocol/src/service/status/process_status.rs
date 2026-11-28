@@ -60,6 +60,10 @@ pub struct ProcessStatus {
     /// process holds a port it needs.
     #[builder(default)]
     blocked_on: Option<PortBlock>,
+    /// The processes it starts after that are not up yet, while it waits on
+    /// them.
+    #[builder(default)]
+    waiting_on: Vec<ProcessName>,
 }
 
 impl ProcessStatus {

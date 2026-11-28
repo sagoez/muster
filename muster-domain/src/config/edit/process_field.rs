@@ -26,4 +26,6 @@ pub enum ProcessField {
     Ready,
     /// The ports it listens on.
     Ports,
+    /// The processes it starts after.
+    After,
 }

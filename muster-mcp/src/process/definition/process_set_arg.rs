@@ -16,7 +16,8 @@ use typed_builder::TypedBuilder;
 
 use super::{
     process_fields::{
-        choice, command, description, env_name, env_vars, ports, stop_grace, working_dir,
+        choice, command, description, env_name, env_vars, ports, start_after, stop_grace,
+        working_dir,
     },
     ready_arg::ReadyArg,
     seconds_arg::SecondsArg,
@@ -82,6 +83,10 @@ pub struct ProcessSetArg {
     #[builder(default)]
     #[schemars(with = "Option<Vec<u16>>")]
     ports: Option<Vec<Number>>,
+    /// The processes it starts after, as process_add takes them, replacing
+    /// the ones listed; [] clears them.
+    #[builder(default)]
+    after: Option<Vec<String>>,
 }
 
 impl<'de> Deserialize<'de> for ProcessSetArg {
@@ -106,6 +111,7 @@ impl<'de> Deserialize<'de> for ProcessSetArg {
             stop_grace: given(&mut fields, ArgField::StopGrace)?,
             ready: nullable(&mut fields, ArgField::Ready)?,
             ports: given(&mut fields, ArgField::Ports)?,
+            after: given(&mut fields, ArgField::After)?,
         };
         match fields.keys().next() {
             Some(unknown) => Err(D::Error::unknown_field(unknown, &PROCESS_SET_FIELDS)),
@@ -184,6 +190,7 @@ impl ProcessSetArg {
             .stop_grace(self.stop_grace.as_ref().map(stop_grace).transpose()?)
             .ready(self.ready_edit()?)
             .ports(self.ports.as_deref().map(ports).transpose()?)
+            .after(self.after.as_deref().map(start_after).transpose()?)
             .build())
     }
 

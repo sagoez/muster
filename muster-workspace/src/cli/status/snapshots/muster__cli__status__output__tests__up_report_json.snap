@@ -1,6 +1,6 @@
 ---
 source: muster-workspace/src/cli/status/output.rs
-assertion_line: 1424
+assertion_line: 1374
 expression: json(&report).unwrap()
 ---
 {
@@ -28,7 +28,8 @@ expression: json(&report).unwrap()
         "last_exit": null,
         "stop_grace": 5,
         "ports": [],
-        "blocked_on": null
+        "blocked_on": null,
+        "waiting_on": []
       }
     },
     {
@@ -52,7 +53,8 @@ expression: json(&report).unwrap()
         },
         "stop_grace": 5,
         "ports": [],
-        "blocked_on": null
+        "blocked_on": null,
+        "waiting_on": []
       }
     },
     {

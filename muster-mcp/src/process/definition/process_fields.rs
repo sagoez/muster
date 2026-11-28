@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fmt::Display, path::PathBuf, str::FromStr};
 
 use muster_client::WorkingDirPlace;
 use muster_domain::{
-    config::{DeclaredPorts, Environment},
+    config::{ConfigError, DeclaredPorts, Environment, StartAfter},
     value::{
         COMMAND_MAX_CHARS, CommandLine, CommandLineError, DESCRIPTION_MAX_CHARS, Description,
         DescriptionError, EnvName, EnvValue, LocalPort, MAX_STOP_GRACE, PORT_FORM, ProcessName,
@@ -28,6 +28,8 @@ const STOP_GRACE_FORM: &str = "a positive number of seconds in whole millisecond
 const WORKING_DIR_FORM: &str = "an existing directory inside the project root";
 /// The form a description is written in.
 const DESCRIPTION_FORM: &str = "non-blank text";
+/// The form each process an `after` list names is written in.
+const AFTER_FORM: &str = "the name of a process in this project";
 /// The form an environment variable name is written in.
 const ENV_NAME_FORM: &str = "a non-empty name without '=' that does not start with MUSTER_";
 /// The form an environment variable value is written in.
@@ -150,6 +152,22 @@ pub(super) fn ports(raw: &[Number]) -> Result<DeclaredPorts, ToolError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(DeclaredPorts::listed(ports)?)
+}
+
+/// The processes an agent listed as `raw` for one to start after.
+///
+/// # Errors
+/// Returns the refusal naming [`ArgField::After`] of a name no process could
+/// have, and the start order refusal of one listed twice.
+pub(super) fn start_after(raw: &[String]) -> Result<StartAfter, ToolError> {
+    let names = raw
+        .iter()
+        .map(|target| {
+            ProcessName::try_new(target)
+                .map_err(|_| invalid(ArgField::After, AFTER_FORM, &refused_name(target)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(StartAfter::listed(names).map_err(ConfigError::from)?)
 }
 
 /// `raw` read as one of `T`'s kebab-case names in `field`.

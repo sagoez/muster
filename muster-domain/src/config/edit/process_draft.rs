@@ -4,7 +4,7 @@ use getset::Getters;
 use typed_builder::TypedBuilder;
 
 use crate::{
-    config::{DeclaredPorts, Environment, ProcessDefaults, ProcessSpec},
+    config::{DeclaredPorts, Environment, ProcessDefaults, ProcessSpec, StartAfter},
     process::{ProcessIcon, ReadyCheck, RestartPolicy, StopPolicy, StopSignal},
     value::{CommandLine, Description, ProcessName, StopGrace},
 };
@@ -48,6 +48,9 @@ pub struct ProcessDraft {
     /// The TCP ports it listens on.
     #[builder(default)]
     ports: DeclaredPorts,
+    /// The processes that must be up before it starts.
+    #[builder(default)]
+    after: StartAfter,
 }
 
 impl ProcessDraft {
@@ -69,6 +72,7 @@ impl ProcessDraft {
             .stop(stop)
             .ready(self.ready)
             .ports(self.ports)
+            .after(self.after)
             .build()
     }
 }

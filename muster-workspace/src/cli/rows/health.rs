@@ -26,6 +26,9 @@ pub enum Health {
     /// It is starting, or runs but has not passed its readiness check yet.
     #[strum(props(kind = "hint"))]
     Starting,
+    /// It starts once the processes it starts after are up.
+    #[strum(props(kind = "hint"))]
+    Waiting,
     /// It runs but did not pass its readiness check in time.
     #[strum(to_string = "not ready", props(kind = "hint"))]
     NotReady,
@@ -81,6 +84,7 @@ impl Health {
             ProcessState::Restarting => Self::Restarting,
             ProcessState::Unsupervised => Self::Unsupervised,
             ProcessState::Blocked => Self::Blocked,
+            ProcessState::Waiting => Self::Waiting,
         }
     }
 

@@ -3,7 +3,7 @@ use std::{error::Error as StdError, path::PathBuf};
 use thiserror::Error;
 
 use crate::{
-    config::{OverCap, PROCESSES_MAX, RepeatedPort, SettingKey, TooManyPorts},
+    config::{OverCap, PROCESSES_MAX, RepeatedPort, SettingKey, StartOrderError, TooManyPorts},
     coordination::LOCKS_PER_SESSION_MAX,
     pty::PtyError,
     text::{ListForm, Mark, ValueList},
@@ -86,6 +86,9 @@ pub enum ConfigError {
     /// A list of ports names one port more than once.
     #[error(transparent)]
     RepeatedPort(#[from] RepeatedPort),
+    /// A write would leave the stack's start order broken.
+    #[error(transparent)]
+    StartOrder(#[from] StartOrderError),
     /// A write would leave the project with more processes than it may have.
     #[error(
         "this would leave the project with {found} processes, more than the {PROCESSES_MAX} it may have; remove one first"
@@ -175,7 +178,7 @@ impl ConfigError {
 }
 
 /// `names` joined for an error message.
-fn list(names: &[ProcessName]) -> String {
+pub(crate) fn list(names: &[ProcessName]) -> String {
     ValueList::of_values(names)
         .marked(Mark::Quote)
         .written_or_none(ListForm::Commas)

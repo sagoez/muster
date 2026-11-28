@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use muster_domain::{
-    config::{RepeatedPort, TooManyPorts},
+    config::{RepeatedPort, StartOrderError, TooManyPorts},
     value::{NameProblem, PORT_FORM},
 };
 use thiserror::Error;
@@ -101,6 +101,14 @@ pub enum EntryError {
     /// `ports` lists more ports than a process may declare.
     #[error(transparent)]
     TooManyPorts(#[from] TooManyPorts),
+    /// `after` lists a name no process could have.
+    #[error("after: {0}")]
+    InvalidAfter(NameProblem),
+    /// `after` lists one process more than once, or more than it may name;
+    /// boxed, as its names would
+    /// otherwise make every entry refusal as large as itself.
+    #[error(transparent)]
+    StartOrder(Box<StartOrderError>),
     /// `stop.grace_period` is zero, longer than muster allows or finer than a
     /// millisecond.
     #[error("stop.grace_period must be longer than zero and at most 1h, in whole milliseconds")]

@@ -1,5 +1,6 @@
 ---
 source: muster-workspace/src/cli/status/output.rs
+assertion_line: 1419
 expression: json(&report).unwrap()
 ---
 {
@@ -41,7 +42,8 @@ expression: json(&report).unwrap()
             "project": "admin site",
             "process": "web"
           }
-        }
+        },
+        "waiting_on": []
       }
     },
     {
@@ -76,7 +78,8 @@ expression: json(&report).unwrap()
             "project": "shop",
             "process": "dev server"
           }
-        }
+        },
+        "waiting_on": []
       }
     },
     {
@@ -111,7 +114,8 @@ expression: json(&report).unwrap()
             "pid": 4242,
             "command": "python3 -m http.server 8000 \u001b[2J"
           }
-        }
+        },
+        "waiting_on": []
       }
     }
   ],

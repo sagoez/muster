@@ -67,6 +67,9 @@ pub enum ArgField {
     /// The TCP ports a process listens on.
     #[strum(serialize = "ports", props(process_set = true))]
     Ports,
+    /// The processes a process starts after.
+    #[strum(serialize = "after", props(process_set = true))]
+    After,
     /// The environment variables of a new process.
     #[strum(serialize = "environment")]
     Environment,

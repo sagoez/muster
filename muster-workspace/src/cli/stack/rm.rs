@@ -11,7 +11,7 @@ use muster_client::{
     process::{ready_to_send, resolve_among, settle_removed, status},
 };
 use muster_domain::{
-    config::ConfigError,
+    config::{ConfigError, Stack, StartOrderError},
     coordination::Author,
     port::StackStore,
     project::Project,
@@ -54,11 +54,13 @@ pub struct RmView {
 }
 
 /// The processes of `project` that `names` mean, checked all together
-/// before anything is removed.
+/// before anything is removed, in an order that removes each after the
+/// processes among them that start after it.
 ///
 /// # Errors
 /// Returns the [`CliError`] of the first name that matches no single
-/// process; nothing is removed then.
+/// process, and [`StartOrderError::Needed`] for one a process left in the
+/// stack starts after; nothing is removed then.
 pub fn removable(
     store: &dyn StackStore,
     project: &Project,
@@ -76,7 +78,45 @@ pub fn removable(
             resolved.push(found);
         }
     }
-    Ok(resolved)
+    for name in &resolved {
+        let left: Vec<ProcessName> = stack
+            .dependents_of(name)
+            .into_iter()
+            .filter(|dependent| !holds(&resolved, dependent))
+            .collect();
+        if !left.is_empty() {
+            return Err(ConfigError::from(StartOrderError::Needed {
+                name: name.clone(),
+                dependents: left,
+            })
+            .into());
+        }
+    }
+    Ok(dependents_first(&stack, resolved))
+}
+
+/// `names` reordered so each comes after those among them that start after
+/// it; a loop stored by hand keeps the order given for what it leaves.
+fn dependents_first(stack: &Stack, mut names: Vec<ProcessName>) -> Vec<ProcessName> {
+    let mut ordered = Vec::with_capacity(names.len());
+    while !names.is_empty() {
+        let next = names
+            .iter()
+            .position(|name| {
+                stack
+                    .dependents_of(name)
+                    .iter()
+                    .all(|dependent| !holds(&names, dependent))
+            })
+            .unwrap_or_default();
+        ordered.push(names.remove(next));
+    }
+    ordered
+}
+
+/// Whether `names` holds `name`, by key.
+fn holds(names: &[ProcessName], name: &ProcessName) -> bool {
+    names.iter().any(|held| held.key() == name.key())
 }
 
 /// Removes `names` from `project`, one stored removal each, then waits for
@@ -126,6 +166,7 @@ pub fn rm_rows(view: &RmView) -> Report {
             | Outcome::Exited
             | Outcome::Crashed
             | Outcome::Unsupervised
+            | Outcome::Waiting
             | Outcome::StillStarting
             | Outcome::NotStarted
             | Outcome::StillStopping
@@ -150,4 +191,82 @@ pub fn rm_rows(view: &RmView) -> Report {
     }));
     Report::new(action_title(Action::Remove, view.project().name()), rows)
         .with_failure(view.failed())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, iter};
+
+    use clap::Parser;
+    use muster_store::test_support::fresh_store;
+
+    use super::{
+        super::{add::add, add_args::AddArgs},
+        *,
+    };
+    use crate::cli::command_line::{
+        args::Args, command::Command, fake_ports::FakePorts, invocation::Invocation,
+    };
+
+    /// `muster add <words>` parsed.
+    fn add_args(words: &[&str]) -> AddArgs {
+        match Args::try_parse_from(
+            iter::once("muster")
+                .chain(["add"])
+                .chain(words.iter().copied()),
+        )
+        .unwrap()
+        .into_command()
+        {
+            Some(Command::Add(args)) => args,
+            _ => panic!("add parses as add"),
+        }
+    }
+
+    /// The process name or reference `raw`.
+    fn named(raw: &str) -> ProcessRef {
+        ProcessRef::try_new(raw).unwrap()
+    }
+
+    /// Removing a process with what starts after it, in either order, removes
+    /// the dependent first; leaving that dependent behind is refused before
+    /// anything is removed.
+    #[test]
+    fn a_removal_orders_dependents_first_and_refuses_leaving_one() {
+        let (store, scratch) = fresh_store();
+        let dir = scratch.path().join("shop");
+        fs::create_dir_all(&dir).unwrap();
+        let fakes = FakePorts::new(store);
+        let invocation = Invocation::new(Some(dir.to_str().unwrap().to_string()), &fakes);
+        add(&invocation, add_args(&["web", "--", "bin/web"])).unwrap();
+        add(&invocation, add_args(&["db", "--", "bin/db"])).unwrap();
+        add(
+            &invocation,
+            add_args(&["api", "--after", "db", "--", "bin/api"]),
+        )
+        .unwrap();
+        let store = invocation.store().unwrap();
+        let project = invocation.project(store.as_ref()).unwrap();
+
+        let ordered = removable(store.as_ref(), &project, &[
+            named("web"),
+            named("db"),
+            named("api"),
+        ])
+        .unwrap();
+        assert_eq!(
+            ordered.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["web", "api", "db"]
+        );
+
+        let refused = removable(store.as_ref(), &project, &[named("web"), named("db")])
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("'db' is in the after of 'api'"),
+            "{refused}"
+        );
+    }
 }

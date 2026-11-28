@@ -173,6 +173,7 @@ fn config_message(error: &ConfigError) -> String {
         | ConfigError::OverCap { .. }
         | ConfigError::TooManyPorts(_)
         | ConfigError::RepeatedPort(_)
+        | ConfigError::StartOrder(_)
         | ConfigError::TooManyProcesses { .. }
         | ConfigError::TooManyLocks
         | ConfigError::UnsupportedSchema { .. }

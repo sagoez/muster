@@ -143,7 +143,9 @@ mod tests {
     };
 
     use muster_domain::{
-        config::{DECLARED_PORTS_MAX, DeclaredPorts, ENV_VARS_MAX, Environment, OverCap},
+        config::{
+            DECLARED_PORTS_MAX, DeclaredPorts, ENV_VARS_MAX, Environment, OverCap, StartAfter,
+        },
         process::{ProcessIcon, ReadyCheck, ReadyProbe, RestartPolicy, StopPolicy, StopSignal},
         value::{
             COMMAND_MAX_CHARS, CommandLine, DESCRIPTION_MAX_CHARS, Description, ENV_NAME_MAX_CHARS,
@@ -185,6 +187,8 @@ processes:
   stop:
     signal: interrupt
     grace_period: 10s
+  after:
+  - web
 ";
 
     /// The root of the project the example stack belongs to.
@@ -246,6 +250,7 @@ processes:
                         .grace_period(grace(10))
                         .build(),
                 )
+                .after(StartAfter::listed([ProcessName::try_new("web").unwrap()]).unwrap())
                 .build(),
         ]
     }
@@ -496,6 +501,28 @@ processes:
             read_stack_file(&entry_with("ports: []")).unwrap()[0]
                 .ports()
                 .is_empty()
+        );
+    }
+
+    /// A start order reads back in the order the file lists it, and one
+    /// naming a process twice, or a name no process could have, is refused
+    /// naming the entry; whether each names a process is the import's check.
+    #[test]
+    fn a_start_order_reads_in_its_order_and_refuses_a_repeat() {
+        let read = read_stack_file(&entry_with("after: [cache, db]")).unwrap();
+        assert_eq!(read[0].after().names(), &[
+            ProcessName::try_new("cache").unwrap(),
+            ProcessName::try_new("db").unwrap()
+        ]);
+
+        assert_eq!(
+            refusal(&entry_with("after: [db, db]")),
+            "processes[0] (web): 'db' is listed twice in after"
+        );
+        assert!(
+            refusal(&entry_with("after: ['']")).starts_with("processes[0] (web): after: "),
+            "{}",
+            refusal(&entry_with("after: ['']"))
         );
     }
 

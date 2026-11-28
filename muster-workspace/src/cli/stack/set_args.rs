@@ -53,6 +53,10 @@ pub struct SetArgs {
     #[arg(long, conflicts_with = "port")]
     #[getset(get_copy = "pub")]
     no_ports: bool,
+    /// Start without waiting on any other process.
+    #[arg(long, conflicts_with = "after")]
+    #[getset(get_copy = "pub")]
+    no_after: bool,
     #[command(flatten)]
     #[getset(get = "pub")]
     flags: ProcessFlags,

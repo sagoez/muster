@@ -24,9 +24,8 @@ impl Placement {
             return Self::builder().room(Room::Off).mark(None).build();
         };
         let (room, mark) = match (*status.state(), *status.ready()) {
-            (ProcessState::Starting, _) | (ProcessState::Running, Readiness::Waiting) => {
-                (Room::Starting, None)
-            },
+            (ProcessState::Starting | ProcessState::Waiting, _)
+            | (ProcessState::Running, Readiness::Waiting) => (Room::Starting, None),
             (ProcessState::Running, _) => (Room::Running, None),
             (ProcessState::Pending | ProcessState::Exited, _) => (Room::Off, None),
             (ProcessState::Paused, _) => (Room::Off, Some(Mark::Paused)),
@@ -66,6 +65,7 @@ mod tests {
                 Room::Starting,
                 None,
             ),
+            (ProcessState::Waiting, Readiness::None, Room::Starting, None),
             (ProcessState::Running, Readiness::None, Room::Running, None),
             (ProcessState::Running, Readiness::Ready, Room::Running, None),
             (

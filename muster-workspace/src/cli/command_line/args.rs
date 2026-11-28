@@ -16,7 +16,7 @@ use muster_domain::{
     constants::APP_NAME,
     process::{ProcessIcon, RestartPolicy, StopSignal},
     terminal_workspace::SplitDirection,
-    value::{Pid, PositiveDuration, StopGrace, printable},
+    value::{NameProblem, Pid, PositiveDuration, ProcessName, StopGrace, printable},
 };
 use muster_protocol::{
     holder::{LineLimit, MAX_LOG_LINES},
@@ -190,6 +190,14 @@ pub(crate) fn mcp_agent_parser() -> impl TypedValueParser<Value = McpAgent> {
 pub(crate) fn positive_duration(raw: &str) -> Result<PositiveDuration, String> {
     raw.parse::<PositiveDuration>()
         .map_err(|error| error.to_string())
+}
+
+/// Parses a process name as `--after` gives it.
+///
+/// # Errors
+/// Returns why a blank name, or one holding a control character, is refused.
+pub(crate) fn process_name(raw: &str) -> Result<ProcessName, String> {
+    ProcessName::try_new(raw).map_err(|error| NameProblem::from(error).to_string())
 }
 
 /// Parses a stop grace such as `5s`, at most an hour.

@@ -42,7 +42,8 @@ impl Supervisor {
     /// keeps a terminal but no handle, refuses to start, and a stop signals the
     /// child directly. A child recorded with a start token is only taken while
     /// the pid still carries that token, so a reused pid is never mistaken for
-    /// it. Returns whether the child runs.
+    /// it. A running child counts as up, so what starts after it is
+    /// released. Returns whether the child runs.
     pub(crate) fn leave_unsupervised(
         &mut self,
         pane: PaneId,
@@ -60,6 +61,7 @@ impl Supervisor {
             target.set_unsupervised(Some(child));
         }
         self.workspace.set_state(pane, ProcessState::Unsupervised);
+        self.release_waiting();
         true
     }
 

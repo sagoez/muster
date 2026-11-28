@@ -892,6 +892,7 @@ impl Supervisor {
         self.replay(pane, generation, backlog, launch.into_early());
         let suspend = suspend.filter(|_| self.runs_launch(pane, generation));
         self.apply_pending(pane, membership, suspend, intent);
+        self.release_waiting();
     }
 
     /// Reports an adoption that failed after a later action superseded it,

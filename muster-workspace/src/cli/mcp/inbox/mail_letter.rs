@@ -251,7 +251,8 @@ mod tests {
         let shown = MailLetter::message(&worst, true);
 
         let body = shown.split_once(":\n").unwrap().1.trim_end_matches('\n');
-        assert!(body.ends_with(&MailLetter::Cut.to_string()), "{body}");
+        let ending = format!("{SHORTENED} ({})", MailLetter::Cut);
+        assert!(body.ends_with(&ending), "{body}");
         assert!(body.len() <= BODY_SHOWN_MAX_BYTES, "{}", body.len());
     }
 

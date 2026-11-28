@@ -46,3 +46,8 @@ export function memory(bytes) {
 export function counted(count, noun) {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
+
+/** At least `count` of `noun`, for a count that stops short of them all. */
+export function atLeast(count, noun) {
+  return `${count}+ ${noun}s`;
+}

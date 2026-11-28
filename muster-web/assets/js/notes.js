@@ -1,6 +1,6 @@
 // The shared notes panel: what agents left for each other on this floor.
 import { ago } from "./format.js";
-import { AuthorMark, authorTitle, html } from "./marks.js";
+import { AuthorMark, PANEL, authorTitle, html } from "./marks.js";
 import { now } from "./stream.js";
 
 /** The panel's title and what it says under it. */
@@ -28,7 +28,7 @@ function Note({ note, time }) {
 /** The notes panel of a floor holding `notes`. */
 export function Notes({ notes }) {
   const time = now.value;
-  return html`<section class="notes open" id="notes" aria-label=${TITLE} onClick=${(event) => event.stopPropagation()}>
+  return html`<section class="notes open" id=${PANEL.notes} aria-label=${TITLE} onClick=${(event) => event.stopPropagation()}>
     <h3>${TITLE} <small>${SUBTITLE}</small></h3>
     ${notes.length
       ? newestFirst(notes).map((note) => html`<${Note} key=${note.key} note=${note} time=${time} />`)

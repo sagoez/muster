@@ -9,7 +9,7 @@ const EVENTS_PATH = "events";
  * Every kind of message the floor sends, each its own SSE event. Exported
  * for the demo recorder, which reads the same stream.
  */
-export const KINDS = ["snapshot", "projects", "process", "pin", "float", "speaking", "notes"];
+export const KINDS = ["snapshot", "projects", "process", "pin", "float", "speaking", "notes", "mail"];
 /** The kinds that can move a face, which the walk measures before. */
 const MOVING_KINDS = new Set(["snapshot", "projects", "process"]);
 /** The stylesheet's time a pin stays before it is gone, lift included. */
@@ -36,6 +36,10 @@ export const projects = signal([]);
  * an `Object.prototype` key reads as itself and never as that key.
  */
 export const notes = signal(new Map());
+/** The newest messages agents sent each other, on every floor, newest first. */
+export const mail = signal([]);
+/** Whether more messages are kept than `mail` holds. */
+export const moreMail = signal(false);
 /** The pin up on each face, by `faceKey`: `{ pin, id }`. */
 export const pins = signal(new Map());
 /** The floats rising off faces: `{ id, key, float, port, drift }`. */
@@ -120,6 +124,8 @@ function apply(message) {
         here.value = message.here;
         projects.value = message.projects;
         notes.value = new Map(Object.entries(message.notes));
+        mail.value = message.mail;
+        moreMail.value = message.more_mail;
         pins.value = new Map();
         floats.value = [];
       });
@@ -147,6 +153,12 @@ function apply(message) {
       break;
     case "notes":
       notes.value = new Map(notes.value).set(message.project, message.notes);
+      break;
+    case "mail":
+      batch(() => {
+        mail.value = message.messages;
+        moreMail.value = message.more;
+      });
       break;
     default:
       break;

@@ -2,8 +2,8 @@ use std::{num::TryFromIntError, sync::LazyLock};
 
 use muster_domain::{
     coordination::{
-        EntryPositionError, KvKeyError, LockNameError, LockNoteError, NoteBodyError,
-        ScratchpadKeyError, TodoIdError, TodoTitleError,
+        EntryPositionError, KvKeyError, LockNameError, LockNoteError, MessageBodyError,
+        NoteBodyError, ScratchpadKeyError, TodoIdError, TodoTitleError,
     },
     pty::SignalNameError,
     value::{
@@ -272,6 +272,16 @@ impl Refusal for NoteBodyError {
     fn reason(&self) -> &'static str {
         match self {
             Self::LenCharMaxViolated => TOO_LONG,
+        }
+    }
+}
+
+impl Refusal for MessageBodyError {
+    /// The reason a stored message body is refused.
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Blank => EMPTY,
+            Self::TooLong => TOO_LONG,
         }
     }
 }

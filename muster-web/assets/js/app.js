@@ -1,5 +1,5 @@
 // The page's entry module: it puts the floor, the side list, the dock, the
-// card and the notes together over the live store.
+// card, the notes and the mail together over the live store.
 import { render } from "./vendor/preact/preact.mjs";
 import { useEffect } from "./vendor/preact/hooks.mjs";
 import { computed, signal } from "./vendor/signals/signals.mjs";
@@ -7,9 +7,10 @@ import { Card } from "./card.js";
 import { Dock } from "./dock.js";
 import { Floor } from "./floor.js";
 import { Floors } from "./floors.js";
-import { Icon, Prose, ROOM, html, line } from "./marks.js";
+import { Icon, PANEL, Prose, ROOM, html, line } from "./marks.js";
+import { Mail } from "./mail.js";
 import { Notes } from "./notes.js";
-import { health, here, live, notes, onBeforeMove, projects, start } from "./stream.js";
+import { health, here, live, mail, moreMail, notes, onBeforeMove, projects, start } from "./stream.js";
 import { measure, settle } from "./walk.js";
 
 /** What a hash naming a floor starts with. */
@@ -44,7 +45,7 @@ const BANNERS = {
 };
 /** What the floor shows with no project registered. */
 const NO_PROJECTS = { title: "No projects yet", hint: "Add a process with `muster add`." };
-/** The key that closes the card and the notes. */
+/** The key that closes the card and any open panel. */
 const ESCAPE = "Escape";
 /** What the title chip says while the stream is open, and while it reconnects. */
 const LIVE = "Live";
@@ -56,8 +57,8 @@ const FOLDER_ICON = line("folder-open");
 const hash = signal(location.hash);
 /** The open card's process, `{ project, name }`, or none. */
 const selected = signal(null);
-/** Whether the notes panel is open. */
-const notesOpen = signal(false);
+/** The dock panel open, one of `PANEL`, or none. */
+const panel = signal(null);
 /**
  * The floor shown when neither the hash nor the view's folder names one,
  * kept once chosen so it does not jump as its processes change, until it
@@ -169,7 +170,7 @@ function App() {
         html`<${Floor}
           floor=${floor}
           onOpen=${(name) => {
-            notesOpen.value = false;
+            panel.value = null;
             selected.value = { project: floor.name, name };
           }}
         />`}
@@ -184,13 +185,16 @@ function App() {
     <${Dock}
       processes=${showFloor ? floor.processes : []}
       notes=${floorNotes}
-      notesOpen=${notesOpen.value}
-      onToggleNotes=${() => {
+      mail=${mail.value}
+      moreMail=${moreMail.value}
+      open=${panel.value}
+      onToggle=${(name) => {
         selected.value = null;
-        notesOpen.value = !notesOpen.value;
+        panel.value = panel.value === name ? null : name;
       }}
     />
-    ${notesOpen.value && html`<${Notes} notes=${floorNotes} />`}
+    ${panel.value === PANEL.notes && html`<${Notes} notes=${floorNotes} />`}
+    ${panel.value === PANEL.mail && html`<${Mail} mail=${mail.value} />`}
     ${open &&
     html`<${Card}
       key=${open.name}
@@ -203,10 +207,10 @@ function App() {
   </div>`;
 }
 
-/** Closes the card and the notes. */
+/** Closes the card and any open panel. */
 function closeAll() {
   selected.value = null;
-  notesOpen.value = false;
+  panel.value = null;
 }
 
 addEventListener("hashchange", () => {

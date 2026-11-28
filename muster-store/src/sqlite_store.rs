@@ -58,6 +58,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0011_registered_ns.sql"),
     include_str!("migrations/0012_process_icon.sql"),
     include_str!("migrations/0013_process_after.sql"),
+    include_str!("migrations/0014_mailbox.sql"),
 ];
 
 /// The one SQLite database holding projects, processes, settings and
@@ -334,6 +335,12 @@ pub(super) fn grace_from_millis(what: &str, millis: i64) -> Result<StopGrace, Co
 /// store.
 pub(super) fn epoch_param(at: EpochSeconds) -> i64 {
     i64::try_from(at.into_inner()).unwrap_or(i64::MAX)
+}
+
+/// `count` as SQLite binds it, such as a `LIMIT`, held at the largest
+/// integer it stores, past any table.
+pub(super) fn count_param(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 /// The moment a seconds column holds.

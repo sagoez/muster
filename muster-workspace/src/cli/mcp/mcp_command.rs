@@ -6,6 +6,8 @@ use super::registration::mcp_registration::McpRegistration;
 pub const CONTEXT_SUBCOMMAND: &str = "context";
 /// The hidden subcommand of `muster mcp` the plugin's tool hooks run.
 pub const GUARD_SUBCOMMAND: &str = "guard";
+/// The hidden subcommand of `muster mcp` the plugin's mail hooks run.
+pub const INBOX_SUBCOMMAND: &str = "inbox";
 
 /// What `muster mcp` does instead of serving.
 #[derive(Subcommand)]
@@ -46,6 +48,17 @@ pub enum McpCommand {
     /// exiting 0.
     #[command(name = GUARD_SUBCOMMAND, hide = true)]
     Guard,
+    /// Answer an agent's mail hook, read on stdin.
+    ///
+    /// muster's plugin runs this when a session starts, on each prompt,
+    /// after each tool call and when the agent would stop. It shows the
+    /// messages other agents sent this one, fenced as unverified and marked
+    /// delivered, at most a few at a time; a stop is kept going once so the
+    /// agent reads them. After a call or a prompt it opens the database only
+    /// when the agent's mail flag is up. It prints nothing for a subagent,
+    /// for an agent it cannot identify and on any failure, always exiting 0.
+    #[command(name = INBOX_SUBCOMMAND, hide = true)]
+    Inbox,
 }
 
 #[cfg(test)]

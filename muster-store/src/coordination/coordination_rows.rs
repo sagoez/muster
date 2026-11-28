@@ -16,7 +16,9 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, named_params, params}
 
 use crate::{
     coordination::lock_rows,
-    sqlite_store::{SqliteStore, corrupt, db_error, epoch_from_secs, epoch_param, refused},
+    sqlite_store::{
+        SqliteStore, corrupt, count_param, db_error, epoch_from_secs, epoch_param, refused,
+    },
     state::project_rows::require_project,
     store_error::StoreError,
 };
@@ -232,7 +234,7 @@ fn page<T>(
         named_params! {
             ":project": project_id,
             ":after": after.map_or(PAGE_START, EntryPosition::into_inner),
-            ":limit": i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX),
+            ":limit": count_param(limit.saturating_add(1)),
         },
         map,
     )?;
@@ -479,9 +481,8 @@ impl CoordinationStore for SqliteStore {
                 RECENT_NOTES,
                 named_params! {
                     ":project": project_id,
-                    ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
-                    ":bytes": i64::try_from(body_chars.saturating_mul(MAX_CHAR_BYTES))
-                        .unwrap_or(i64::MAX),
+                    ":limit": count_param(limit),
+                    ":bytes": count_param(body_chars.saturating_mul(MAX_CHAR_BYTES)),
                 },
                 |row| Ok(note_preview_from_row(row, body_chars)),
             )
@@ -576,7 +577,7 @@ impl CoordinationStore for SqliteStore {
                 &format!("SELECT {TODO_COLUMNS} {OPEN_TODOS}"),
                 named_params! {
                     ":project": project_id,
-                    ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
+                    ":limit": count_param(limit),
                 },
                 |row| Ok(todo_from_row(row)),
             )

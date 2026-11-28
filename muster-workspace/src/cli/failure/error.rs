@@ -9,7 +9,7 @@ use muster_client::{
 };
 use muster_domain::{
     config::ConfigError,
-    coordination::{Author, lock_name_form},
+    coordination::{Author, MessageBodyError, lock_name_form},
     value::{
         COMMAND_MAX_CHARS, CommandLineError, DESCRIPTION_MAX_CHARS, DescriptionError, NameProblem,
         ProcessName, ProcessNameError, ProjectName, ProjectRoot, printable, refused_name,
@@ -170,6 +170,16 @@ pub enum CliError {
     /// No value is stored under the requested key.
     #[error("no value '{0}'")]
     UnknownValue(String),
+    /// A message's recipient is no name an agent could have, exactly as
+    /// typed.
+    #[error(
+        "'{}' is not an agent's name; `muster message agents` lists them",
+        refused_name(.0)
+    )]
+    InvalidRecipient(String),
+    /// A message is blank or longer than one may be.
+    #[error(transparent)]
+    InvalidMessage(MessageBodyError),
     /// The derived or given process name, escaped, was empty or held a
     /// control character.
     #[error("'{name}' is not a valid process name: it {problem}")]
@@ -476,6 +486,8 @@ impl CliError {
             | Self::InvalidCursor(_)
             | Self::InvalidLockName(_)
             | Self::InvalidKvKey(_)
+            | Self::InvalidRecipient(_)
+            | Self::InvalidMessage(_)
             | Self::InvalidName { .. }
             | Self::EmptyCommand
             | Self::InvalidCommand
@@ -531,6 +543,8 @@ impl CliError {
             | Self::HeldByOther { .. }
             | Self::InvalidLockName(_)
             | Self::InvalidKvKey(_)
+            | Self::InvalidRecipient(_)
+            | Self::InvalidMessage(_)
             | Self::InvalidName { .. }
             | Self::EmptyCommand
             | Self::InvalidCommand

@@ -6,7 +6,7 @@ use std::{
     cell::Cell,
     env,
     error::Error,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::{exit, id as own_pid},
     thread,
@@ -65,7 +65,7 @@ use super::{
         wait::{condition, wait_rows, wait_through},
         wait_args::WaitArgs,
     },
-    coordination::{kv::kv, lock::lock, note::note, todo::todo},
+    coordination::{kv::kv, lock::lock, message::MessageRun, note::note, todo::todo},
     diagnose::{
         doctor::{
             any_failed, completions_probe, database_probe, doctor_report, error_chain,
@@ -91,10 +91,12 @@ use super::{
             session_context::{CONTEXT_DEADLINE, NOT_A_PROJECT, printed_lines, session_context},
         },
         guard::{
-            hook_answer::{GUARD_DEADLINE, GUARD_INPUT_MAX_BYTES, HookAnswer},
+            hook_answer::HookAnswer,
             memory_file::{CLAUDE_CONFIG_DIR_ENV, claude_dir},
         },
         hook_agent::{HookAgent, SESSION_MARKER_WAIT},
+        hook_run::{hook_input, print_reply},
+        inbox::inbox_answer::InboxAnswer,
         mcp_command::McpCommand,
         mcp_launch::McpLaunch,
         registration::{mcp_register::register, plugin_change::PluginChange},
@@ -397,6 +399,24 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
                 lock(command, store, root)
             })
         },
+        Some(Command::Message {
+            command,
+            to,
+            limit,
+            cursor,
+            json,
+        }) => with_store(invocation, json, CommandName::Message, |store| {
+            MessageRun::builder()
+                .command(command)
+                .to(to.as_deref())
+                .limit(limit)
+                .cursor(cursor.as_deref())
+                .state(store)
+                .flags(invocation.ports().mail_flags().as_ref())
+                .project_named(invocation.project_flag().is_some())
+                .build()
+                .run()
+        }),
         Some(Command::Coordination { command, json }) => coordinate(invocation, command, json),
         Some(Command::Mcp {
             command: Some(McpCommand::Context),
@@ -406,6 +426,10 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
             command: Some(McpCommand::Guard),
             ..
         }) => print_guard_answer(invocation),
+        Some(Command::Mcp {
+            command: Some(McpCommand::Inbox),
+            ..
+        }) => print_inbox(invocation),
         Some(Command::Mcp {
             command: Some(McpCommand::Add(args)),
             ..
@@ -1643,6 +1667,27 @@ fn with_root(
         let project = invocation.project(store.as_ref())?;
         command(store.as_ref(), project.root())
     });
+    print_answer(json, name, result);
+}
+
+/// Runs `command`, which needs muster's state but no project, and prints
+/// what it answers, as JSON with `json`.
+fn with_store(
+    invocation: &Invocation<'_>,
+    json: bool,
+    name: CommandName,
+    command: impl FnOnce(&dyn LocalState) -> Result<Answer, CliError>,
+) {
+    print_answer(
+        json,
+        name,
+        invocation.store().and_then(|store| command(store.as_ref())),
+    );
+}
+
+/// Prints what the command `name` answered: its rows titled after it, or
+/// its JSON with `json`, or its failure.
+fn print_answer(json: bool, name: CommandName, result: Result<Answer, CliError>) {
     match result {
         Ok(answer) => print_result(json, answer.json(), |_| {
             show(&Report::new(name.invocation(), answer.rows().clone()));
@@ -1776,22 +1821,9 @@ fn project_context(invocation: &Invocation<'_>) -> Option<String> {
 /// one `write_all`. It reads its input first, so the agent never writes
 /// into a closed pipe, and prints nothing for an agent no name is found
 /// for; a watchdog ends it, exiting with success and so letting the call
-/// run, at [`GUARD_DEADLINE`].
+/// run, at [`HOOK_DEADLINE`](crate::cli::mcp::hook_run::HOOK_DEADLINE).
 fn print_guard_answer(invocation: &Invocation<'_>) {
-    thread::spawn(|| {
-        thread::sleep(GUARD_DEADLINE);
-        exit(CliExit::Success.code());
-    });
-    let mut raw = String::new();
-    if io::stdin()
-        .lock()
-        .take(GUARD_INPUT_MAX_BYTES)
-        .read_to_string(&mut raw)
-        .is_err()
-    {
-        return;
-    }
-    let Ok(hook) = Pid::try_new(own_pid()) else {
+    let Some((raw, hook)) = hook_input() else {
         return;
     };
     let env_root = env_project(env::var_os(MUSTER_PROJECT_ENV).map(PathBuf::from));
@@ -1810,9 +1842,29 @@ fn print_guard_answer(invocation: &Invocation<'_>) {
         .build()
         .answer(&raw);
     if let Some(answer) = answer {
-        let _ = io::stdout()
-            .lock()
-            .write_all(format!("{answer}\n").as_bytes());
+        let _ = print_reply(&answer);
+    }
+}
+
+/// `muster mcp inbox`: answers the agent's mail hook read on stdin with the
+/// mail waiting for it, and marks that mail delivered only once the reply
+/// was printed whole, so a hook cut short shows it again later. It reads
+/// its input first, so the agent never writes into a closed pipe, and a
+/// watchdog ends it, showing nothing, at [`HOOK_DEADLINE`](crate::cli::mcp::hook_run::HOOK_DEADLINE).
+fn print_inbox(invocation: &Invocation<'_>) {
+    let Some((raw, hook)) = hook_input() else {
+        return;
+    };
+    let reply = InboxAnswer::builder()
+        .ports(invocation.ports())
+        .env(&|key| env::var(key).ok())
+        .hook(hook)
+        .build()
+        .answer(&raw);
+    if let Some(reply) = reply
+        && print_reply(reply.text()).is_ok()
+    {
+        reply.shown();
     }
 }
 

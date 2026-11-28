@@ -236,7 +236,7 @@ fn typed(program: &str, commands: &[Vec<String>]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{collections::BTreeSet, fs, path::Path};
 
     use muster_domain::{
         constants::{APP_NAME, APP_VERSION, MCP_CONNECTION_KEY, MCP_SUBCOMMAND},
@@ -249,11 +249,10 @@ mod tests {
     use super::*;
     use crate::cli::mcp::{
         context::session_context::CONTEXT_DEADLINE,
-        guard::{
-            hook::{hook_reply::PRE_TOOL_USE, hook_tool::HookTool},
-            hook_answer::GUARD_DEADLINE,
-        },
-        mcp_command::{CONTEXT_SUBCOMMAND, GUARD_SUBCOMMAND},
+        guard::hook::hook_tool::HookTool,
+        hook_event::HookEvent,
+        hook_run::HOOK_DEADLINE,
+        mcp_command::{CONTEXT_SUBCOMMAND, GUARD_SUBCOMMAND, INBOX_SUBCOMMAND},
     };
 
     /// Separates the tool names of a hook's matcher, as both agents read it.
@@ -285,9 +284,11 @@ mod tests {
     /// the marketplace and plugin names make [`PLUGIN_ID`], the repository
     /// is [`MARKETPLACE_REPO`], both versions are this crate's, so the
     /// release branch holds the plugin of the release on it, the server
-    /// runs the bare `muster mcp`, and the one SessionStart hook, matching
-    /// every start, runs `muster mcp context` so it never fails or prints an
-    /// error, within a limit past the context's own deadline. It runs under
+    /// runs the bare `muster mcp`, and the one SessionStart group, matching
+    /// every start, runs `muster mcp context` first, so it never fails or
+    /// prints an error, within a limit past the context's own deadline, and
+    /// then the inbox, which
+    /// [`the_plugin_runs_the_inbox_on_every_mail_event`] checks. It runs under
     /// `sh`, as Codex hands a hook to the user's login shell, which may not
     /// be POSIX.
     #[test]
@@ -333,8 +334,8 @@ mod tests {
             group.get("matcher").is_none(),
             "every session start: {group}"
         );
-        let [hook] = group["hooks"].as_array().unwrap().as_slice() else {
-            panic!("one hook: {group}");
+        let [hook, _inbox] = group["hooks"].as_array().unwrap().as_slice() else {
+            panic!("the context, then the inbox: {group}");
         };
         assert_eq!(hook["type"], "command");
         assert_eq!(
@@ -350,17 +351,58 @@ mod tests {
         );
     }
 
+    /// Every event the inbox answers runs `muster mcp inbox` on its every
+    /// occurrence, so it never fails or prints an error, within a limit past
+    /// the inbox's own deadline; the plugin hooks no other event but the
+    /// guard's.
+    #[test]
+    fn the_plugin_runs_the_inbox_on_every_mail_event() {
+        let marketplace = manifest(Path::new(MARKETPLACE_MANIFEST));
+        let folder = Path::new(marketplace["plugins"][0]["source"].as_str().unwrap());
+        let hooks = manifest(&folder.join(PLUGIN_HOOKS));
+        let inbox = format!(
+            "sh -c '{{ {APP_NAME} {MCP_SUBCOMMAND} {INBOX_SUBCOMMAND} || true; }} 2>/dev/null'"
+        );
+        let hooked: BTreeSet<&str> = hooks["hooks"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let answered: BTreeSet<&str> = HookEvent::iter().map(Into::into).collect();
+        assert_eq!(hooked, answered);
+        let mail = HookEvent::iter()
+            .filter(|event| event.mail_check().is_some())
+            .map(<&str>::from);
+        for event in mail {
+            let [group] = hooks["hooks"][event].as_array().unwrap().as_slice() else {
+                panic!("one {event} group: {hooks}");
+            };
+            assert!(group.get("matcher").is_none(), "every {event}: {group}");
+            let hook = group["hooks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|hook| hook["command"] == inbox.as_str())
+                .unwrap_or_else(|| panic!("{event} runs the inbox: {group}"));
+            assert!(
+                hook["timeout"].as_u64().unwrap() > HOOK_DEADLINE.as_secs(),
+                "the inbox ends well inside the hook's limit: {hook}"
+            );
+        }
+    }
+
     /// The one PreToolUse hook matches every tool the guard holds and runs
     /// `muster mcp guard` so it never fails or prints an error, within a
-    /// limit past the guard's own deadline; no other tool hook runs.
+    /// limit past the guard's own deadline; no other tool hook runs before
+    /// a call.
     #[test]
     fn the_plugin_hook_runs_the_guard_on_every_guarded_tool() {
         let marketplace = manifest(Path::new(MARKETPLACE_MANIFEST));
         let folder = Path::new(marketplace["plugins"][0]["source"].as_str().unwrap());
         let hooks = manifest(&folder.join(PLUGIN_HOOKS));
-        let events: Vec<&String> = hooks["hooks"].as_object().unwrap().keys().collect();
-        assert_eq!(events.len(), 2, "SessionStart and PreToolUse only: {hooks}");
-        let [group] = hooks["hooks"][PRE_TOOL_USE].as_array().unwrap().as_slice() else {
+        let guarded = <&str>::from(HookEvent::PreToolUse);
+        let [group] = hooks["hooks"][guarded].as_array().unwrap().as_slice() else {
             panic!("one PreToolUse group: {hooks}");
         };
         let matched: Vec<&str> = group["matcher"]
@@ -381,7 +423,7 @@ mod tests {
             "a hook that never fails or prints an error"
         );
         assert!(
-            hook["timeout"].as_u64().unwrap() > GUARD_DEADLINE.as_secs(),
+            hook["timeout"].as_u64().unwrap() > HOOK_DEADLINE.as_secs(),
             "the guard ends well inside the hook's limit: {hook}"
         );
     }

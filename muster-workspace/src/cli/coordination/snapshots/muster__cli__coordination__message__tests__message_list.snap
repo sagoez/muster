@@ -1,0 +1,29 @@
+---
+source: muster-workspace/src/cli/coordination/message.rs
+expression: steady(&listed)
+---
+muster CLI -> bob  <time>
+deploy is done
+muster CLI -> bob  <time>
+and tested
+all green
+---
+{
+  "messages": [
+    {
+      "body": "deploy is done",
+      "from": "human",
+      "id": "1",
+      "sent_at": "<time>",
+      "to": "bob"
+    },
+    {
+      "body": "and tested\nall green",
+      "from": "human",
+      "id": "2",
+      "sent_at": "<time>",
+      "to": "bob"
+    }
+  ],
+  "more": false
+}

@@ -7,7 +7,7 @@ use strum::IntoStaticStr;
 use super::{float_kind::FloatKind, pin::Pin};
 use crate::floor::{
     reading::Health,
-    view::{FaceView, FloorView, NoteView},
+    view::{FaceView, FloorView, MailView, NoteView},
 };
 
 /// One change the page applies, named by its `kind` both on the stream's
@@ -26,6 +26,10 @@ pub(crate) enum FloorMessage {
         projects: Vec<FloorView>,
         /// Each project's notes, by project name.
         notes: BTreeMap<String, Vec<NoteView>>,
+        /// The newest messages agents sent each other, newest first.
+        mail: Vec<MailView>,
+        /// Whether more messages are kept than `mail` holds.
+        more_mail: bool,
     },
     /// The projects, after one was added or removed or a stack or an icon
     /// changed.
@@ -78,5 +82,12 @@ pub(crate) enum FloorMessage {
         project: ProjectName,
         /// Its notes.
         notes: Vec<NoteView>,
+    },
+    /// The mail between agents, after a message arrived or aged out.
+    Mail {
+        /// The newest messages, newest first.
+        messages: Vec<MailView>,
+        /// Whether more messages are kept than `messages` holds.
+        more: bool,
     },
 }

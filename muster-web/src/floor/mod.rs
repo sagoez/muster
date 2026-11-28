@@ -17,3 +17,4 @@ pub(crate) use located_log::*;
 pub(crate) use message::*;
 pub(crate) use model::*;
 pub(crate) use reading::*;
+pub(crate) use view::VIEW_MAIL_MAX;

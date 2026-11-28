@@ -1,13 +1,12 @@
-//! Coordination fakes other crates' tests share.
-
 use std::{
     collections::HashMap,
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
+use super::guarded::lock;
 use crate::{
     coordination::{AgentId, AgentMarkerError, AgentProcess},
     port::AgentMarkers,
@@ -139,15 +138,4 @@ impl AgentMarkers for FakeAgentMarkers {
         self.checks.fetch_add(1, Ordering::SeqCst);
         self.markers().contains_key(agent)
     }
-}
-
-/// What `mutex` guards, poison or not.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// An environment naming nothing, whatever the test runner's holds.
-#[must_use]
-pub fn no_env(_key: &str) -> Option<String> {
-    None
 }

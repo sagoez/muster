@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::{
     config::{OverCap, PROCESSES_MAX, RepeatedPort, SettingKey, StartOrderError, TooManyPorts},
-    coordination::LOCKS_PER_SESSION_MAX,
+    coordination::{AgentId, LOCKS_PER_SESSION_MAX, MAIL_WAITING_MAX},
     pty::PtyError,
     text::{ListForm, Mark, ValueList},
     value::{ProcessName, ProjectName, refused_name},
@@ -102,6 +102,15 @@ pub enum ConfigError {
         "this connection already holds {LOCKS_PER_SESSION_MAX} locks, the most it may; release one first"
     )]
     TooManyLocks,
+    /// A recipient already has as much undelivered mail waiting as it may.
+    #[error(
+        "{recipient} already has {MAIL_WAITING_MAX} undelivered messages waiting, the most one \
+         may; send again once it has read some"
+    )]
+    InboxFull {
+        /// The agent the message was for.
+        recipient: AgentId,
+    },
     /// A process of that name, by NFC key, already exists in the project.
     #[error("a process named '{name}' already exists in this project")]
     DuplicateProcessName {

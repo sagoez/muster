@@ -81,6 +81,15 @@ pub enum ToolName {
     /// Writes a note, leaving what was learned for other agents.
     #[strum(serialize = "note_write", props(loaded_up_front = true))]
     NoteWrite,
+    /// Lists the agents a message can reach.
+    #[strum(serialize = "message_agents")]
+    MessageAgents,
+    /// Re-reads the messages sent to this agent.
+    #[strum(serialize = "message_list")]
+    MessageList,
+    /// Sends another agent a message, which its hooks deliver.
+    #[strum(serialize = "message_send", props(loaded_up_front = true))]
+    MessageSend,
     /// Adds a process to a stack.
     #[strum(serialize = "process_add")]
     ProcessAdd,

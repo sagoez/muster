@@ -1,7 +1,7 @@
 use std::{env, ffi::c_int, panic, path::Path, process, sync::Arc};
 
 use muster::{
-    agents::AgentMarkerFiles,
+    agents::{AgentMarkerFiles, MailFlagFiles},
     cli::{self, CliPorts, EndingSignal, McpLaunch, ViewLaunch, ViewStarted},
     error::MusterError,
     listening::OsListeningPorts,
@@ -15,8 +15,8 @@ use muster_client::{OpenedState, RunningServiceNotifier, ServiceAccess, UserServ
 use muster_domain::{
     config::ConfigError,
     port::{
-        AgentMarkers, LocalState, Notifier, PortOccupants, ShellRegistry, StateChangeNotifier,
-        TerminalWorkspace,
+        AgentMarkers, LocalState, MailFlags, Notifier, PortOccupants, ShellRegistry,
+        StateChangeNotifier, TerminalWorkspace,
     },
     value::{Pid, ProjectRoot},
 };
@@ -111,6 +111,10 @@ impl CliPorts for LocalPorts {
         agent_markers()
     }
 
+    fn mail_flags(&self) -> Arc<dyn MailFlags> {
+        mail_flags()
+    }
+
     fn hooked_shell_in(&self, root: &ProjectRoot) -> Option<Pid> {
         cli::hooked_shell_in(root)
     }
@@ -180,6 +184,8 @@ fn serve_mcp(launch: McpLaunch) -> Result<(), MusterError> {
         .service(service.clone())
         .projects(Arc::new(store.clone()))
         .coordination(Arc::new(store.clone()))
+        .mailbox(Arc::new(store.clone()))
+        .mail_flags(mail_flags())
         .stacks(Arc::new(store.clone()))
         .settings(Arc::new(store.clone()))
         .edits(Arc::new(store))
@@ -206,6 +212,12 @@ fn served_agent() -> Option<ServedAgent> {
 /// the agent's server and its hooks both find.
 fn agent_markers() -> Arc<dyn AgentMarkers> {
     Arc::new(AgentMarkerFiles::under(&socket_dir()))
+}
+
+/// Every agent's mail flag, kept beside the service socket that a sender's
+/// server and the recipient's hooks both find.
+fn mail_flags() -> Arc<dyn MailFlags> {
+    Arc::new(MailFlagFiles::under(&socket_dir()))
 }
 
 /// What the database at `database` holds, opened read-only, creating and

@@ -1249,6 +1249,7 @@ name = "muster-os"
 version = "0.17.0"
 dependencies = [
  "directories",
+ "getset",
  "libc",
  "muster-domain",
  "nutype",
@@ -1257,6 +1258,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "thiserror 2.0.21",
+ "typed-builder",
 ]
 
 [[package]]

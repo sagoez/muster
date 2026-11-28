@@ -1,6 +1,6 @@
 [package]
 name = "muster-application"
-description = "Internal crate of muster-workspace: use cases over the domain's ports: stack editing, stack sync, workspace and process lifecycle. No stable API."
+description = "Internal crate of muster-workspace: use cases over the domain's ports: stack editing, stack sync, workspace, process lifecycle and agent mail. No stable API."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,3 +14,6 @@ muster-domain = { workspace = true }
 
 getset = { workspace = true }
 typed-builder = { workspace = true }
+
+[dev-dependencies]
+muster-domain = { workspace = true, features = ["testing"] }

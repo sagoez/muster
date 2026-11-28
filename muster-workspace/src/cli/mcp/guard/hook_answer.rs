@@ -17,13 +17,6 @@ use crate::cli::{
     },
 };
 
-/// How long `muster mcp guard` may take before it ends printing nothing,
-/// which lets the call run: well inside the plugin hook's own limit.
-pub const GUARD_DEADLINE: Duration = Duration::from_secs(3);
-/// The most bytes of hook input read: past any tool call an agent makes
-/// but a huge write, which then reads as malformed and runs unguarded.
-pub const GUARD_INPUT_MAX_BYTES: u64 = 16 * 1024 * 1024;
-
 /// What `muster mcp guard` answers an agent's PreToolUse hook: a denial as
 /// hook JSON, or none to let the call run. It is built once per hook run
 /// from the environment.

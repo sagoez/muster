@@ -1,7 +1,10 @@
 use std::time::{Instant, SystemTime};
 
 use crossbeam_channel::Sender;
-use muster_domain::{coordination::Scratchpad, value::ProjectRoot};
+use muster_domain::{
+    coordination::{Message, Scratchpad},
+    value::ProjectRoot,
+};
 
 use super::subscription::Subscription;
 use crate::floor::{
@@ -25,6 +28,8 @@ pub enum HubEvent {
     /// A page of the service's events, read after a cursor, or a gap
     /// standing for events lost while it could not be read.
     Events(EventsReading),
+    /// The newest messages agents sent each other, newest first.
+    Mail(Vec<Message>),
     /// One project's notes.
     Notes {
         /// The project's folder.

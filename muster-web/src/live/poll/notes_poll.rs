@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::state_access::StateAccess;
+use super::{mail_poll::read_mail, state_access::StateAccess};
 use crate::live::{hub_event::HubEvent, hub_handle::HubHandle, pause::Pause};
 
 /// How often every project's notes are read again.
@@ -30,11 +30,13 @@ pub fn read_notes(state: &mut StateAccess) -> Vec<HubEvent> {
         .collect()
 }
 
-/// Reads the notes now, then every [`NOTES_EVERY`], and sends them to
-/// `hub`, until the hub is gone.
+/// Reads the notes and the mail between agents now, then every
+/// [`NOTES_EVERY`], and sends them to `hub`, until the hub is gone. Both
+/// share this one poller, as a pause wakes only the thread that waits on it.
 pub fn poll_notes(mut state: StateAccess, hub: &HubHandle, pause: &Pause) {
     loop {
-        for event in read_notes(&mut state) {
+        let mail = read_mail(&mut state);
+        for event in read_notes(&mut state).into_iter().chain(mail) {
             if !hub.send(event) {
                 return;
             }

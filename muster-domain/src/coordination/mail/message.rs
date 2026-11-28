@@ -1,0 +1,40 @@
+use std::time::Duration;
+
+use getset::Getters;
+use typed_builder::TypedBuilder;
+
+use crate::{
+    coordination::{AgentId, Author, EntryPosition, MessageBody},
+    value::{EpochSeconds, ONE_DAY, ProjectRoot},
+};
+
+/// How long a message is kept, delivered or not, and an agent not seen
+/// since is remembered: a week, past any session's pause.
+pub const MESSAGE_RETENTION: Duration = Duration::from_secs(7 * ONE_DAY.as_secs());
+/// The most messages kept on the machine, the oldest dropped past it, so an
+/// agent sending in a loop cannot grow the database the stacks live in.
+pub const MESSAGES_KEPT_MAX: usize = 10_000;
+/// The most undelivered messages one agent may have waiting, so one agent
+/// sending in a loop cannot bury another's inbox; a send past it is refused
+/// until the recipient reads some.
+pub const MAIL_WAITING_MAX: usize = 200;
+
+/// One message an agent or the human sent an agent, as kept until it ages
+/// out. Its position orders every message on the machine, so a recipient's
+/// delivery and a listing both resume after one.
+#[derive(Clone, Debug, PartialEq, Eq, Getters, TypedBuilder)]
+#[getset(get = "pub")]
+pub struct Message {
+    /// Where it stands among every message sent.
+    id: EntryPosition,
+    /// Who sent it: an agent by its bare id, or the human.
+    sender: Author,
+    /// The agent it is for.
+    recipient: AgentId,
+    /// The registered project it was sent from, if any.
+    project: Option<ProjectRoot>,
+    /// What it says.
+    body: MessageBody,
+    /// When it was sent.
+    sent_at: EpochSeconds,
+}

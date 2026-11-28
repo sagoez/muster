@@ -13,10 +13,8 @@ use muster_domain::{
     value::Pid,
 };
 use muster_os::{
-    bounded_read::read_bounded,
-    private_dir::{create_private_dir, create_private_dir_all, is_owned_private_dir},
-    process_identity::LocalProcessIdentity,
-    signal_target::SignalTarget,
+    bounded_read::read_bounded, private_subdir::PrivateSubdir,
+    process_identity::LocalProcessIdentity, signal_target::SignalTarget,
 };
 use rustix::{
     fs::{FlockOperation, Mode, OFlags, flock, open},
@@ -46,9 +44,6 @@ const MARKER_MAX_BYTES: u64 = 1024;
 const LOCK_WAIT: Duration = Duration::from_millis(250);
 /// How often a held lock is tried again.
 const LOCK_POLL: Duration = Duration::from_millis(5);
-/// Why a marker is never written into a folder others may enter.
-const NOT_PRIVATE: &str =
-    "the agents folder or the folder holding it is not a directory owned by you with mode 0700";
 
 /// The agents MCP servers serve, kept as one file each under
 /// `<runtime dir>/agents/`: `<pid>-<start>.agent`, named by the whole
@@ -56,10 +51,9 @@ const NOT_PRIVATE: &str =
 /// holding the name the agent's server writes as, once it has one.
 #[derive(Debug, Clone)]
 pub struct AgentMarkerFiles {
-    /// The runtime folder the agents folder sits in, which a reboot clears.
-    root: PathBuf,
-    /// The folder every marker lives in.
-    dir: PathBuf,
+    /// The agents folder in the runtime folder, which a reboot clears; a
+    /// marker is only ever read or written while both are private.
+    folder: PrivateSubdir,
 }
 
 impl AgentMarkerFiles {
@@ -67,19 +61,8 @@ impl AgentMarkerFiles {
     /// so no marker outlives the boot whose processes it names.
     pub fn under(runtime_dir: &Path) -> Self {
         Self {
-            root: runtime_dir.to_path_buf(),
-            dir: runtime_dir.join(AGENTS_DIR),
+            folder: PrivateSubdir::under(runtime_dir, AGENTS_DIR),
         }
-    }
-
-    /// Whether the agents folder and the runtime folder holding it are both
-    /// real folders this user alone may enter, as `/tmp/muster-<uid>` need
-    /// not be.
-    ///
-    /// # Errors
-    /// Returns the I/O error from inspecting either folder.
-    fn is_private(&self) -> io::Result<bool> {
-        Ok(is_owned_private_dir(&self.root)? && is_owned_private_dir(&self.dir)?)
     }
 
     /// The process running as `pid` now, with its start token; none once it
@@ -94,40 +77,17 @@ impl AgentMarkerFiles {
 
     /// The marker file of `agent`.
     fn path(&self, agent: &AgentProcess) -> PathBuf {
-        self.dir.join(MarkerText::file_name(agent))
-    }
-
-    /// Creates the agents folder owner-only, and refuses it unless it and
-    /// its runtime folder are private ([`Self::is_private`]). Each folder is
-    /// made alone and the runtime one checked before the agents folder goes
-    /// in it, so nothing is made through a link another user planted there.
-    ///
-    /// # Errors
-    /// Returns the I/O error from creating or inspecting the folder, of kind
-    /// [`ErrorKind::PermissionDenied`] for a folder it refuses.
-    fn ready_dir(&self) -> io::Result<()> {
-        if let Some(parent) = self.root.parent() {
-            create_private_dir_all(parent)?;
-        }
-        create_private_dir(&self.root)?;
-        if !is_owned_private_dir(&self.root)? {
-            return Err(not_private());
-        }
-        create_private_dir(&self.dir)?;
-        if self.is_private()? {
-            return Ok(());
-        }
-        Err(not_private())
+        self.folder.dir().join(MarkerText::file_name(agent))
     }
 
     /// Every agent a marker names, live or not; none in a folder others may
     /// enter, and a file whose name does not read, such as a write's
     /// temporary file, is skipped.
     fn marked(&self) -> Vec<AgentProcess> {
-        if !self.is_private().unwrap_or(false) {
+        if !self.folder.is_private().unwrap_or(false) {
             return Vec::new();
         }
-        let Ok(entries) = fs::read_dir(&self.dir) else {
+        let Ok(entries) = fs::read_dir(self.folder.dir()) else {
             return Vec::new();
         };
         entries
@@ -140,7 +100,7 @@ impl AgentMarkerFiles {
     /// What `agent`'s marker holds. A marker in a folder others may enter
     /// is unreadable, as it is to every write.
     fn read(&self, agent: &AgentProcess) -> MarkerState {
-        match self.is_private() {
+        match self.folder.is_private() {
             Ok(true) => MarkerState::of(read_bounded(&self.path(agent), MARKER_MAX_BYTES)),
             Err(error) if error.kind() == ErrorKind::NotFound => MarkerState::Absent,
             Ok(false) | Err(_) => MarkerState::Unreadable,
@@ -164,10 +124,10 @@ impl AgentMarkerFiles {
     /// # Errors
     /// Returns the I/O error from readying the folder or writing the file.
     fn write_file(&self, agent: &AgentProcess, text: &str) -> io::Result<()> {
-        self.ready_dir()?;
+        self.folder.ready()?;
         let mut file = Builder::new()
             .permissions(Permissions::from_mode(PRIVATE_FILE_MODE))
-            .tempfile_in(&self.dir)?;
+            .tempfile_in(self.folder.dir())?;
         file.write_all(text.as_bytes())?;
         file.persist(self.path(agent))
             .map(drop)
@@ -185,9 +145,9 @@ impl AgentMarkerFiles {
     /// Returns the I/O error from creating, opening or locking the file, of
     /// kind [`ErrorKind::WouldBlock`] when the wait runs out.
     fn lock(&self) -> io::Result<OwnedFd> {
-        self.ready_dir()?;
+        self.folder.ready()?;
         let file = open(
-            self.dir.join(LOCK_FILE),
+            self.folder.dir().join(LOCK_FILE),
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             LOCK_FILE_MODE,
         )?;
@@ -279,11 +239,6 @@ fn is_running(pid: Pid) -> bool {
     SignalTarget::Process(pid).is_alive() && !LocalProcessIdentity::has_exited(pid)
 }
 
-/// The refusal of a folder others may enter.
-fn not_private() -> io::Error {
-    io::Error::new(ErrorKind::PermissionDenied, NOT_PRIVATE)
-}
-
 /// The write failure of `agent`'s marker for `error`.
 fn failed(agent: &AgentProcess, error: &dyn ToString) -> AgentMarkerError {
     AgentMarkerError::Write {
@@ -302,7 +257,9 @@ mod tests {
 
     use muster_domain::value::StartToken;
     use muster_os::{
-        private_dir::PRIVATE_DIR_MODE, test_scratch::SHARED_DIR_MODE, test_wait::wait_until,
+        private_dir::{PRIVATE_DIR_MODE, create_private_dir_all, is_owned_private_dir},
+        test_scratch::SHARED_DIR_MODE,
+        test_wait::wait_until,
     };
     use rustix::process::Signal;
     use sysinfo::{Pid as SysinfoPid, ProcessesToUpdate, System};
@@ -460,7 +417,7 @@ mod tests {
         let agent = this_agent(&files);
         files.serve(&agent, Some(&id("lead"))).unwrap();
 
-        fs::set_permissions(&files.dir, Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
+        fs::set_permissions(files.folder.dir(), Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
 
         assert_eq!(files.name(&agent), None);
     }
@@ -474,7 +431,7 @@ mod tests {
         let agent = this_agent(&files);
         files.serve(&agent, Some(&id("lead"))).unwrap();
 
-        fs::set_permissions(&files.root, Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
+        fs::set_permissions(files.folder.root(), Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
 
         assert_eq!(files.name(&agent), None);
         assert!(files.serve(&agent, Some(&id("other"))).is_err());
@@ -486,11 +443,11 @@ mod tests {
     fn a_loose_runtime_folder_gets_no_agents_folder() {
         let files = ScratchMarkers::new();
         let agent = this_agent(&files);
-        fs::create_dir(&files.root).unwrap();
-        fs::set_permissions(&files.root, Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
+        fs::create_dir(files.folder.root()).unwrap();
+        fs::set_permissions(files.folder.root(), Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
 
         assert!(files.serve(&agent, None).is_err());
-        assert!(!files.dir.exists());
+        assert!(!files.folder.dir().exists());
         assert_eq!(files.marked(), Vec::new());
     }
 
@@ -501,9 +458,9 @@ mod tests {
     fn a_linked_runtime_folder_is_never_followed() {
         let files = ScratchMarkers::new();
         let agent = this_agent(&files);
-        let target = files.root.with_extension(LINK_TARGET);
+        let target = files.folder.root().with_extension(LINK_TARGET);
         fs::create_dir(&target).unwrap();
-        symlink(&target, &files.root).unwrap();
+        symlink(&target, files.folder.root()).unwrap();
 
         assert!(files.serve(&agent, None).is_err());
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
@@ -516,7 +473,7 @@ mod tests {
         let agent = this_agent(&files);
         files.serve(&agent, None).unwrap();
 
-        assert!(files.dir.join(LOCK_FILE).is_file());
+        assert!(files.folder.dir().join(LOCK_FILE).is_file());
         assert_eq!(files.marked(), vec![agent]);
     }
 
@@ -602,9 +559,9 @@ mod tests {
         let child_pid = child.pid();
         files.serve(&agent, Some(&id("lead"))).unwrap();
 
-        fs::set_permissions(&files.dir, Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
+        fs::set_permissions(files.folder.dir(), Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
         let loose = served_above(&files, child_pid);
-        fs::set_permissions(&files.dir, Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
+        fs::set_permissions(files.folder.dir(), Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
         fs::write(files.path(&agent), GARBLED_MARKER).unwrap();
         let garbled = served_above(&files, child_pid);
         child.stop();
@@ -635,10 +592,10 @@ mod tests {
     fn a_loose_agents_folder_is_refused() {
         let files = ScratchMarkers::new();
         let agent = this_agent(&files);
-        create_private_dir_all(&files.dir).unwrap();
-        fs::set_permissions(&files.dir, Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
+        create_private_dir_all(files.folder.dir()).unwrap();
+        fs::set_permissions(files.folder.dir(), Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
 
-        assert!(is_owned_private_dir(&files.root).unwrap());
+        assert!(is_owned_private_dir(files.folder.root()).unwrap());
         assert!(files.serve(&agent, None).is_err());
         assert!(!files.path(&agent).exists());
     }

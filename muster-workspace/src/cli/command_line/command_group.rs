@@ -64,6 +64,7 @@ impl CommandGroup {
                 CommandName::Todo,
                 CommandName::Kv,
                 CommandName::Lock,
+                CommandName::Message,
                 CommandName::Coordination,
                 CommandName::Notices,
             ],

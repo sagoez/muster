@@ -11,7 +11,7 @@ per-user service runs each project's dev processes (servers, workers, watchers)
 under their own holder processes, keeps their logs and screens, and restarts
 them by policy. One SQLite database, `muster.db` in the state directory, holds
 every project's stack, the machine's settings, the shared coordination state
-(notes, todos, key-value, locks), a short log of the stack edits agents
+(notes, todos, key-value, locks, the agents' mail), a short log of the stack edits agents
 made, and how each process last ended. A project is a folder, registered by
 the first process added to it, or with no process by `muster projects add`
 (or the MCP tool `project_register`). Users and agents drive muster through
@@ -76,7 +76,7 @@ client; `muster-workspace` uses all twelve.
 | Crate | Holds | Why it is a crate |
 |---|---|---|
 | `muster-domain` | entities, value objects, ports, crate-wide constants | Its dependencies must stay out: no I/O, no async, no framework types. Cargo only enforces that across a crate boundary. |
-| `muster-application` | `StackEditor`, `StackSync`, `Workspace`, `ProcessLifecycle` | Use cases reach the world only through ports; as a crate it cannot import an adapter. |
+| `muster-application` | `StackEditor`, `StackSync`, `Workspace`, `ProcessLifecycle`, `MailRoom` | Use cases reach the world only through ports; as a crate it cannot import an adapter. |
 | `muster-os` | private state and socket dirs, process groups and signals, detached spawns, bounded reads, sanitizing, clocks | Shared by every crate but domain, application and terminal, and keeps rustix, signal-hook and directories out of the domain. |
 | `muster-terminal` | VT emulator, keyboard tracker, `BoundedParser`, log rendering | alacritty_terminal stays out of domain, os, application, store, herdr and web. Every other crate above protocol renders a log or a screen, so it links it. |
 | `muster-store` | `SqliteStore`, migrations | Bundled SQLite is linked only where state is stored; the holder and the service cannot reach it. |
@@ -99,15 +99,17 @@ What each part does:
 - **`muster-domain`** - the core. Entities, value objects, and **ports**
   (traits the core needs the outside world to fulfil, e.g. `ProcessRunner`,
   `StackStore`, `Notifier`). `LocalState` is the state a driver reads and
-  writes, as one handle: projects, stacks, settings, coordination and the
-  edit log (`ProjectStore`, `StackStore`, `SettingsStore`,
-  `CoordinationStore`, `StackEditLog`). `RunHistory`, `RaisedEdits` and
+  writes, as one handle: projects, stacks, settings, coordination, the
+  agents' mail and the edit log (`ProjectStore`, `StackStore`,
+  `SettingsStore`, `CoordinationStore`, `Mailbox`, `StackEditLog`).
+  `RunHistory`, `RaisedEdits` and
   `PendingIdleStops` stay out of it: only the service writes them. Only
   `StackStore` registers a project (`add_process`, `import`, `register`); a
   coordination write never does. The domain has no I/O, no framework types
   and no `async`, and is fully unit-testable in isolation.
 - **`muster-application`** - use-cases that orchestrate the domain through
-  ports (`StackEditor`, `StackSync`, `Workspace`, `ProcessLifecycle`).
+  ports (`StackEditor`, `StackSync`, `Workspace`, `ProcessLifecycle`,
+  `MailRoom`).
 - **Driving adapters** - the CLI (`muster-workspace/src/cli`: clap commands,
   `attach`) and the MCP server (`muster-mcp`). Both edit stored state through
   `StackEditor` and drive the service through `muster-client`, which holds
@@ -122,7 +124,10 @@ What each part does:
   marker each MCP server leaves for its agent (`agents/` beside the
   service socket), through which
   the agent's hooks name it from its session and read back the name its
-  server writes as (`cli/mcp/hook_agent.rs`). `muster mcp add|remove` is
+  server writes as (`cli/mcp/hook_agent.rs`), and the `MailFlags` port, the
+  flag each send raises for its recipient (`mail/` beside the service
+  socket) so a mail hook opens the database only when mail waits.
+  `muster mcp add|remove` is
   a passthrough to the agent's own plugin commands, with no port between
   (`cli/mcp/registration`): they install or uninstall the plugin in
   `plugin/`, listed by the repository's own marketplace
@@ -138,7 +143,11 @@ What each part does:
   agent holds an in-progress todo and, for git, the checkout's lock, and
   sends a fact about the work bound for Claude Code's own memory to a
   muster note, the memory every agent shares; both quote shared text
-  through `cli/mcp/quoted`. The third driver,
+  through `cli/mcp/quoted`. SessionStart, PostToolUse, UserPromptSubmit
+  and Stop also run the hidden `muster mcp inbox` (`cli/mcp/inbox`), which
+  shows the agent its mail, fenced, and marks it delivered only once
+  printed. The guard and the inbox share their stdin, watchdog and output
+  plumbing in `cli/mcp/hook_run.rs`. The third driver,
   `muster view` (`muster-web`), only reads: the CLI hands its launch to
   `CliPorts::serve_view`, and the composition root builds its `ViewDeps`
   (a read-only state opener over the database file it watches,
@@ -147,8 +156,8 @@ What each part does:
   and `ask_waiting_if_running`, so it never starts the service. One hub
   thread owns the `Floor`, a pure model that turns each reading into the
   page's numbered messages, and sends them to every open stream; pollers on
-  threads of their own feed it: the projects every 5 s and the notes every
-  2 s through the read-only opener, which opens the database again when its
+  threads of their own feed it: the projects every 5 s and the notes, with
+  the newest mail between agents, every 2 s through the read-only opener, which opens the database again when its
   file is replaced, when no stack reads or when one fails beyond its own
   rows, the status every second or at once after an event, each answer
   stamped with the newest event it reflects, the events long-polled up to
@@ -216,7 +225,9 @@ What each part does:
   `muster-workspace`: `exchange` (the export file), `detect` (stack
   detection for `muster init`), `agents` (`AgentMarkerFiles` behind
   `AgentMarkers`: one marker per running agent in `agents/` of the
-  runtime folder), notifier, metrics, listening ports.
+  runtime folder; `MailFlagFiles` behind `MailFlags`: one flag per agent
+  with mail in `mail/` of it, both folders checked owner-only through
+  `muster-os`'s `PrivateSubdir`), notifier, metrics, listening ports.
 - **`muster-workspace/src/main.rs`** - the composition root. The only place
   that knows every concrete adapter; it constructs them, wires them to
   ports, and runs. It hands the CLI its ports through `CliPorts`, builds the
@@ -252,7 +263,7 @@ muster-domain/src/
   lib.rs, constants.rs   # the domain's modules; crate-wide named constants (app identity, ...)
   process/             # Process, ProcessState, ProcessIcon; policy/ (restart, stop), ready_check/ (readiness checks, log patterns)
   config/              # definition/ (Stack, ProcessSpec), edit/ (ProcessDraft, ProcessChange, StackEdit), import/, ports/, settings/ (setting keys), stored/
-  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), testing.rs (`testing`: FakeAgentMarkers)
+  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags)
   occupancy/           # which shell is in which project: Occupancy; shells/ (ShellRecord), projects/
   pty/                 # SpawnRequest, PtySize, process output and exit outcomes
   terminal_workspace/  # SplitDirection, PaneFocus, PaneCommand, PaneRequest, OpenedPane, PaneLeft, WorkspaceProbe, WorkspaceError, ...: what a pane beside the caller needs
@@ -260,7 +271,7 @@ muster-domain/src/
   text/                # ValueList, ListForm, Mark: values listed in a sentence, never joined by hand
   value/               # validated newtypes: naming/ (ProcessName, ...), definition/ (EnvName, ...), terminal/, log/, time/, ids/ (ProjectRoot, Pid, ...)
   project.rs, settings.rs, color_scheme.rs, notification.rs
-muster-application/src/  # StackEditor, StackSync, Workspace, ProcessLifecycle
+muster-application/src/  # StackEditor, StackSync, Workspace, ProcessLifecycle, MailRoom
 muster-os/src/         # clock, sanitize; process/ (child groups, spawns, signals), files/ (private_dir, no_state_dir, bounded reads)
   testing/             # `testing`: the poll, scratch dirs and FIFOs every test shares
 muster-terminal/src/   # parser/ (the bounded vte parser), emulation/ (the VT emulator), snapshot/, keys/ (keyboard tracker), log/ and drawing/ (log line renderer)
@@ -282,14 +293,14 @@ muster-service/src/    # the per-user service
   supervisor/          # one supervisor per loaded project: adopt/, launch/, run/, stack/, wait/, log_read/, screen/, usage/, testing/
   holder_client/       # the service's side of its holders: connection/, launch/, pool/
 muster-client/src/     # what both drivers share: connect/ (ServiceAccess, the client), startup/, lifecycle/ (process use cases), wait/, logs/, project/ (resolving -p, and the command words a pasted command names a project and a process with), OpenedState (what opening the state read-only found), and each feature's views
-muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/ (who a connection writes as, and the agent it serves), result/, and one folder per tool family (process/, stack/, coordination/, config/, open/)
+muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/ (who a connection writes as, and the agent it serves), result/, and one folder per tool family (process/, stack/, coordination/, mail/, config/, open/)
 muster-web/
   src/                 # driving: `muster view`; ViewDeps, ViewServer, RunningView, ManifestReader and the browser launch at the top
     http/              # access/ (the gate, its token and one-time code), connection/ (the server, request heads), reply/ (whole and streamed answers, StreamOut, the SSE frames, statuses, and the test clients' reply_head)
     routes/            # the site behind the gate: routes, the shell, embedded assets, the event stream, log/ (the log tail)
     live/              # the hub thread that owns the floor, the pages' streams, and poll/ (the pollers that feed it)
     icon/              # each process's and project's icon, each note author's mark
-    floor/             # the pure floor model, crate-private: reading/ (what it is told, and the health of its sources), view/ (rooms, faces, next steps, notes), message/ (the numbered messages)
+    floor/             # the pure floor model, crate-private: reading/ (what it is told, and the health of its sources), view/ (rooms, faces, next steps, notes, mail), message/ (the numbered messages)
   assets/              # the page's shell and front end, embedded in the binary
   page-tests/          # dev only: Playwright tests of the page against a fake stream
 muster-workspace/
@@ -297,10 +308,10 @@ muster-workspace/
     main.rs            # composition root: CliPorts, the MCP server, the view, service and holder entry points
     lib.rs             # the library the binary and integration tests link
     error.rs           # MusterError (transparent aggregate of every crate's errors)
-    cli/               # driving: dispatch.rs routes each command to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; session_start/, the input it reads; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, the call judged against the database, Claude Code's memory files and the refusals at the top; quoted.rs, the quoting both share; hook_agent.rs, who a hook works for; hook_session.rs, the session id every hook is handed), view/, ...)
+    cli/               # driving: dispatch.rs routes each command to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; session_start/, the input it reads; inbox/, the mail hook's answer; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, the call judged against the database, Claude Code's memory files and the refusals at the top; quoted.rs, the quoting both share; hook_agent.rs, who a hook works for; hook_run.rs, the stdin, watchdog and output the guard and the inbox share; hook_event.rs, the events they answer; hook_session.rs, the session id every hook is handed), view/, ...)
     exchange/          # the `muster export` / `muster import` file
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
-    agents/            # AgentMarkers via one marker file per running agent, naming it
+    agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail
     detect/            # stack detection for `muster init`
     listening.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs, sleeper.rs (cfg(test): the child every process test watches)
   tests/
@@ -500,7 +511,8 @@ uses, its case attribute is kebab-case: `#[strum(serialize_all =
 outside muster fixes, spelled on each variant with `#[strum(serialize =
 "...")]`: `muster_mcp::ToolName`, MCP tool names agents call in snake_case,
 muster-mcp's `ArgField`, the snake_case argument names agents pass them,
-the guard's `HookTool`, the tool names agents send its hook, and the store's
+the guard's `HookTool`, the tool names agents send its hook, the hooks'
+`HookEvent`, the hook event names agents send them, and the store's
 column enums (`ProcessColumn`, `SettingsColumn`), the column names a shipped
 migration fixed. A statement on those tables names its columns through the
 enum, and one that writes a whole row binds each value by its column's name
@@ -742,8 +754,9 @@ pub use state::*;
   enables `testing` only from its dev-dependencies. A fake is shared, not
   copied: one `ChannelSink` and one `ThreadLauncher` with its `Holders` and
   one holder `Harness` (`muster-holder`), one `FakeService`
-  (`muster-client`), one `FakeAgentMarkers` (`muster-domain`'s
-  `coordination/testing.rs`), one raw HTTP client with its `HttpReply`
+  (`muster-client`), one `FakeAgentMarkers`, `FakeMailbox` and
+  `FakeMailFlags` (`muster-domain`'s `coordination/testing/`), one raw HTTP
+  client with its `HttpReply`
   (`muster-web/src/http/reply/http_reply.rs`) and one event-stream reader,
   `EventReader` (`muster-web/src/http/reply/event_reader.rs`), which share
   the request they send and the head they parse (`reply_head.rs`), one `wait_until`

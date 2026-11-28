@@ -1,13 +1,16 @@
 //! Ports for what muster records outside the stack: run ends, raised edits,
-//! pending idle stops, shells, and the agents MCP servers serve.
+//! pending idle stops, shells, the agents MCP servers serve and the flags
+//! telling an agent mail waits.
 
 mod agent_markers;
+mod mail_flags;
 mod pending_idle_stops;
 mod raised_edits;
 mod run_history;
 mod shell_registry;
 
 pub use agent_markers::*;
+pub use mail_flags::*;
 pub use pending_idle_stops::*;
 pub use raised_edits::*;
 pub use run_history::*;

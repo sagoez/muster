@@ -97,6 +97,12 @@ impl Identity {
             .clone()
     }
 
+    /// The bare id the author writes under, without its client's name: the
+    /// name other agents address this one's mail to, as its hooks name it.
+    pub fn agent_id(&self) -> AgentId {
+        AgentId::of(&self.author()).unwrap_or_else(|| self.fallback.clone())
+    }
+
     /// The id the first call settles on: the server's own name, marking
     /// the agent with it again should the start have missed; else the name
     /// the agent's marker holds or takes; else the random id. Only a marker

@@ -23,7 +23,7 @@ impl MarkerRecord {
     /// exactly one id.
     pub fn from_text(text: &str) -> Option<Self> {
         let name = MarkerText::line_text(text)?;
-        let parsed = AgentId::parse(name).filter(|parsed| parsed.as_ref() == name)?;
+        let parsed = AgentId::exactly(name)?;
         Some(Self::builder().name(parsed).build())
     }
 }

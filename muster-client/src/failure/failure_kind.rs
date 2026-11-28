@@ -110,6 +110,7 @@ impl From<&ConfigError> for FailureKind {
             | ConfigError::InsideProject { .. }
             | ConfigError::TooManyProcesses { .. }
             | ConfigError::TooManyLocks
+            | ConfigError::InboxFull { .. }
             | ConfigError::StartOrder(StartOrderError::Needed { .. }) => Self::Conflict,
             ConfigError::StartOrder(
                 StartOrderError::Repeated { .. }

@@ -137,8 +137,9 @@ sagoez/muster#release`, then pick muster in `/plugin`; in Codex add the
 marketplace as above and pick muster in `/plugins`. Zed has no plugin with hooks, so it
 gets the server alone. For any other agent, `muster mcp --print-config`
 prints the snippet to paste in. However it is set up, muster's server marks
-`note_read`, `note_write`, `todo_list`, `stack_status`, `process_logs` and
-`project_list` to load up front in Claude Code instead of behind tool search.
+`note_read`, `note_write`, `todo_list`, `stack_status`, `message_send`,
+`process_logs` and `project_list` to load up front in Claude Code instead
+of behind tool search.
 
 One entry serves every project. Over MCP an agent can:
 
@@ -156,6 +157,10 @@ One entry serves every project. Over MCP an agent can:
   and locks on the project. A repo with nothing to run needs no process for
   that: `muster projects add` (or the agent's `project_register`) registers
   the folder as a project on its own;
+- message another agent on the machine, in any project, with
+  `message_send`. The plugin's hooks show an agent its mail on its next
+  tool call, prompt or stop, and `muster view` shows what agents are
+  telling each other;
 - open a process in a new herdr pane beside its own, without taking focus.
 
 Crashes and readiness timeouts ride along on every result as `alerts`, so an
@@ -209,7 +214,7 @@ one reconnects to every holder and carries on.
 
 Everything muster stores sits in one SQLite file, `muster.db` in the state
 directory: each project's stack, the machine's settings, the agents' notes,
-todos and locks, and how each process last ended. The CLI and the MCP server
+todos, locks and messages, and how each process last ended. The CLI and the MCP server
 write stack edits there directly and then tell the service what changed, so
 editing works even when the service is down. `attach` connects your terminal
 straight to the holder's screen, and `open` asks herdr for a pane that runs

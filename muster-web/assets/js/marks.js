@@ -47,14 +47,17 @@ const ICON_COLORS = {
 /** The icon a process with an unknown slug wears. */
 const FALLBACK_ICON = "terminal";
 
-/** The kind of the person at the CLI, who writes as no agent. */
+/** The kind of the person at the CLI, who writes as no agent: the `human` key of AUTHORS. */
 export const HUMAN_AUTHOR = "human";
-/** The mark, colour and title of each note author, by its kind. */
+/**
+ * The mark, colour and title of each note author, by its kind. Keys are
+ * written out, as the Rust test matches each entry's text.
+ */
 const AUTHORS = {
   claude: { asset: "icons/brands/claude.svg", color: "#d97757", title: "Claude" },
   codex: { asset: "icons/lucide/bot.svg", color: "#10a37f", title: "Codex" },
   agent: { asset: "icons/lucide/bot.svg", color: "#a1a2a8", title: "Agent" },
-  [HUMAN_AUTHOR]: { asset: "icons/lucide/user.svg", color: "#f1f1f3", title: "You" },
+  human: { asset: "icons/lucide/user.svg", color: "#f1f1f3", title: "You" },
 };
 /** The author an unknown kind is drawn as. */
 const FALLBACK_AUTHOR = "agent";

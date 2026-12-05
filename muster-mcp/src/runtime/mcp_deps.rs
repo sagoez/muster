@@ -5,8 +5,8 @@ use muster_application::{MailRoom, StackEditor};
 use muster_client::{ProjectTarget, ServiceAccess};
 use muster_domain::{
     port::{
-        CoordinationStore, MailFlags, Mailbox, ProjectStore, SettingsStore, StackEditLog,
-        StackStore, StateChangeNotifier, TerminalWorkspace,
+        CoordinationStore, MailFlags, MailWaker, Mailbox, ProjectStore, SettingsStore,
+        StackEditLog, StackStore, StateChangeNotifier, TerminalWorkspace,
     },
     project::Project,
 };
@@ -39,6 +39,8 @@ pub struct McpDeps {
     mailbox: Arc<dyn Mailbox + Send + Sync>,
     /// The flags telling an agent's hooks mail waits.
     mail_flags: Arc<dyn MailFlags>,
+    /// What wakes an agent mail was sent to.
+    mail_waker: Arc<dyn MailWaker + Send + Sync>,
     /// Each project's stack definition.
     stacks: Arc<dyn StackStore + Send + Sync>,
     /// The machine's settings.

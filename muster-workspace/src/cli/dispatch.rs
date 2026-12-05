@@ -405,18 +405,24 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
             limit,
             cursor,
             json,
-        }) => with_store(invocation, json, CommandName::Message, |store| {
-            MessageRun::builder()
-                .command(command)
-                .to(to.as_deref())
-                .limit(limit)
-                .cursor(cursor.as_deref())
-                .state(store)
-                .flags(invocation.ports().mail_flags().as_ref())
-                .project_named(invocation.project_flag().is_some())
-                .build()
-                .run()
-        }),
+        }) => print_answer(
+            json,
+            CommandName::Message,
+            invocation.store().and_then(|store| {
+                let waker = invocation.ports().mail_waker(store.clone());
+                MessageRun::builder()
+                    .command(command)
+                    .to(to.as_deref())
+                    .limit(limit)
+                    .cursor(cursor.as_deref())
+                    .state(store.as_ref())
+                    .flags(invocation.ports().mail_flags().as_ref())
+                    .waker(waker.as_ref())
+                    .project_named(invocation.project_flag().is_some())
+                    .build()
+                    .run()
+            }),
+        ),
         Some(Command::Coordination { command, json }) => coordinate(invocation, command, json),
         Some(Command::Mcp {
             command: Some(McpCommand::Context),
@@ -1668,21 +1674,6 @@ fn with_root(
         command(store.as_ref(), project.root())
     });
     print_answer(json, name, result);
-}
-
-/// Runs `command`, which needs muster's state but no project, and prints
-/// what it answers, as JSON with `json`.
-fn with_store(
-    invocation: &Invocation<'_>,
-    json: bool,
-    name: CommandName,
-    command: impl FnOnce(&dyn LocalState) -> Result<Answer, CliError>,
-) {
-    print_answer(
-        json,
-        name,
-        invocation.store().and_then(|store| command(store.as_ref())),
-    );
 }
 
 /// Prints what the command `name` answered: its rows titled after it, or

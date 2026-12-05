@@ -7,7 +7,7 @@ use muster_domain::value::{Pid, WorkspacePaneId};
 use muster_os::{child_group, test_script::runnable_script};
 use tempfile::TempDir;
 
-use super::herdr_workspace::HerdrWorkspace;
+use super::{herdr_workspace::HerdrWorkspace, pane_verb::PANE_GROUP};
 
 /// The fake's file name.
 const SCRIPT: &str = "herdr";
@@ -34,8 +34,13 @@ const PID: &str = "pid";
 const FORK: &str = "fork";
 /// The file kind a call records its forked child's pid in.
 const GRANDCHILD: &str = "grandchild";
+/// The file kind a call records the herdr socket it was aimed at in.
+const SOCKET: &str = "socket";
+/// The key of `herdr agent prompt`'s files.
+const PROMPT_KEY: &str = "agent-prompt";
 /// The fake itself. Each call is answered from `<pane>-<verb>.out`, `.err`,
-/// `.status` and `.sleep`, and records its pid in `.pid`; a call that
+/// `.status` and `.sleep`, and records its pid in `.pid` and the socket
+/// `HERDR_SOCKET_PATH` names in `.socket`; a call that
 /// sleeps becomes the sleep, so it starts nothing that outlives it, while a
 /// call with `.fork` starts a sleeping child, records its pid in
 /// `.grandchild` and waits on it, as a wrapper around herdr might.
@@ -44,6 +49,7 @@ printf '%s\0' "$@" >> "$dir/argv.log"
 printf '\036' >> "$dir/argv.log"
 key="$1-$2"
 echo $$ > "$dir/$key.pid"
+printf '%s' "${HERDR_SOCKET_PATH-}" > "$dir/$key.socket"
 [ -f "$dir/$key.sleep" ] && exec sleep "$(cat "$dir/$key.sleep")"
 if [ -f "$dir/$key.fork" ]; then
   sleep "$(cat "$dir/$key.fork")" &
@@ -139,6 +145,12 @@ impl FakeHerdr {
         self.recorded(verb, GRANDCHILD)
     }
 
+    /// The herdr socket `herdr pane <verb>` was last aimed at, empty for
+    /// none.
+    pub fn socket(&self, verb: &str) -> String {
+        fs::read_to_string(self.file(verb, SOCKET)).expect("the fake herdr never ran")
+    }
+
     /// The pid recorded in the file of `kind` for `herdr pane <verb>`.
     fn recorded(&self, verb: &str, kind: &str) -> Pid {
         let pid = fs::read_to_string(self.file(verb, kind)).expect("the fake herdr never ran");
@@ -163,9 +175,27 @@ impl FakeHerdr {
             .collect()
     }
 
+    /// Makes `herdr agent prompt` print `stderr` and exit with `status`.
+    pub fn refuse_prompt(&self, stderr: &str, status: u8) {
+        fs::write(self.keyed(PROMPT_KEY, ERR), stderr).unwrap();
+        fs::write(self.keyed(PROMPT_KEY, STATUS), status.to_string()).unwrap();
+    }
+
+    /// The herdr socket `herdr agent prompt` was last aimed at, empty for
+    /// none.
+    pub fn prompt_socket(&self) -> String {
+        fs::read_to_string(self.keyed(PROMPT_KEY, SOCKET)).expect("the fake herdr never ran")
+    }
+
     /// The canned file of `kind` for `herdr pane <verb>`.
     fn file(&self, verb: &str, kind: &str) -> PathBuf {
-        self.dir.path().join(format!("pane-{verb}.{kind}"))
+        self.keyed(&format!("{PANE_GROUP}-{verb}"), kind)
+    }
+
+    /// The canned file of `kind` for the call whose group and verb make
+    /// `key`.
+    fn keyed(&self, key: &str, kind: &str) -> PathBuf {
+        self.dir.path().join(format!("{key}.{kind}"))
     }
 }
 

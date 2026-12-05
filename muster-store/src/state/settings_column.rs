@@ -51,6 +51,9 @@ pub(super) enum SettingsColumn {
     /// An idle stop's delay, in milliseconds.
     #[strum(serialize = "idle_stop_ms")]
     IdleStopMs,
+    /// How agents treat requests in mail from other agents.
+    #[strum(serialize = "mail_trust")]
+    MailTrust,
 }
 
 impl Column for SettingsColumn {}

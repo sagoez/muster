@@ -1,6 +1,6 @@
 use getset::CopyGetters;
 use muster_application::{MailCheck, MailRoom};
-use muster_domain::value::Pid;
+use muster_domain::{coordination::MailTrust, terminal_workspace::PaneAddress, value::Pid};
 use typed_builder::TypedBuilder;
 
 use crate::cli::{
@@ -37,8 +37,9 @@ impl InboxAnswer<'_> {
     /// for a check that needs one, no database yet, or any failure. Nothing
     /// is marked delivered until [`InboxReply::shown`]; a raised flag with
     /// nothing waiting is lowered here. A session start holding another
-    /// conversation is recorded first, so the mail then waiting shows as
-    /// sent before it.
+    /// conversation is recorded first, with the herdr pane it runs in, so
+    /// the mail then waiting shows as sent before it and a later send can
+    /// wake it there.
     pub fn answer(&self, raw: &str) -> Option<InboxReply> {
         let input: InboxInput = serde_json::from_str(raw).ok()?;
         let event = input.event()?;
@@ -70,7 +71,8 @@ impl InboxAnswer<'_> {
             .flags(flags.as_ref())
             .build();
         if input.changes_the_conversation() {
-            let _ = room.start_session(&me, project.as_ref());
+            let address = PaneAddress::from_env(self.env());
+            let _ = room.start_session(&me, project.as_ref(), address.as_ref());
         }
         let delivery = room
             .collect(&me, project.as_ref(), DELIVERY_MAX, check)
@@ -79,7 +81,12 @@ impl InboxAnswer<'_> {
             let _ = room.acknowledge(&me, &delivery);
             return None;
         }
-        let text = event.reply(&MailLetter::of(&delivery, &Fence::fresh()));
+        // Settings that cannot be read leave the stricter wording, which
+        // never has the agent act without the user.
+        let trust = state
+            .load()
+            .map_or(MailTrust::Information, |settings| *settings.mail_trust());
+        let text = event.reply(&MailLetter::of(&delivery, trust, &Fence::fresh()));
         Some(
             InboxReply::builder()
                 .text(text)
@@ -96,7 +103,10 @@ impl InboxAnswer<'_> {
 mod tests {
     use std::process;
 
-    use muster_domain::coordination::{AgentId, Author, HERDR_PANE_ENV, MessageBody, Outgoing};
+    use muster_domain::{
+        coordination::{AgentId, Author, HERDR_PANE_ENV, MailArrival, MessageBody, Outgoing},
+        terminal_workspace::HERDR_SOCKET_ENV,
+    };
     use muster_store::test_support::fresh_store;
     use serde_json::{Value, json};
 
@@ -105,10 +115,16 @@ mod tests {
 
     /// The herdr pane the hooks run in, which names the agent.
     const PANE: &str = "3";
+    /// The socket of the herdr server [`PANE`] belongs to.
+    const SERVER: &str = "/run/herdr.sock";
 
-    /// The environment of a hook in herdr's pane [`PANE`].
+    /// The environment of a hook in herdr's pane [`PANE`] of [`SERVER`].
     fn in_herdr(key: &str) -> Option<String> {
-        (key == HERDR_PANE_ENV).then(|| PANE.to_owned())
+        match key {
+            HERDR_PANE_ENV => Some(PANE.to_owned()),
+            HERDR_SOCKET_ENV => Some(SERVER.to_owned()),
+            _ => None,
+        }
     }
 
     /// The agent a hook in [`PANE`] is.
@@ -116,8 +132,8 @@ mod tests {
         AgentId::named(None, &in_herdr).unwrap()
     }
 
-    /// Sends the agent `body` through `ports`, raising its flag, the agent
-    /// seen first as one whose session started is.
+    /// Sends the agent `body` through `ports`, raising its flag and waking
+    /// it, the agent seen first as one whose session started is.
     fn send(ports: &FakePorts, body: &str) {
         let state = ports.open_state().unwrap();
         state.waiting(&agent(), None, 0).unwrap();
@@ -132,8 +148,28 @@ mod tests {
                     .project(None)
                     .body(MessageBody::try_new(body).unwrap())
                     .build(),
+                ports.waker(),
             )
             .unwrap();
+    }
+
+    /// A new conversation in a herdr pane records the pane, so mail sent
+    /// after wakes the agent there.
+    #[test]
+    fn a_new_conversation_records_its_pane_for_the_wake() {
+        let (store, _scratch) = fresh_store();
+        let ports = FakePorts::new(store);
+        let started = json!({"hook_event_name": "SessionStart", "source": "startup", "cwd": "/"});
+
+        assert_eq!(answer(&ports, &started), None);
+        send(&ports, "the api is up");
+
+        let woken = MailArrival::builder()
+            .recipient(agent())
+            .address(PaneAddress::from_env(in_herdr))
+            .build();
+        assert!(woken.address().is_some());
+        assert_eq!(ports.waker().woken(), [woken]);
     }
 
     /// The reply to the hook input `input` run over `ports`, not yet shown.

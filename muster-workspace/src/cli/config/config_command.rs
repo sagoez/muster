@@ -80,6 +80,7 @@ mod tests {
     use muster_domain::{
         color_scheme::ColorScheme,
         config::McpStackEdits,
+        coordination::MailTrust,
         process::{RestartPolicy, StopSignal},
         pty::PtySize,
         value::{DetachKey, LogMaxSize, ScrollbackLines, StopGrace},
@@ -102,6 +103,7 @@ mod tests {
             .default_stop_grace(StopGrace::try_new(Duration::from_secs(5)).unwrap())
             .mcp_stack_edits(McpStackEdits::Allow)
             .idle_stop("30m".parse().unwrap())
+            .mail_trust(MailTrust::Information)
             .build()
     }
 

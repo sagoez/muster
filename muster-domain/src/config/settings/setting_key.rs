@@ -38,6 +38,9 @@ pub enum SettingKey {
     McpStackEdits,
     /// How long a project with no shell in it keeps running.
     IdleStop,
+    /// How agents treat requests in the mail other agents send them. Never
+    /// set over MCP, as an agent would raise the trust its own mail gets.
+    MailTrust,
 }
 
 impl SettingKey {

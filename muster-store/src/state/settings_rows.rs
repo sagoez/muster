@@ -30,6 +30,8 @@ const SETTINGS: &str = "settings";
 const ONLY_ROW: &str = "id = 1";
 /// An idle stop, as its errors name it.
 const IDLE_STOP: &str = "idle stop";
+/// What the stored mail trust is called in a refusal.
+const MAIL_TRUST: &str = "mail trust";
 
 /// The `idle_stop_kind` and `idle_stop_ms` columns `idle_stop` is stored as,
 /// in the settings row and a project's row alike.
@@ -111,6 +113,9 @@ fn settings_from_row(row: &Row) -> Result<Settings, ConfigError> {
     let idle_stop_ms: Option<i64> = row
         .get(SettingsColumn::IdleStopMs.as_ref())
         .map_err(db_error)?;
+    let mail_trust: String = row
+        .get(SettingsColumn::MailTrust.as_ref())
+        .map_err(db_error)?;
     let default_size = PtySize::try_new(rows, cols)
         .map_err(|source| ConfigError::InvalidDefaultSize { source })?;
     let log_max_size = u64::try_from(log_max_size)
@@ -165,6 +170,11 @@ fn settings_from_row(row: &Row) -> Result<Settings, ConfigError> {
             idle_stop_from_columns(&idle_stop_kind, idle_stop_ms)
                 .map_err(|error| refused(IDLE_STOP, &error))?,
         )
+        .mail_trust(
+            mail_trust
+                .parse()
+                .map_err(|error| refused(MAIL_TRUST, &error))?,
+        )
         .build())
 }
 
@@ -207,6 +217,7 @@ fn store_settings(conn: &Connection, settings: &Settings) -> Result<(), ConfigEr
         .mcp_stack_edits(settings.mcp_stack_edits().to_string())
         .idle_stop_kind(idle_stop_kind.to_string())
         .idle_stop_ms(idle_stop_ms)
+        .mail_trust(settings.mail_trust().to_string())
         .build();
     let columns = SettingsColumn::all();
     conn.execute(
@@ -260,6 +271,7 @@ mod tests {
     use muster_domain::{
         color_scheme::ColorScheme,
         config::{McpStackEdits, SettingKey},
+        coordination::MailTrust,
         port::{StackEditLog, StackStore},
         process::{RestartPolicy, StopSignal},
         value::ProjectRoot,
@@ -292,6 +304,7 @@ mod tests {
         assert_eq!(settings.default_stop_grace().to_string(), "5s");
         assert_eq!(*settings.mcp_stack_edits(), McpStackEdits::Allow);
         assert_eq!(settings.idle_stop().to_string(), "30m");
+        assert_eq!(*settings.mail_trust(), MailTrust::Information);
     }
 
     /// `never` and a duration are each stored and read back, through another

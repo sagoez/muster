@@ -7,6 +7,7 @@ use bytesize::ByteSize as RawByteSize;
 use muster_domain::{
     color_scheme::ColorScheme,
     config::{Environment, McpStackEdits, ProcessSpec, Stack},
+    coordination::MailTrust,
     port::ProcessHandle,
     process::{RestartPolicy, StopPolicy, StopSignal},
     project::Project,
@@ -120,6 +121,7 @@ pub(crate) fn test_settings() -> Settings {
         .idle_stop(IdleStop::After(
             PositiveDuration::try_new(TEST_IDLE_STOP).unwrap(),
         ))
+        .mail_trust(MailTrust::Information)
         .build()
 }
 

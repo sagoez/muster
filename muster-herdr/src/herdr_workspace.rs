@@ -66,12 +66,8 @@ impl HerdrWorkspace {
     /// is absolute, else `herdr` on `PATH`.
     pub fn from_env(env: impl Fn(&str) -> Option<OsString>) -> Option<Self> {
         let caller = WorkspacePaneId::try_new(env(HERDR_PANE_ENV)?.into_string().ok()?).ok()?;
-        let program = env(HERDR_BIN_ENV)
-            .map(PathBuf::from)
-            .filter(|program| program.is_absolute())
-            .unwrap_or_else(|| PathBuf::from(HERDR_PROGRAM));
         Some(Self {
-            program,
+            program: herdr_program(env),
             caller,
             timeout: HERDR_CALL_TIMEOUT,
         })
@@ -113,7 +109,7 @@ impl HerdrWorkspace {
         action: &str,
         unanswered: Option<&str>,
     ) -> Result<String, WorkspaceError> {
-        call(&self.program, args, self.timeout)
+        call(&self.program, args, None, self.timeout)
             .map_err(|failure: HerdrFailure| failure.into_workspace_error(action, unanswered))
     }
 
@@ -290,13 +286,28 @@ fn shown_pane(action: &str, id: &str) -> Result<WorkspacePaneId, WorkspaceError>
 /// with `-`, which herdr would read as a flag, or holds a control
 /// character, or that is blank.
 fn addressable_pane(action: &str, id: &str) -> Result<WorkspacePaneId, WorkspaceError> {
-    if id.is_empty() || id.starts_with(FLAG_LEAD) || id.chars().any(char::is_control) {
+    if !addresses_a_pane(id) {
         return Err(unreadable(
             action,
             &format!("{PANE_ID} '{id}' {UNUSABLE_PANE_ID}"),
         ));
     }
     shown_pane(action, id)
+}
+
+/// Whether herdr can be handed `id` to address a pane: not empty, not read
+/// as a flag for starting with `-`, and free of control characters.
+pub(crate) fn addresses_a_pane(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with(FLAG_LEAD) && !id.chars().any(char::is_control)
+}
+
+/// The herdr binary `env` names: `HERDR_BIN_PATH` when it is absolute, else
+/// `herdr` on `PATH`.
+pub(crate) fn herdr_program(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    env(HERDR_BIN_ENV)
+        .map(PathBuf::from)
+        .filter(|program| program.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(HERDR_PROGRAM))
 }
 
 /// herdr's answer to `action` could not be used, for `reason`.

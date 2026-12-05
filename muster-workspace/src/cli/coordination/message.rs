@@ -7,7 +7,7 @@ use muster_domain::{
     coordination::{
         AGENT_AROUND_WINDOW, AgentId, Author, MESSAGE_RETENTION, Message, MessageBody, Outgoing,
     },
-    port::{LocalState, MailFlags},
+    port::{LocalState, MailFlags, MailWaker},
     value::{ONE_DAY, whole},
 };
 use muster_os::clock::epoch_now;
@@ -38,7 +38,7 @@ pub fn message_long_help() -> String {
 }
 
 /// One `muster message` run: the action, the listing's recipient and page,
-/// and the state it reads and the flags it raises.
+/// the state it reads, and the flags it raises and the waker it wakes with.
 #[derive(CopyGetters, TypedBuilder)]
 pub struct MessageRun<'a> {
     /// The action; none lists the kept messages.
@@ -59,6 +59,9 @@ pub struct MessageRun<'a> {
     /// The flags a send raises.
     #[getset(get_copy = "pub")]
     flags: &'a dyn MailFlags,
+    /// What wakes the agent a send is for.
+    #[getset(get_copy = "pub")]
+    waker: &'a dyn MailWaker,
     /// Whether the global --project was given, which mail refuses.
     #[getset(get_copy = "pub")]
     project_named: bool,
@@ -137,8 +140,8 @@ impl MessageRun<'_> {
         self.limit().unwrap_or_default()
     }
 
-    /// Sends `body` to `to` from the CLI, raising its flag when the agent
-    /// was seen.
+    /// Sends `body` to `to` from the CLI, raising its flag and waking it
+    /// when the agent was seen.
     ///
     /// # Errors
     /// Returns [`CliError::InvalidRecipient`] or [`CliError::InvalidMessage`]
@@ -155,7 +158,7 @@ impl MessageRun<'_> {
             .mailbox(self.state())
             .flags(self.flags())
             .build()
-            .send(&message)?;
+            .send(&message, self.waker())?;
         let mut rows = vec![Row::unlabeled(
             RowKind::Ok,
             format!("{} {recipient}", MessageWords::SentTo),
@@ -242,7 +245,15 @@ fn sender(author: &Author) -> String {
 
 #[cfg(test)]
 mod tests {
-    use muster_domain::{coordination::testing::FakeMailFlags, port::Mailbox};
+    use muster_domain::{
+        coordination::{
+            MailArrival,
+            testing::{FakeMailFlags, RecordingWaker},
+        },
+        port::Mailbox,
+        terminal_workspace::PaneAddress,
+        value::WorkspacePaneId,
+    };
     use muster_store::{SqliteStore, test_support::fresh_store};
     use serde_json::Value;
 
@@ -259,6 +270,7 @@ mod tests {
         limit: Option<usize>,
         store: &'a SqliteStore,
         flags: &'a FakeMailFlags,
+        waker: &'a RecordingWaker,
     ) -> MessageRun<'a> {
         MessageRun::builder()
             .command(command)
@@ -267,6 +279,7 @@ mod tests {
             .cursor(None)
             .state(store)
             .flags(flags)
+            .waker(waker)
             .project_named(false)
             .build()
     }
@@ -278,8 +291,9 @@ mod tests {
         to: Option<&str>,
         store: &SqliteStore,
         flags: &FakeMailFlags,
+        waker: &RecordingWaker,
     ) -> Result<Value, CliError> {
-        run_of(command, to, None, store, flags)
+        run_of(command, to, None, store, flags, waker)
             .run()
             .map(|answer| answer.json().clone())
     }
@@ -290,12 +304,13 @@ mod tests {
         body: &str,
         store: &SqliteStore,
         flags: &FakeMailFlags,
+        waker: &RecordingWaker,
     ) -> Result<Value, CliError> {
         let command = MessageCommand::Send {
             to: to.to_string(),
             body: body.to_string(),
         };
-        run(Some(command), None, store, flags)
+        run(Some(command), None, store, flags, waker)
     }
 
     /// A send from the CLI to a name never seen says so and leaves no flag
@@ -304,24 +319,24 @@ mod tests {
     #[test]
     fn a_sent_message_lists_and_flags_only_a_seen_agent() {
         let (store, _scratch) = fresh_store();
-        let flags = FakeMailFlags::default();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
         let bob = AgentId::parse(BOB).unwrap();
 
-        let sent = send(BOB, "deploy is done", &store, &flags).unwrap();
+        let sent = send(BOB, "deploy is done", &store, &flags, &waker).unwrap();
         assert_eq!(sent["sent_to"], BOB);
         assert_eq!(sent["seen"], false);
         assert!(!flags.is_raised(&bob));
         store.waiting(&bob, None, 0).unwrap();
         assert_eq!(
-            send(BOB, "and tested", &store, &flags).unwrap()["seen"],
+            send(BOB, "and tested", &store, &flags, &waker).unwrap()["seen"],
             true
         );
         assert!(flags.is_raised(&bob));
 
-        let listed = run(None, None, &store, &flags).unwrap();
+        let listed = run(None, None, &store, &flags, &waker).unwrap();
         assert_eq!(listed["messages"][0]["body"], "deploy is done");
         assert_eq!(listed["messages"][0]["to"], BOB);
-        let other = run(None, Some("alice"), &store, &flags).unwrap();
+        let other = run(None, Some("alice"), &store, &flags, &waker).unwrap();
         assert_eq!(other["messages"].as_array().unwrap().len(), 0);
     }
 
@@ -331,11 +346,11 @@ mod tests {
     #[test]
     fn reading_on_keeps_the_recipient_and_page_size() {
         let (store, _scratch) = fresh_store();
-        let flags = FakeMailFlags::default();
-        send(BOB, "one", &store, &flags).unwrap();
-        send(BOB, "two", &store, &flags).unwrap();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        send(BOB, "one", &store, &flags, &waker).unwrap();
+        send(BOB, "two", &store, &flags, &waker).unwrap();
 
-        let page = run_of(None, Some(BOB), Some(1), &store, &flags)
+        let page = run_of(None, Some(BOB), Some(1), &store, &flags, &waker)
             .run()
             .unwrap();
 
@@ -360,14 +375,15 @@ mod tests {
     #[test]
     fn listing_options_with_a_subcommand_are_refused() {
         let (store, _scratch) = fresh_store();
-        let flags = FakeMailFlags::default();
-        let to = run(Some(agents()), Some(BOB), &store, &flags);
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        let to = run(Some(agents()), Some(BOB), &store, &flags, &waker);
         let default_limit = run_of(
             Some(agents()),
             None,
             Some(PageSize::default().into_inner()),
             &store,
             &flags,
+            &waker,
         )
         .run();
 
@@ -382,7 +398,7 @@ mod tests {
     #[test]
     fn a_named_project_is_refused() {
         let (store, _scratch) = fresh_store();
-        let flags = FakeMailFlags::default();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
 
         let refused = MessageRun::builder()
             .command(None)
@@ -391,6 +407,7 @@ mod tests {
             .cursor(None)
             .state(&store)
             .flags(&flags)
+            .waker(&waker)
             .project_named(true)
             .build()
             .run();
@@ -398,26 +415,49 @@ mod tests {
         assert!(matches!(refused, Err(CliError::Usage(_))), "{refused:?}");
     }
 
+    /// A send from the CLI wakes an agent seen before, in the pane its
+    /// session started in, and no name never seen.
+    #[test]
+    fn a_send_wakes_only_a_seen_agent() {
+        let (store, _scratch) = fresh_store();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        let bob = AgentId::parse(BOB).unwrap();
+        let address = PaneAddress::builder()
+            .pane(WorkspacePaneId::try_new("w4:p2").unwrap())
+            .server("/run/herdr.sock".into())
+            .build();
+
+        send("alice", "review is up", &store, &flags, &waker).unwrap();
+        store.start_session(&bob, None, Some(&address)).unwrap();
+        send(BOB, "review is up", &store, &flags, &waker).unwrap();
+
+        let woken = MailArrival::builder()
+            .recipient(bob)
+            .address(Some(address))
+            .build();
+        assert_eq!(waker.woken(), [woken]);
+    }
+
     /// A recipient the id rules would rewrite, and a blank body, are
     /// refused before anything is stored.
     #[test]
     fn a_message_out_of_form_is_refused() {
         let (store, _scratch) = fresh_store();
-        let flags = FakeMailFlags::default();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
 
         assert!(matches!(
-            send("Bob Smith", "hi", &store, &flags),
+            send("Bob Smith", "hi", &store, &flags, &waker),
             Err(CliError::InvalidRecipient(_))
         ));
         assert!(matches!(
-            send(BOB, " ", &store, &flags),
+            send(BOB, " ", &store, &flags, &waker),
             Err(CliError::InvalidMessage(_))
         ));
         assert!(matches!(
-            run(None, Some("not an agent"), &store, &flags),
+            run(None, Some("not an agent"), &store, &flags, &waker),
             Err(CliError::InvalidRecipient(_))
         ));
-        let listed = run(None, None, &store, &flags).unwrap();
+        let listed = run(None, None, &store, &flags, &waker).unwrap();
         assert_eq!(listed["messages"].as_array().unwrap().len(), 0);
     }
 
@@ -472,7 +512,7 @@ mod tests {
     #[test]
     fn the_message_tables_and_json_hold_their_shape() {
         let (store, _scratch) = fresh_store();
-        let flags = FakeMailFlags::default();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
         let unseen = run_of(
             Some(MessageCommand::Send {
                 to: BOB.to_string(),
@@ -482,16 +522,19 @@ mod tests {
             None,
             &store,
             &flags,
+            &waker,
         )
         .run()
         .unwrap();
         store
             .waiting(&AgentId::parse(BOB).unwrap(), None, 0)
             .unwrap();
-        send(BOB, "and tested\nall green", &store, &flags).unwrap();
+        send(BOB, "and tested\nall green", &store, &flags, &waker).unwrap();
 
-        let listed = run_of(None, None, None, &store, &flags).run().unwrap();
-        let agents = run_of(Some(agents()), None, None, &store, &flags)
+        let listed = run_of(None, None, None, &store, &flags, &waker)
+            .run()
+            .unwrap();
+        let agents = run_of(Some(agents()), None, None, &store, &flags, &waker)
             .run()
             .unwrap();
 

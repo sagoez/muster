@@ -4,10 +4,11 @@ use muster_domain::{
     config::ConfigError,
     coordination::{
         AgentId, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX, MESSAGE_RETENTION,
-        MESSAGES_KEPT_MAX, Message, MessageBody, Outgoing, SeenAgent, Sent,
+        MESSAGES_KEPT_MAX, Message, MessageBody, Outgoing, SeenAgent, Sent, WAKE_CLAIM_LIFETIME,
     },
     port::Mailbox,
-    value::{EpochSeconds, ProjectRoot},
+    terminal_workspace::PaneAddress,
+    value::{EpochSeconds, ProjectRoot, WorkspacePaneId},
 };
 use muster_os::clock::epoch_now;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
@@ -35,8 +36,9 @@ const CLAUSE: &str = "clause";
 const INSERT_MESSAGE: &str = "\
 INSERT INTO messages (sender, recipient, project_id, body, sent_at) \
 VALUES (:sender, :recipient, :project, :body, :now) RETURNING id";
-/// Whether an agent named `:name` was ever seen.
-const AGENT_SEEN: &str = "SELECT 1 FROM agents WHERE name = :name";
+/// The pane of the agent named `:name` and its server, no row when it was
+/// never seen.
+const AGENT_SEEN: &str = "SELECT pane, pane_server FROM agents WHERE name = :name";
 /// Drops every message sent before `:cut`.
 const DROP_AGED_MESSAGES: &str = "DELETE FROM messages WHERE sent_at < :cut";
 /// Drops every agent last seen before `:cut`, answering each one's name.
@@ -44,9 +46,27 @@ const DROP_AGED_AGENTS: &str = "DELETE FROM agents WHERE seen_at < :cut RETURNIN
 /// Drops every message but the newest `:keep`.
 const KEEP_NEWEST: &str = "\
 DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY id DESC LIMIT :keep)";
-/// Moves how far `:recipient` was delivered up to `:through`, never back.
+/// Moves how far `:recipient` was delivered up to `:through`, never back,
+/// and ends a wake claim taken by mail it was shown, as that mail did the
+/// claim's work; a claim a later send took stands for that send's wake.
 const ACKNOWLEDGE: &str = "\
-UPDATE agents SET delivered_up_to = max(delivered_up_to, :through) WHERE name = :recipient";
+UPDATE agents SET delivered_up_to = max(delivered_up_to, :through), \
+    wake_claimed_at = CASE WHEN wake_claim <= :through THEN NULL ELSE wake_claimed_at END, \
+    wake_claim = CASE WHEN wake_claim <= :through THEN NULL ELSE wake_claim END \
+WHERE name = :recipient";
+/// Claims the wake of `:name`'s unread mail for the message `:claim` at
+/// `:now`, unless a claim taken after `:lapsed` stands; one stamped after
+/// `:now`, as a clock set back leaves, counts as lapsed. A row answers a
+/// claim taken.
+const CLAIM_WAKE: &str = "\
+UPDATE agents SET wake_claim = :claim, wake_claimed_at = :now \
+WHERE name = :name \
+    AND (wake_claim IS NULL OR wake_claimed_at <= :lapsed OR wake_claimed_at > :now) \
+RETURNING 1";
+/// Ends `:name`'s wake claim when the message `:claim` still holds it.
+const RELEASE_WAKE: &str = "\
+UPDATE agents SET wake_claim = NULL, wake_claimed_at = NULL \
+WHERE name = :name AND wake_claim = :claim";
 /// Whether any message to `:recipient` sent at or after `:kept_since` lies
 /// past how far it was delivered.
 const ANY_UNDELIVERED: &str = "\
@@ -67,8 +87,17 @@ const SEE: &str = "\
 INSERT INTO agents (name, project_id, seen_at) VALUES (:name, :project, :now) \
 ON CONFLICT (name) DO UPDATE SET \
     project_id = coalesce(excluded.project_id, agents.project_id), seen_at = excluded.seen_at";
-/// Marks `:name`'s session started at `:now`, once [`SEE`] has its row.
-const START_SESSION: &str = "UPDATE agents SET session_started_at = :now WHERE name = :name";
+/// Marks `:name`'s session started at `:now` in the pane `:pane` of the
+/// server `:server`, both null outside one, once [`SEE`] has its row.
+const START_SESSION: &str = "\
+UPDATE agents SET session_started_at = :now, pane = :pane, pane_server = :server \
+WHERE name = :name";
+/// Forgets the pane `:pane` of `:server` for every agent but `:name`, whose
+/// session now runs there, so mail for an agent that left it never wakes the
+/// new one.
+const LEAVE_PANE: &str = "\
+UPDATE agents SET pane = NULL, pane_server = NULL \
+WHERE pane = :pane AND pane_server = :server AND name <> :name";
 /// When `:name`'s session started, null when none was recorded.
 const SESSION_STARTED: &str = "SELECT session_started_at FROM agents WHERE name = :name";
 /// The agents seen at or after `:since`, the most recently seen first, at
@@ -135,6 +164,51 @@ fn kept_since(now: EpochSeconds) -> i64 {
     epoch_param(now.before(MESSAGE_RETENTION))
 }
 
+/// Where `recipient`'s session runs, as last seen: none when it was never
+/// seen, and within that none outside a pane.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the agent cannot be read.
+fn seen_address(
+    conn: &Connection,
+    recipient: &AgentId,
+) -> Result<Option<Option<PaneAddress>>, ConfigError> {
+    conn.query_row(
+        AGENT_SEEN,
+        named_params! { ":name": recipient.as_ref() },
+        |row| Ok(pane_address(row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(db_error)
+}
+
+/// Claims the wake of `recipient`'s unread mail for the message `claim`
+/// at `now`, unless a claim younger than [`WAKE_CLAIM_LIFETIME`] stands.
+/// Returns whether it did; a recipient never seen has no row to claim.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the claim cannot be written.
+fn claim_wake(
+    conn: &Connection,
+    recipient: &AgentId,
+    claim: i64,
+    now: EpochSeconds,
+) -> Result<bool, ConfigError> {
+    conn.query_row(
+        CLAIM_WAKE,
+        named_params! {
+            ":name": recipient.as_ref(),
+            ":claim": claim,
+            ":now": epoch_param(now),
+            ":lapsed": epoch_param(now.before(WAKE_CLAIM_LIFETIME)),
+        },
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|claimed| claimed.is_some())
+    .map_err(db_error)
+}
+
 /// The position a stored message `id` holds.
 ///
 /// # Errors
@@ -177,6 +251,24 @@ fn project_from(row: &Row) -> Result<Option<ProjectRoot>, ConfigError> {
             .map_err(|_| corrupt(PROJECT_ROOT, FOLDER_NOT_ABSOLUTE))
     })
     .transpose()
+}
+
+/// The pane a stored `pane` and `server` name, none unless both read. The
+/// address only steers a wake, so one unreadable never fails the send it
+/// rides on.
+fn pane_address(pane: Option<String>, server: Option<String>) -> Option<PaneAddress> {
+    Some(
+        PaneAddress::builder()
+            .pane(WorkspacePaneId::try_new(pane?).ok()?)
+            .server(PathBuf::from(server?))
+            .build(),
+    )
+}
+
+/// The address stored for `address`: none outside a pane, or for a server
+/// path that is not text and so cannot be stored.
+fn storable(address: Option<&PaneAddress>) -> Option<&PaneAddress> {
+    address.filter(|address| address.server().to_str().is_some())
 }
 
 /// Reads a [`SELECT_MESSAGE`] row.
@@ -327,20 +419,25 @@ impl Mailbox for SqliteStore {
                     |row| row.get(0),
                 )
                 .map_err(db_error)?;
-            let recipient_seen = conn
-                .query_row(
-                    AGENT_SEEN,
-                    named_params! { ":name": recipient.as_ref() },
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(db_error)?
-                .is_some();
+            let seen = seen_address(conn, recipient)?;
             Ok(Sent::builder()
                 .id(message_id(id)?)
-                .recipient_seen(recipient_seen)
+                .recipient_seen(seen.is_some())
+                .recipient_address(seen.flatten())
+                .claims_wake(claim_wake(conn, recipient, id, now)?)
                 .forgotten(forgotten)
                 .build())
+        })
+    }
+
+    fn release_wake(&self, recipient: &AgentId, claim: EntryPosition) -> Result<(), ConfigError> {
+        self.write(|conn| {
+            conn.execute(RELEASE_WAKE, named_params! {
+                ":name": recipient.as_ref(),
+                ":claim": claim.into_inner(),
+            })
+            .map_err(db_error)?;
+            Ok(())
         })
     }
 
@@ -348,14 +445,26 @@ impl Mailbox for SqliteStore {
         &self,
         agent: &AgentId,
         project: Option<&ProjectRoot>,
+        address: Option<&PaneAddress>,
     ) -> Result<(), ConfigError> {
+        let address = storable(address);
+        let pane = address.map(|address| address.pane().as_ref());
+        let server = address.and_then(|address| address.server().to_str());
         self.write(|conn| {
             let now = epoch_now();
             let project_id = project_id(conn, project)?;
             see(conn, agent, project_id, now)?;
+            conn.execute(LEAVE_PANE, named_params! {
+                ":name": agent.as_ref(),
+                ":pane": pane,
+                ":server": server,
+            })
+            .map_err(db_error)?;
             conn.execute(START_SESSION, named_params! {
                 ":name": agent.as_ref(),
                 ":now": epoch_param(now),
+                ":pane": pane,
+                ":server": server,
             })
             .map_err(db_error)?;
             Ok(())
@@ -662,6 +771,148 @@ mod tests {
         assert_eq!(store.latest_messages(0).unwrap().len(), 0);
     }
 
+    /// The pane `pane` of the herdr server at `server`.
+    fn address(pane: &str, server: &str) -> PaneAddress {
+        PaneAddress::builder()
+            .pane(WorkspacePaneId::try_new(pane).unwrap())
+            .server(server.into())
+            .build()
+    }
+
+    /// A send answers the pane the recipient's session started in with its
+    /// server, and a later session outside a pane forgets it.
+    #[test]
+    fn a_send_answers_the_recipient_address() {
+        let (store, _scratch) = fresh_store();
+        let here = address("w3:p1", "/run/herdr.sock");
+        store
+            .start_session(&agent(RECIPIENT), None, Some(&here))
+            .unwrap();
+
+        assert_eq!(send(&store, "in a pane").recipient_address(), &Some(here));
+
+        store.start_session(&agent(RECIPIENT), None, None).unwrap();
+        assert_eq!(send(&store, "outside").recipient_address(), &None);
+    }
+
+    /// A session starting in a pane another agent was last seen in takes it
+    /// over, so mail for the one that left wakes no one there; the same pane
+    /// id on another server is another pane.
+    #[test]
+    fn a_new_session_in_a_pane_takes_it_over() {
+        let (store, _scratch) = fresh_store();
+        let here = address("w3:p1", "/run/herdr.sock");
+        store
+            .start_session(&agent(RECIPIENT), None, Some(&here))
+            .unwrap();
+
+        store
+            .start_session(
+                &agent("elsewhere"),
+                None,
+                Some(&address("w3:p1", "/run/other.sock")),
+            )
+            .unwrap();
+        assert_eq!(
+            send(&store, "still here").recipient_address(),
+            &Some(here.clone())
+        );
+
+        store
+            .start_session(&agent("newcomer"), None, Some(&here))
+            .unwrap();
+        assert_eq!(send(&store, "for the old one").recipient_address(), &None);
+    }
+
+    /// One send claims the wake of a seen recipient's unread mail; a
+    /// release by a send that no longer holds it is ignored, the holder's
+    /// own frees it, and mail shown ends it.
+    #[test]
+    fn a_wake_is_claimed_once_per_batch() {
+        let (store, _scratch) = fresh_store();
+        let recipient = agent(RECIPIENT);
+        assert!(!send(&store, "unseen").claims_wake());
+        store.start_session(&recipient, None, None).unwrap();
+
+        let first = send(&store, "first");
+        assert!(first.claims_wake());
+        assert!(!send(&store, "second").claims_wake());
+
+        store
+            .release_wake(&recipient, send(&store, "third").id())
+            .unwrap();
+        assert!(!send(&store, "fourth").claims_wake());
+        store.release_wake(&recipient, first.id()).unwrap();
+        let fifth = send(&store, "fifth");
+        assert!(fifth.claims_wake());
+
+        store.acknowledge(&recipient, Some(first.id())).unwrap();
+        assert!(!send(&store, "read only up to before the claim").claims_wake());
+        store.acknowledge(&recipient, Some(fifth.id())).unwrap();
+        assert!(send(&store, "after reading").claims_wake());
+    }
+
+    /// A claim stamped after now, as a clock set back leaves, never keeps
+    /// the agent from being woken.
+    #[test]
+    fn a_claim_from_the_future_counts_as_lapsed() {
+        let (store, _scratch) = fresh_store();
+        store.start_session(&agent(RECIPIENT), None, None).unwrap();
+        assert!(send(&store, "first").claims_wake());
+        let ahead = epoch_param(epoch_now()) + 3_600;
+        store
+            .write(|conn| {
+                conn.execute("UPDATE agents SET wake_claimed_at = ?1", [ahead])
+                    .map_err(db_error)
+            })
+            .unwrap();
+
+        assert!(send(&store, "after the clock went back").claims_wake());
+    }
+
+    /// A claim older than its lifetime, as a killed sender leaves, is taken
+    /// over by the next send.
+    #[test]
+    fn a_lapsed_wake_claim_is_taken_over() {
+        let (store, _scratch) = fresh_store();
+        store.start_session(&agent(RECIPIENT), None, None).unwrap();
+        assert!(send(&store, "first").claims_wake());
+        let lapsed = epoch_param(epoch_now().before(WAKE_CLAIM_LIFETIME));
+        store
+            .write(|conn| {
+                conn.execute("UPDATE agents SET wake_claimed_at = ?1", [lapsed])
+                    .map_err(db_error)
+            })
+            .unwrap();
+
+        assert!(send(&store, "after the lapse").claims_wake());
+    }
+
+    /// A stored pane that no longer reads as one leaves the send whole, with
+    /// no pane to wake in.
+    #[test]
+    fn an_unreadable_pane_never_fails_a_send() {
+        let (store, _scratch) = fresh_store();
+        store
+            .start_session(
+                &agent(RECIPIENT),
+                None,
+                Some(&address("w3:p1", "/run/herdr.sock")),
+            )
+            .unwrap();
+        store
+            .write(|conn| {
+                conn.execute("UPDATE agents SET pane = ''", [])
+                    .map_err(db_error)
+            })
+            .unwrap();
+
+        let sent = send(&store, "still sent");
+
+        assert!(sent.recipient_seen());
+        assert_eq!(sent.recipient_address(), &None);
+    }
+
     /// A delivery carries when the recipient's session started, so mail
     /// sent before it reads as such and mail sent after does not; no start
     /// recorded marks nothing.
@@ -675,7 +926,7 @@ mod tests {
         let unmarked = store.waiting(&agent(RECIPIENT), None, 4).unwrap();
         assert_eq!(*unmarked.session_started(), None);
 
-        store.start_session(&agent(RECIPIENT), None).unwrap();
+        store.start_session(&agent(RECIPIENT), None, None).unwrap();
         send(&store, "for this one");
 
         let delivery = store.waiting(&agent(RECIPIENT), None, 4).unwrap();

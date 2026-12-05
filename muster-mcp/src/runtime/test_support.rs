@@ -12,7 +12,7 @@ use std::{
 use getset::{Getters, MutGetters};
 use muster_client::{fake_service::FakeService, recording_notifier::RecordingNotifier};
 use muster_domain::{
-    coordination::testing::FakeMailFlags,
+    coordination::testing::{FakeMailFlags, RecordingWaker},
     port::{StackEditLog, TerminalWorkspace},
     value::ProjectRoot,
 };
@@ -31,7 +31,7 @@ use crate::{
     caller::scope::Scope,
     process::definition::process_add_arg::ProcessAddArg,
     result::tool_failure::ToolFailure,
-    runtime::{ToolName, mcp_deps::McpDeps, server::MusterMcp},
+    runtime::{ToolName, mcp_deps::McpDeps, recorders::Recorders, server::MusterMcp},
 };
 
 /// The database file each test's store opens.
@@ -66,6 +66,9 @@ pub struct Fixture {
     server: MusterMcp,
     /// The binary the server reads at each open, which a test may change.
     binary: Arc<Mutex<PathBuf>>,
+    /// What the server's mail waker was asked to wake.
+    #[getset(get = "pub")]
+    waker: Arc<RecordingWaker>,
 }
 
 impl Fixture {
@@ -77,6 +80,14 @@ impl Fixture {
     /// Makes the server's next open read `binary`.
     pub fn use_binary(&self, binary: PathBuf) {
         *self.binary.lock().unwrap() = binary;
+    }
+
+    /// The recorders the fixture's servers write to.
+    fn recorders(&self) -> Recorders {
+        Recorders::builder()
+            .notifier(self.notifier.clone())
+            .waker(self.waker.clone())
+            .build()
     }
 
     /// The tool `name` as the server lists it, failing the test when it
@@ -109,28 +120,35 @@ pub fn fixture_with(
     fs::create_dir_all(folder.join("frontend")).unwrap();
     let root = ProjectRoot::try_new(fs::canonicalize(&folder).unwrap()).unwrap();
     let store = SqliteStore::open(&dir.path().join(DATABASE)).unwrap();
-    let notifier = Arc::new(RecordingNotifier::default());
     let binary_path = dir.path().join(BINARY);
     fs::write(&binary_path, "").unwrap();
     let binary = Arc::new(Mutex::new(binary_path));
-    let server = serving(&root, &store, &notifier, AGENT, service, workspace, &binary);
+    let recorders = Recorders::builder()
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .waker(Arc::new(RecordingWaker::default()))
+        .build();
+    let server = serving(
+        &root, &store, &recorders, AGENT, service, workspace, &binary,
+    );
     Fixture {
         _dir: dir,
         root,
         store,
-        notifier,
+        notifier: recorders.notifier().clone(),
         server,
         binary,
+        waker: recorders.waker().clone(),
     }
 }
 
-/// A second server in `fixture`'s folder and database, writing as `agent`,
-/// reaching no service and running in no terminal workspace.
+/// A second server in `fixture`'s folder and database, writing as `agent`
+/// to the fixture's recorders, reaching no service and running in no
+/// terminal workspace.
 pub fn server_as(fixture: &Fixture, agent: &str) -> MusterMcp {
     serving(
         &fixture.root,
         &fixture.store,
-        &fixture.notifier,
+        &fixture.recorders(),
         agent,
         FakeService::default(),
         None,
@@ -138,13 +156,13 @@ pub fn server_as(fixture: &Fixture, agent: &str) -> MusterMcp {
     )
 }
 
-/// A server started in `root` over `store`, telling `notifier` of its edits,
-/// writing as `agent`, driving `service`, running in `workspace` and
-/// reading its binary from `binary` at each open.
+/// A server started in `root` over `store`, telling `recorders` of its
+/// edits and wakes, writing as `agent`, driving `service`, running in
+/// `workspace` and reading its binary from `binary` at each open.
 fn serving(
     root: &ProjectRoot,
     store: &SqliteStore,
-    notifier: &Arc<RecordingNotifier>,
+    recorders: &Recorders,
     agent: &str,
     service: FakeService,
     workspace: Option<Arc<dyn TerminalWorkspace>>,
@@ -165,10 +183,11 @@ fn serving(
         .coordination(Arc::new(store.clone()))
         .mailbox(Arc::new(store.clone()))
         .mail_flags(Arc::new(FakeMailFlags::default()))
+        .mail_waker(recorders.waker().clone())
         .stacks(Arc::new(store.clone()))
         .settings(Arc::new(store.clone()))
         .edits(Arc::new(store.clone()))
-        .notifier(notifier.clone())
+        .notifier(recorders.notifier().clone())
         .terminal_workspace(workspace)
         .served(None)
         .binary(Arc::new(move || binary.lock().unwrap().clone()))

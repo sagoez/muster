@@ -1,7 +1,8 @@
 use muster_domain::{
     config::ConfigError,
-    coordination::{AgentId, Delivery, Outgoing, Sent},
-    port::{MailFlags, Mailbox},
+    coordination::{AgentId, Delivery, MailArrival, Outgoing, Sent, Woken},
+    port::{MailFlags, MailWaker, Mailbox},
+    terminal_workspace::PaneAddress,
     value::ProjectRoot,
 };
 use typed_builder::TypedBuilder;
@@ -23,12 +24,16 @@ impl MailRoom<'_> {
     /// Sends `message` and raises its recipient's flag only for one seen
     /// before, so sends to names no agent holds leave no file behind. A
     /// flag not raised leaves the message to the next session start or
-    /// turn's end, which read whatever the flag says. The flags of agents
-    /// the send's pruning forgot are lowered, so their files go with them.
+    /// turn's end, which read whatever the flag says. A send that claimed
+    /// the recipient's wake, which the mailbox grants one send per batch of
+    /// unread mail, has `waker` make the mail known; a wake that reached no
+    /// one, as for an agent mid-turn, gives the claim up for the next send.
+    /// The flags of agents the send's pruning forgot are lowered, so their
+    /// files go with them.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the message cannot be stored.
-    pub fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError> {
+    pub fn send(&self, message: &Outgoing, waker: &dyn MailWaker) -> Result<Sent, ConfigError> {
         let sent = self.mailbox.send(message)?;
         for agent in sent.forgotten() {
             self.flags.lower(agent);
@@ -36,11 +41,28 @@ impl MailRoom<'_> {
         if sent.recipient_seen() {
             self.flags.raise(message.recipient());
         }
+        if sent.claims_wake() {
+            self.wake(message.recipient(), &sent, waker);
+        }
         Ok(sent)
     }
 
-    /// Records that a new session of `agent` started, seen in `project`, so
-    /// the mail then waiting shows as sent before it.
+    /// Has `waker` make the mail `sent` to `recipient` known, giving its
+    /// claim back when the wake reached no one. A release that fails leaves
+    /// the claim to lapse.
+    fn wake(&self, recipient: &AgentId, sent: &Sent, waker: &dyn MailWaker) {
+        let arrival = MailArrival::builder()
+            .recipient(recipient.clone())
+            .address(sent.recipient_address().clone())
+            .build();
+        if waker.wake(&arrival) == Woken::Nobody {
+            let _ = self.mailbox.release_wake(recipient, sent.id());
+        }
+    }
+
+    /// Records that a new session of `agent` started, seen in `project`, in
+    /// the terminal workspace pane at `address` or outside one, so the mail
+    /// then waiting shows as sent before it and a send can wake it there.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the start cannot be recorded.
@@ -48,8 +70,9 @@ impl MailRoom<'_> {
         &self,
         agent: &AgentId,
         project: Option<&ProjectRoot>,
+        address: Option<&PaneAddress>,
     ) -> Result<(), ConfigError> {
-        self.mailbox.start_session(agent, project)
+        self.mailbox.start_session(agent, project, address)
     }
 
     /// At most `limit` of what waits for `recipient`, seen in `project`,
@@ -76,7 +99,8 @@ impl MailRoom<'_> {
     /// stays raised until the mark is written and nothing remains, so a hook
     /// cut short while marking leaves the mail announced, and a delivery of
     /// nothing marks nothing. Two hooks racing may show one message twice,
-    /// never not at all.
+    /// never not at all. The mailbox ends the batch's wake claim with the
+    /// mark, even when more remains, so the next send may wake the agent.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the mark cannot be written; the flag is
@@ -113,10 +137,10 @@ impl MailRoom<'_> {
 mod tests {
     use muster_domain::{
         coordination::{
-            Author, MessageBody,
-            testing::{FakeMailFlags, FakeMailbox},
+            Author, MessageBody, WAKE_CLAIM_LIFETIME,
+            testing::{FakeMailFlags, FakeMailbox, RecordingWaker},
         },
-        value::EpochSeconds,
+        value::{EpochSeconds, WorkspacePaneId},
     };
 
     use super::*;
@@ -154,8 +178,13 @@ mod tests {
         assert_eq!(bodies(&delivery), ["hi"]);
     }
 
-    /// Sends `text` to the recipient from the human.
+    /// Sends `text` to the recipient from the human, waking no one.
     fn send(room: &MailRoom<'_>, text: &str) {
+        send_waking(room, text, &RecordingWaker::default());
+    }
+
+    /// Sends `text` to the recipient from the human, through `waker`.
+    fn send_waking(room: &MailRoom<'_>, text: &str, waker: &RecordingWaker) {
         room.send(
             &Outgoing::builder()
                 .sender(Author::human())
@@ -163,8 +192,142 @@ mod tests {
                 .project(None)
                 .body(MessageBody::try_new(text).unwrap())
                 .build(),
+            waker,
         )
         .unwrap();
+    }
+
+    /// The arrival of mail for the recipient, in the pane at `address`.
+    fn arrival(address: Option<&PaneAddress>) -> MailArrival {
+        MailArrival::builder()
+            .recipient(recipient())
+            .address(address.cloned())
+            .build()
+    }
+
+    /// The pane the recipient's session runs in.
+    fn address() -> PaneAddress {
+        PaneAddress::builder()
+            .pane(WorkspacePaneId::try_new("w3:p1").unwrap())
+            .server("/run/herdr.sock".into())
+            .build()
+    }
+
+    /// A burst of mail wakes its agent once, in the pane its session started
+    /// in, so one prompt carries the whole batch.
+    #[test]
+    fn a_burst_of_mail_wakes_once() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        room.start_session(&recipient(), None, Some(&address()))
+            .unwrap();
+        let waker = RecordingWaker::default();
+
+        send_waking(&room, "first", &waker);
+        send_waking(&room, "second", &waker);
+
+        assert_eq!(waker.woken(), [arrival(Some(&address()))]);
+    }
+
+    /// A wake that reached no one, as for an agent mid-turn, leaves the next
+    /// send to try again.
+    #[test]
+    fn a_wake_that_reached_no_one_is_tried_again() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        let waker = RecordingWaker::default();
+        waker.reach(Woken::Nobody);
+
+        send_waking(&room, "first", &waker);
+        waker.reach(Woken::Agent);
+        send_waking(&room, "second", &waker);
+        send_waking(&room, "third", &waker);
+
+        assert_eq!(waker.woken(), [arrival(None), arrival(None)]);
+    }
+
+    /// Mail shown ends its batch's wake though more remains unread, so a
+    /// turn that ends before showing the rest leaves the next send to wake
+    /// the agent.
+    #[test]
+    fn mail_shown_in_part_lets_the_next_send_wake() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        let waker = RecordingWaker::default();
+        for text in ["one", "two", "three"] {
+            send_waking(&room, text, &waker);
+        }
+        let delivery = room
+            .collect(&recipient(), None, 2, MailCheck::Always)
+            .unwrap()
+            .unwrap();
+        room.acknowledge(&recipient(), &delivery).unwrap();
+
+        send_waking(&room, "four", &waker);
+
+        assert!(flags.is_raised(&recipient()));
+        assert_eq!(waker.woken(), [arrival(None), arrival(None)]);
+    }
+
+    /// A claim that stood past its lifetime, as one a killed sender left or
+    /// a notice the user missed, is taken by the next send.
+    #[test]
+    fn a_claim_past_its_lifetime_is_taken_over() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        let waker = RecordingWaker::default();
+        send_waking(&room, "first", &waker);
+
+        mailbox.set_clock(EpochSeconds::new(WAKE_CLAIM_LIFETIME.as_secs() - 1));
+        send_waking(&room, "within", &waker);
+        mailbox.set_clock(EpochSeconds::new(WAKE_CLAIM_LIFETIME.as_secs()));
+        send_waking(&room, "past", &waker);
+
+        assert_eq!(waker.woken(), [arrival(None), arrival(None)]);
+    }
+
+    /// A flag that cannot be raised still lets the send wake its agent,
+    /// whose hooks read the database whatever the flag says.
+    #[test]
+    fn a_flag_not_raised_still_wakes() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        let waker = RecordingWaker::default();
+        flags.refuse_raises();
+
+        send_waking(&room, "hi", &waker);
+
+        assert_eq!(waker.woken(), [arrival(None)]);
+    }
+
+    /// Mail sent after the recipient read what was waiting wakes it again.
+    #[test]
+    fn mail_after_a_read_wakes_again() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        let waker = RecordingWaker::default();
+        send_waking(&room, "first", &waker);
+        let delivery = room
+            .collect(&recipient(), None, 4, MailCheck::Always)
+            .unwrap()
+            .unwrap();
+        room.acknowledge(&recipient(), &delivery).unwrap();
+
+        send_waking(&room, "second", &waker);
+
+        assert_eq!(waker.woken(), [arrival(None), arrival(None)]);
+    }
+
+    /// A send to a name never seen wakes no one, since no agent holds it.
+    #[test]
+    fn a_send_to_a_name_never_seen_wakes_no_one() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = MailRoom::builder().mailbox(&mailbox).flags(&flags).build();
+        let waker = RecordingWaker::default();
+
+        send_waking(&room, "hi", &waker);
+
+        assert!(waker.woken().is_empty());
     }
 
     /// The bodies `delivery` carries.
@@ -184,7 +347,7 @@ mod tests {
         let room = room(&mailbox, &flags);
         send(&room, "for the last agent");
         mailbox.set_clock(EpochSeconds::new(60));
-        room.start_session(&recipient(), None).unwrap();
+        room.start_session(&recipient(), None, None).unwrap();
         send(&room, "for this one");
 
         let delivery = room

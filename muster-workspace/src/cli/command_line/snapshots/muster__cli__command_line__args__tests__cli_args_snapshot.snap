@@ -422,7 +422,7 @@ Print one setting's value
 Usage: muster config get [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  The setting [possible values: desktop-notifications, default-size, detach-key, log-max-size, scrollback, color-scheme, default-autostart, default-restart, default-stop-signal, default-stop-grace, mcp-stack-edits, idle-stop]
+  <KEY>  The setting [possible values: desktop-notifications, default-size, detach-key, log-max-size, scrollback, color-scheme, default-autostart, default-restart, default-stop-signal, default-stop-grace, mcp-stack-edits, idle-stop, mail-trust]
 
 Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
@@ -436,7 +436,7 @@ Change one setting
 Usage: muster config set [OPTIONS] <KEY> <VALUE>
 
 Arguments:
-  <KEY>    The setting [possible values: desktop-notifications, default-size, detach-key, log-max-size, scrollback, color-scheme, default-autostart, default-restart, default-stop-signal, default-stop-grace, mcp-stack-edits, idle-stop]
+  <KEY>    The setting [possible values: desktop-notifications, default-size, detach-key, log-max-size, scrollback, color-scheme, default-autostart, default-restart, default-stop-signal, default-stop-grace, mcp-stack-edits, idle-stop, mail-trust]
   <VALUE>  Its new value, in the form `muster config get` prints
 
 Options:

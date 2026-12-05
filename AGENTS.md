@@ -86,8 +86,8 @@ client; `muster-workspace` uses all twelve.
 | `muster-client` | the service client, process use cases, reports, views, `ClientError` | Shared by the drivers, which never import each other. |
 | `muster-mcp` | the MCP server | tokio, rmcp and schemars stay inside it. |
 | `muster-web` | `muster view`: the floor model, the live hub and its pollers, its HTTP server, gate and token, routes, the embedded page | httparse and the embedded front end stay inside it. |
-| `muster-herdr` | `HerdrWorkspace` | An outside system's adapter that knows only a domain port; stands alone. |
-| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, metrics, listening ports | It ships. |
+| `muster-herdr` | `HerdrWorkspace`, `HerdrMailWaker` | An outside system's adapter that knows only domain ports; stands alone. |
+| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, the mail notice, metrics, listening ports | It ships. |
 
 **Crate or module?** Default to a module. A new crate needs one of: its
 dependencies must stay out of the rest; it stands alone; it runs or ships on
@@ -220,14 +220,17 @@ What each part does:
   the `process_after` table of each process's start order and the
   `idle_stop_*` columns of `settings` and `projects`),
   `muster-terminal` (the VT emulator, keyboard tracker and log line
-  renderer), `muster-herdr` (the `TerminalWorkspace` port over the herdr
-  CLI, each call bounded and its child killed and reaped), and in
+  renderer), `muster-herdr` (the `TerminalWorkspace` and `MailWaker` ports
+  over the herdr CLI, each call bounded and its child killed and reaped),
+  and in
   `muster-workspace`: `exchange` (the export file), `detect` (stack
   detection for `muster init`), `agents` (`AgentMarkerFiles` behind
   `AgentMarkers`: one marker per running agent in `agents/` of the
   runtime folder; `MailFlagFiles` behind `MailFlags`: one flag per agent
   with mail in `mail/` of it, both folders checked owner-only through
-  `muster-os`'s `PrivateSubdir`), notifier, metrics, listening ports.
+  `muster-os`'s `PrivateSubdir`), notifier, the mail notice
+  (`DesktopMailNotice`, the `MailWaker` herdr falls back to), metrics,
+  listening ports.
 - **`muster-workspace/src/main.rs`** - the composition root. The only place
   that knows every concrete adapter; it constructs them, wires them to
   ports, and runs. It hands the CLI its ports through `CliPorts`, builds the
@@ -263,11 +266,11 @@ muster-domain/src/
   lib.rs, constants.rs   # the domain's modules; crate-wide named constants (app identity, ...)
   process/             # Process, ProcessState, ProcessIcon; policy/ (restart, stop), ready_check/ (readiness checks, log patterns)
   config/              # definition/ (Stack, ProcessSpec), edit/ (ProcessDraft, ProcessChange, StackEdit), import/, ports/, settings/ (setting keys), stored/
-  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags)
+  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags, RecordingWaker)
   occupancy/           # which shell is in which project: Occupancy; shells/ (ShellRecord), projects/
   pty/                 # SpawnRequest, PtySize, process output and exit outcomes
   terminal_workspace/  # SplitDirection, PaneFocus, PaneCommand, PaneRequest, OpenedPane, PaneLeft, WorkspaceProbe, WorkspaceError, ...: what a pane beside the caller needs
-  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace)
+  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker)
   text/                # ValueList, ListForm, Mark: values listed in a sentence, never joined by hand
   value/               # validated newtypes: naming/ (ProcessName, ...), definition/ (EnvName, ...), terminal/, log/, time/, ids/ (ProjectRoot, Pid, ...)
   project.rs, settings.rs, color_scheme.rs, notification.rs
@@ -277,7 +280,7 @@ muster-os/src/         # clock, sanitize; process/ (child groups, spawns, signal
 muster-terminal/src/   # parser/ (the bounded vte parser), emulation/ (the VT emulator), snapshot/, keys/ (keyboard tracker), log/ and drawing/ (log line renderer)
 muster-store/src/      # SqliteStore; its row modules in state/, coordination/ and history/
   migrations/          # the numbered schema migrations
-muster-herdr/src/      # TerminalWorkspace via the herdr CLI; the code that runs the herdr binary
+muster-herdr/src/      # TerminalWorkspace and MailWaker via the herdr CLI; the code that runs the herdr binary
 muster-protocol/src/
   wire/                # the DTOs domain values travel as: encoding/ (WireForm, the serde with-modules), coordination/ (the export file's entries), process/, project/, shell/
   ipc.rs               # framed requests over Unix sockets
@@ -313,7 +316,7 @@ muster-workspace/
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
     agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail
     detect/            # stack detection for `muster init`
-    listening.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs, sleeper.rs (cfg(test): the child every process test watches)
+    listening.rs, mail_notice.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs, sleeper.rs (cfg(test): the child every process test watches)
   tests/
     exec/              # one integration test crate running the built binary
       main.rs          # declares the suites and their fixtures

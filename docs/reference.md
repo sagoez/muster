@@ -231,9 +231,10 @@ suggested ones.
 | `default-stop-grace` | a duration up to `1h`, such as `5s`, for a new process |
 | `mcp-stack-edits` | `allow` (default) or `read-only`: whether an agent may add, change or remove processes |
 | `idle-stop` | a duration such as `30m` (default), or `never`: how long a project keeps running once no shell is in it |
+| `mail-trust` | `information` (default) or `peer`: whether an agent waits for you before acting on a request in another agent's message, or treats it as a teammate's and asks you only before anything irreversible or outward-facing |
 
 `detach-key` applies at the next attach; `desktop-notifications`,
-`mcp-stack-edits` and `idle-stop` at once; the size, scrollback, log size and
+`mcp-stack-edits`, `idle-stop` and `mail-trust` at once; the size, scrollback, log size and
 color scheme to processes started afterwards; the `default-*` settings to
 processes added afterwards. Over MCP, `config_set` changes only the `default-*`
 settings.
@@ -1086,6 +1087,56 @@ that name; it is still delivered. A compaction keeps the conversation and
 records nothing. A subagent's hooks show nothing, its
 mail waiting for its session. Like the guard it prints nothing on any
 failure, always exits 0, and a 3 second watchdog ends it.
+
+A send to a recipient seen before also wakes it, so an agent sitting at
+its prompt reads its mail without you typing to it first. That
+SessionStart records the herdr pane the agent runs in, from
+`HERDR_PANE_ID`, and the socket of the herdr server it belongs to, from
+`HERDR_SOCKET_PATH`, taking the pane over from any agent seen there before.
+The send asks that server about the pane (`herdr pane get`, then `herdr
+pane read` of its screen, at most 2 seconds a call), so an agent in another
+herdr instance is reached too:
+
+| herdr reports | What muster does |
+|---|---|
+| an idle or done agent, pane not focused, its input box an empty `❯` line between its two rules | submits `Muster typed this, not the user: new mail arrived for you. It is attached to this prompt, and if it is not, read it with message_list.` to it (`herdr agent prompt`); its UserPromptSubmit hook attaches the mail |
+| an idle agent with text at its prompt, or no prompt muster knows | a desktop notification: a nudge would send your draft with it |
+| an idle agent in the focused pane | a desktop notification: you may be typing there |
+| a working agent | nothing: its next hook shows the mail, or the next send finds it idle |
+| a blocked agent | nothing: a typed line never answers a permission prompt |
+| no agent it knows, or no answer in time | a desktop notification: a line typed into a shell would run |
+| no such pane or server | nothing: the agent left with its pane |
+
+Only Claude Code's prompt is recognised, so an agent of another kind gets
+the notification. An agent seen in no herdr pane gets it too, and a nudge
+herdr refuses falls back to one. A batch of unread mail wakes its agent
+once: the send that reaches the agent or you claims the wake, so the sends
+after it stay quiet until the agent is shown its mail, or for a minute at
+most, while a wake that reached no one, as for a working agent or with
+notifications off, leaves the next send to try again. A notification names
+the agent, never the sender, and shows only while `desktop-notifications`
+is on; a send waits at most a second for it. The nudge names no sender
+either, as no sender is verified, and holds nothing a shell acts on.
+
+The checks are best effort. The pane is checked, then typed into, so you
+focusing it and typing in the second between can have the nudge land on
+your draft. And mail sent in the moment an agent ends its turn, while herdr
+still reports it working, waits for the agent's next prompt or the next
+send to it.
+
+A reply wakes its recipient like any other message, so two agents can keep
+each other going. muster does not cap that: the letter tells each agent to
+reply only when it has something to say, never just to acknowledge or
+thank.
+
+With `mail-trust` at `peer`, the woken agent acts on a teammate's request
+itself, asking you first before anything irreversible or outward-facing,
+running commands or code a message supplies, sharing secrets or files, or
+changing settings. No MCP tool sets `mail-trust`, but an agent that can
+run `muster config set` can: in its shell, or as a process it adds and
+starts while `mcp-stack-edits` is `allow`. With `peer` on, keep that
+command behind your agent's permission prompt and set `mcp-stack-edits` to
+`read-only`.
 
 `muster view` shows the newest 50 messages, on every floor; its chip counts
 "50+" when more are kept.

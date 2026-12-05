@@ -4,7 +4,8 @@ use muster_client::{OpenedState, ServiceAccess};
 use muster_domain::{
     config::ConfigError,
     port::{
-        AgentMarkers, LocalState, MailFlags, ShellRegistry, StateChangeNotifier, TerminalWorkspace,
+        AgentMarkers, LocalState, MailFlags, MailWaker, SettingsReader, ShellRegistry,
+        StateChangeNotifier, TerminalWorkspace,
     },
     value::{Pid, ProjectRoot},
 };
@@ -58,6 +59,10 @@ pub trait CliPorts: Sync {
 
     /// The flags telling an agent's hooks that mail waits for it.
     fn mail_flags(&self) -> Arc<dyn MailFlags>;
+
+    /// What wakes an agent mail was sent to, telling the user instead when
+    /// it cannot and `settings` allow desktop notifications.
+    fn mail_waker(&self, settings: Arc<dyn SettingsReader + Send + Sync>) -> Arc<dyn MailWaker>;
 
     /// The hooked shell this process runs straight from: the shell its hook
     /// exported, when that is this process's direct parent and works in

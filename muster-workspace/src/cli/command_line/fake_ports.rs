@@ -10,9 +10,10 @@ use muster_client::{
 };
 use muster_domain::{
     config::ConfigError,
-    coordination::testing::FakeMailFlags,
+    coordination::testing::{FakeMailFlags, RecordingWaker},
     port::{
-        AgentMarkers, LocalState, MailFlags, ShellRegistry, StateChangeNotifier, TerminalWorkspace,
+        AgentMarkers, LocalState, MailFlags, MailWaker, SettingsReader, ShellRegistry,
+        StateChangeNotifier, TerminalWorkspace,
     },
     value::{Pid, ProjectRoot},
 };
@@ -52,6 +53,8 @@ pub(crate) struct FakePorts {
     markers: ScratchMarkers,
     /// The mail flags, in memory.
     mail_flags: Arc<FakeMailFlags>,
+    /// What every mail waker these ports hand out records its wakes in.
+    waker: Arc<RecordingWaker>,
     /// The effective user the ports run as.
     user: u32,
     /// The terminal workspace the ports run in, if any.
@@ -80,6 +83,7 @@ impl FakePorts {
             state_home,
             markers: ScratchMarkers::new(),
             mail_flags: Arc::new(FakeMailFlags::default()),
+            waker: Arc::new(RecordingWaker::default()),
             user: geteuid().as_raw(),
             workspace: None,
             hooked: None,
@@ -130,6 +134,11 @@ impl FakePorts {
         &self.notifier
     }
 
+    /// The wakes of every mail waker these ports handed out, oldest first.
+    pub(crate) fn waker(&self) -> &RecordingWaker {
+        &self.waker
+    }
+
     /// The database every command of these ports reads and writes.
     pub(crate) fn store(&self) -> &SqliteStore {
         &self.store
@@ -168,6 +177,10 @@ impl CliPorts for FakePorts {
 
     fn mail_flags(&self) -> Arc<dyn MailFlags> {
         self.mail_flags.clone()
+    }
+
+    fn mail_waker(&self, _settings: Arc<dyn SettingsReader + Send + Sync>) -> Arc<dyn MailWaker> {
+        self.waker.clone()
     }
 
     fn hooked_shell_in(&self, root: &ProjectRoot) -> Option<Pid> {

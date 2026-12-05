@@ -6,7 +6,7 @@ use std::{ffi::OsString, fmt::Display};
 use strum::{AsRefStr, EnumIter, EnumMessage};
 
 /// herdr's command group for panes.
-const PANE_GROUP: &str = "pane";
+pub(crate) const PANE_GROUP: &str = "pane";
 
 /// A `herdr pane` subcommand. Its message is what the call is called in an
 /// error, before the pane it acts on.
@@ -31,6 +31,9 @@ pub(crate) enum PaneVerb {
     /// Focuses the pane on one side of another.
     #[strum(message = "focus the new pane beside pane")]
     Focus,
+    /// Reads what a pane's screen shows.
+    #[strum(message = "read the screen of pane")]
+    Read,
 }
 
 impl PaneVerb {
@@ -68,6 +71,7 @@ mod tests {
             ("close", "close pane w1:p1"),
             ("get", "describe pane w1:p1"),
             ("focus", "focus the new pane beside pane w1:p1"),
+            ("read", "read the screen of pane w1:p1"),
         ];
         assert_eq!(calls.len(), expected.len());
         for ((args, action), (verb, words)) in calls.iter().zip(expected) {

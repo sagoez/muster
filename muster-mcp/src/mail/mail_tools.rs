@@ -63,8 +63,9 @@ impl MusterMcp {
     #[tool(
         description = "Send another agent a message, which muster's plugin hooks show it on its \
             next tool call, prompt or stop; it is not interrupted mid-call, and an agent without \
-            those hooks only reads it with message_list. Takes to, the agent's name as \
-            message_agents lists it, and body, at most <message-body-max-bytes> bytes. Messages \
+            those hooks only reads it with message_list. An agent idle at an empty prompt in a \
+            herdr pane is prompted to read it; one that cannot be prompted may get the user a \
+            desktop notice instead. Takes to, the agent's name as message_agents lists it, and body, at most <message-body-max-bytes> bytes. Messages \
             reach agents of any project on this machine and are kept for \
             <message-retention-days> days. A send to an agent with <mail-waiting-max> messages \
             it has not read is refused until it reads some. Returns {sent_to, seen}, with you (the label your \
@@ -87,7 +88,9 @@ impl MusterMcp {
                     .project(home(deps))
                     .body(body)
                     .build();
-                let sent = deps.mail_room().send(&message)?;
+                let sent = deps
+                    .mail_room()
+                    .send(&message, deps.mail_waker().as_ref())?;
                 Ok(MessageSent::of(message.recipient(), &sent))
             })
             .await?;
@@ -148,7 +151,10 @@ impl MusterMcp {
 
 #[cfg(test)]
 mod tests {
-    use muster_domain::coordination::MESSAGE_BODY_MAX_BYTES;
+    use muster_domain::{
+        coordination::{MESSAGE_BODY_MAX_BYTES, MailArrival},
+        port::Mailbox,
+    };
     use rmcp::model::CallToolResult;
 
     use super::*;
@@ -172,6 +178,23 @@ mod tests {
                     .build(),
             )),
         )
+    }
+
+    /// A burst of sends to an agent seen before wakes it once; a send to a
+    /// name never seen wakes no one.
+    #[test]
+    fn a_burst_wakes_a_seen_agent_once() {
+        let fixture = fixture();
+        register(&fixture);
+        let bob = AgentId::exactly(RECIPIENT).unwrap();
+
+        content(send(fixture.server(), SENDER, "hello"));
+        fixture.store().waiting(&bob, None, 0).unwrap();
+        content(send(fixture.server(), RECIPIENT, "the api is up"));
+        content(send(fixture.server(), RECIPIENT, "and tested"));
+
+        let woken = MailArrival::builder().recipient(bob).address(None).build();
+        assert_eq!(fixture.waker().woken(), [woken]);
     }
 
     /// A message one agent sends lists for its recipient, from its sender's

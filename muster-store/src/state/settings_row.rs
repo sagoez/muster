@@ -39,6 +39,8 @@ pub(super) struct SettingsRow {
     idle_stop_kind: String,
     /// The idle stop's delay, in milliseconds.
     idle_stop_ms: Option<i64>,
+    /// How agents treat requests in mail from other agents.
+    mail_trust: String,
 }
 
 impl RowSource<SettingsColumn> for SettingsRow {
@@ -58,6 +60,7 @@ impl RowSource<SettingsColumn> for SettingsRow {
             SettingsColumn::McpStackEdits => self.mcp_stack_edits.clone().into(),
             SettingsColumn::IdleStopKind => self.idle_stop_kind.clone().into(),
             SettingsColumn::IdleStopMs => self.idle_stop_ms.into(),
+            SettingsColumn::MailTrust => self.mail_trust.clone().into(),
         }
     }
 }

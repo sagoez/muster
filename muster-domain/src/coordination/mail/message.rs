@@ -18,6 +18,11 @@ pub const MESSAGES_KEPT_MAX: usize = 10_000;
 /// sending in a loop cannot bury another's inbox; a send past it is refused
 /// until the recipient reads some.
 pub const MAIL_WAITING_MAX: usize = 200;
+/// How long a send's claim on waking its recipient stands before a later
+/// send may take it over: a batch of unread mail wakes its agent at most
+/// this often, and a claim its sender never gave up, as one killed
+/// mid-wake, silences the mail no longer.
+pub const WAKE_CLAIM_LIFETIME: Duration = Duration::from_secs(60);
 
 /// One message an agent or the human sent an agent, as kept until it ages
 /// out. Its position orders every message on the machine, so a recipient's

@@ -13,6 +13,7 @@ pub mod detect;
 pub mod error;
 pub mod exchange;
 pub mod listening;
+pub mod mail_notice;
 pub mod manifest_files;
 pub mod metrics;
 pub mod notifier;

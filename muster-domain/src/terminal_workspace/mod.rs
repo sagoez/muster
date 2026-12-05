@@ -2,6 +2,7 @@
 //! the caller's: what is asked of it and what it answers.
 
 mod opened_pane;
+mod pane_address;
 mod pane_command;
 mod pane_focus;
 mod pane_left;
@@ -11,6 +12,7 @@ mod workspace_error;
 mod workspace_probe;
 
 pub use opened_pane::*;
+pub use pane_address::*;
 pub use pane_command::*;
 pub use pane_focus::*;
 pub use pane_left::*;

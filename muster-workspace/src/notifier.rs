@@ -60,13 +60,16 @@ fn os_notification(notification: &Notification) -> OsNotification {
         .title()
         .clone()
         .unwrap_or_else(|| notification.source().as_ref().to_string());
-    let body = notification
-        .body()
-        .as_deref()
-        .map(notification_body)
-        .unwrap_or_default();
+    desktop_notification(&summary, notification.body().as_deref().unwrap_or_default())
+}
+
+/// One OS notification from muster: `summary` over the plain-text `body`.
+pub(crate) fn desktop_notification(summary: &str, body: &str) -> OsNotification {
     let mut output = OsNotification::new();
-    output.appname(APP_NAME).summary(&summary).body(&body);
+    output
+        .appname(APP_NAME)
+        .summary(summary)
+        .body(&notification_body(body));
     output
 }
 

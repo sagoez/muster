@@ -9,7 +9,7 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, bounded};
-use muster_domain::value::Pid;
+use muster_domain::{terminal_workspace::HERDR_SOCKET_ENV, value::Pid};
 use muster_os::{
     bounded_read::read_capped, child_group::ChildGroup, signal_hold::catch_ending_signals,
     signal_target::SignalTarget,
@@ -29,9 +29,11 @@ const READER_LOST: &str = "the reader of herdr's output stopped";
 /// Why a started herdr was stopped before it was asked anything.
 const UNTRACKED: &str = "muster is exiting or already waits on too many herdr calls";
 
-/// Runs `program` with `args` and returns what it printed on stdout once it
-/// exits 0, all within `timeout`. The child leads a process group of its
-/// own, which muster tracks while it waits: past `timeout` the whole group
+/// Runs `program` with `args` against the herdr server whose socket is
+/// `server`, or else the one its environment names, and returns what it
+/// printed on stdout once it exits 0, all within `timeout`. The child leads
+/// a process group of its own, which muster tracks while it waits: past
+/// `timeout` the whole group
 /// is killed and the child reaped before this returns, so a hung herdr costs
 /// at most `timeout` and leaves nothing behind, and an ending signal or a
 /// closed MCP client kills the group as muster exits.
@@ -43,6 +45,7 @@ const UNTRACKED: &str = "muster is exiting or already waits on too many herdr ca
 pub(super) fn call(
     program: &Path,
     args: &[OsString],
+    server: Option<&Path>,
     timeout: Duration,
 ) -> Result<String, HerdrFailure> {
     let deadline = Instant::now() + timeout;
@@ -53,7 +56,11 @@ pub(super) fn call(
     // Without the handlers the group is still killed at the timeout and when
     // an MCP client closes; only a signal would leave it behind.
     let _ = catch_ending_signals();
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    if let Some(server) = server {
+        command.env(HERDR_SOCKET_ENV, server);
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

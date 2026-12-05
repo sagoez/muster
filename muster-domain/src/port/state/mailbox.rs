@@ -3,6 +3,7 @@ use crate::{
     coordination::{
         AgentId, Delivery, EntryPage, EntryPosition, Message, Outgoing, SeenAgent, Sent,
     },
+    terminal_workspace::PaneAddress,
     value::{EpochSeconds, ProjectRoot},
 };
 
@@ -11,15 +12,31 @@ use crate::{
 /// that is not registered is kept as none.
 pub trait Mailbox {
     /// Stores `message`, stamping the time, and drops every message past
-    /// its retention.
+    /// its retention. In the same step it claims the wake of a seen
+    /// recipient's unread mail for this message, unless a claim younger
+    /// than [`WAKE_CLAIM_LIFETIME`] stands, so of sends at once only one
+    /// claims and a batch of unread mail wakes its agent once.
+    ///
+    /// [`WAKE_CLAIM_LIFETIME`]: crate::coordination::WAKE_CLAIM_LIFETIME
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.
     fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError>;
 
+    /// Gives up the wake of `recipient`'s mail that the message at `claim`
+    /// took, as a wake that reached no one does, so the next send tries
+    /// again; a claim taken over or ended since is left alone.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be written.
+    fn release_wake(&self, recipient: &AgentId, claim: EntryPosition) -> Result<(), ConfigError>;
+
     /// Records that a new session of `agent` started now, seen in
-    /// `project`: a name such as a herdr pane's is reused by the next agent
-    /// there, so a delivery marks the mail sent before this.
+    /// `project`, in the terminal workspace pane at `address` or outside
+    /// one: a name such as a herdr pane's is reused by the next agent there,
+    /// so a delivery marks the mail sent before this, and a send learns
+    /// where to wake it. The pane is forgotten for any other agent, as this
+    /// session now holds it.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be written.
@@ -27,6 +44,7 @@ pub trait Mailbox {
         &self,
         agent: &AgentId,
         project: Option<&ProjectRoot>,
+        address: Option<&PaneAddress>,
     ) -> Result<(), ConfigError>;
 
     /// At most `limit` of the messages `recipient` was not yet delivered,
@@ -44,8 +62,10 @@ pub trait Mailbox {
     ) -> Result<Delivery, ConfigError>;
 
     /// Marks what `recipient` was shown delivered through `through`, never
-    /// moving its mark back, and says whether undelivered mail remains past
-    /// it; `through` none marks nothing.
+    /// moving its mark back, and ends a wake claim taken by mail through
+    /// it, as mail shown did the claim's work even when more remains; says
+    /// whether undelivered mail remains past it. `through` none marks and
+    /// ends nothing.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.

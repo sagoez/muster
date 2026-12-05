@@ -5,6 +5,7 @@ use muster::{
     cli::{self, CliPorts, EndingSignal, McpLaunch, ViewLaunch, ViewStarted},
     error::MusterError,
     listening::OsListeningPorts,
+    mail_notice::DesktopMailNotice,
     manifest_files::ManifestFiles,
     metrics::SysinfoMetrics,
     notifier::DesktopNotifier,
@@ -15,12 +16,12 @@ use muster_client::{OpenedState, RunningServiceNotifier, ServiceAccess, UserServ
 use muster_domain::{
     config::ConfigError,
     port::{
-        AgentMarkers, LocalState, MailFlags, Notifier, PortOccupants, ShellRegistry,
-        StateChangeNotifier, TerminalWorkspace,
+        AgentMarkers, LocalState, MailFlags, MailWaker, Notifier, PortOccupants, SettingsReader,
+        ShellRegistry, StateChangeNotifier, TerminalWorkspace,
     },
     value::{Pid, ProjectRoot},
 };
-use muster_herdr::HerdrWorkspace;
+use muster_herdr::{HerdrMailWaker, HerdrWorkspace};
 use muster_holder::{ExecHolderLauncher, pty::PortablePtyRunner, run_holder};
 use muster_mcp::{McpDeps, Scope, ServedAgent, connection_config, run_stdio};
 use muster_os::{
@@ -115,6 +116,10 @@ impl CliPorts for LocalPorts {
         mail_flags()
     }
 
+    fn mail_waker(&self, settings: Arc<dyn SettingsReader + Send + Sync>) -> Arc<dyn MailWaker> {
+        Arc::new(mail_waker(settings))
+    }
+
     fn hooked_shell_in(&self, root: &ProjectRoot) -> Option<Pid> {
         cli::hooked_shell_in(root)
     }
@@ -186,6 +191,7 @@ fn serve_mcp(launch: McpLaunch) -> Result<(), MusterError> {
         .coordination(Arc::new(store.clone()))
         .mailbox(Arc::new(store.clone()))
         .mail_flags(mail_flags())
+        .mail_waker(Arc::new(mail_waker(Arc::new(store.clone()))))
         .stacks(Arc::new(store.clone()))
         .settings(Arc::new(store.clone()))
         .edits(Arc::new(store))
@@ -218,6 +224,16 @@ fn agent_markers() -> Arc<dyn AgentMarkers> {
 /// server and the recipient's hooks both find.
 fn mail_flags() -> Arc<dyn MailFlags> {
     Arc::new(MailFlagFiles::under(&socket_dir()))
+}
+
+/// What wakes an agent mail was sent to: a nudge submitted to its herdr
+/// pane when it waits idle there, else a desktop notice while `settings`
+/// allow.
+fn mail_waker(settings: Arc<dyn SettingsReader + Send + Sync>) -> HerdrMailWaker {
+    HerdrMailWaker::from_env(
+        |name| env::var_os(name),
+        Arc::new(DesktopMailNotice::new(settings)),
+    )
 }
 
 /// What the database at `database` holds, opened read-only, creating and

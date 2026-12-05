@@ -9,6 +9,8 @@ pub(crate) mod mcp_deps;
 mod mcp_error;
 mod placeholder;
 pub(crate) mod progress;
+#[cfg(test)]
+pub(crate) mod recorders;
 pub(crate) mod server;
 mod stdio_runtime;
 #[cfg(test)]

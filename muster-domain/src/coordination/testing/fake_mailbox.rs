@@ -11,8 +11,10 @@ use crate::{
     config::ConfigError,
     coordination::{
         AgentId, Delivery, EntryPage, EntryPosition, Message, Outgoing, SeenAgent, Sent,
+        WAKE_CLAIM_LIFETIME,
     },
     port::Mailbox,
+    terminal_workspace::PaneAddress,
     value::{EpochSeconds, ProjectRoot},
 };
 
@@ -33,6 +35,10 @@ pub struct FakeMailbox {
     forgetting: Mutex<Vec<AgentId>>,
     /// When each agent's session started, as the fake's clock reads it.
     sessions: Mutex<HashMap<AgentId, EpochSeconds>>,
+    /// Where each agent's session started, for those in a pane.
+    panes: Mutex<HashMap<AgentId, PaneAddress>>,
+    /// Each agent's standing wake claim: the message that took it and when.
+    wake_claims: Mutex<HashMap<AgentId, (EntryPosition, EpochSeconds)>>,
     /// The time the fake reads, the epoch until moved.
     clock: AtomicU64,
 }
@@ -82,6 +88,21 @@ impl FakeMailbox {
             .collect()
     }
 
+    /// Claims `recipient`'s wake for the message at `id` unless a claim
+    /// younger than [`WAKE_CLAIM_LIFETIME`] stands; one stamped after now,
+    /// as a clock set back leaves, counts as lapsed. Returns whether it did.
+    fn claim_wake(&self, recipient: &AgentId, id: EntryPosition) -> bool {
+        let now = self.now();
+        let mut claims = lock(&self.wake_claims);
+        let standing = claims.get(recipient).is_some_and(|(_, at)| {
+            *at <= now && now.into_inner() - at.into_inner() < WAKE_CLAIM_LIFETIME.as_secs()
+        });
+        if !standing {
+            claims.insert(recipient.clone(), (id, now));
+        }
+        !standing
+    }
+
     /// The position `at`, counted from one, zero standing before every
     /// message.
     fn position(at: usize) -> EntryPosition {
@@ -104,23 +125,43 @@ impl Mailbox for FakeMailbox {
                 .sent_at(self.now())
                 .build(),
         );
+        drop(messages);
+        let recipient_seen = lock(&self.delivered).contains_key(message.recipient());
         Ok(Sent::builder()
             .id(id)
-            .recipient_seen(lock(&self.delivered).contains_key(message.recipient()))
+            .recipient_seen(recipient_seen)
+            .recipient_address(lock(&self.panes).get(message.recipient()).cloned())
+            .claims_wake(recipient_seen && self.claim_wake(message.recipient(), id))
             .forgotten(lock(&self.forgetting).drain(..).collect())
             .build())
+    }
+
+    fn release_wake(&self, recipient: &AgentId, claim: EntryPosition) -> Result<(), ConfigError> {
+        self.refusal()?;
+        let mut claims = lock(&self.wake_claims);
+        if claims.get(recipient).is_some_and(|(id, _)| *id == claim) {
+            claims.remove(recipient);
+        }
+        Ok(())
     }
 
     fn start_session(
         &self,
         agent: &AgentId,
         _project: Option<&ProjectRoot>,
+        address: Option<&PaneAddress>,
     ) -> Result<(), ConfigError> {
         self.refusal()?;
         lock(&self.delivered)
             .entry(agent.clone())
             .or_insert_with(|| Self::position(0));
         lock(&self.sessions).insert(agent.clone(), self.now());
+        let mut panes = lock(&self.panes);
+        panes.retain(|_, held| Some(&*held) != address);
+        match address {
+            Some(address) => panes.insert(agent.clone(), address.clone()),
+            None => panes.remove(agent),
+        };
         Ok(())
     }
 
@@ -156,6 +197,13 @@ impl Mailbox for FakeMailbox {
                 .entry(recipient.clone())
                 .or_insert_with(|| Self::position(0));
             *mark = (*mark).max(through);
+            let mut claims = lock(&self.wake_claims);
+            if claims
+                .get(recipient)
+                .is_some_and(|(claim, _)| *claim <= through)
+            {
+                claims.remove(recipient);
+            }
         }
         Ok(!self.undelivered(recipient).is_empty())
     }

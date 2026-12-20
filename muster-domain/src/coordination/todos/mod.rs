@@ -1,7 +1,9 @@
 //! Todos: their titles, status, dependencies and changes.
 
+mod due_notice;
 mod new_todo_title;
 mod new_todo_title_error;
+mod notice_reason;
 mod todo;
 mod todo_change;
 mod todo_deps;
@@ -13,8 +15,10 @@ mod todo_wait;
 mod todo_waits;
 mod written;
 
+pub use due_notice::*;
 pub use new_todo_title::*;
 pub use new_todo_title_error::*;
+pub use notice_reason::*;
 pub use todo::*;
 pub use todo_change::*;
 pub use todo_deps::*;

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use getset::CopyGetters;
 use muster_domain::{
     config::ConfigError,
     coordination::{
@@ -75,11 +76,11 @@ const ANY_UNDELIVERED: &str = "\
 SELECT EXISTS (SELECT 1 FROM messages m WHERE m.recipient = :recipient \
   AND m.sent_at >= :kept_since \
   AND m.id > coalesce((SELECT delivered_up_to FROM agents WHERE name = :recipient), 0))";
-/// How many messages to `:recipient` sent at or after `:kept_since` lie past
-/// how far it was delivered, counting at most `:cap`.
+/// How many messages of kind `:mail` to `:recipient` sent at or after
+/// `:kept_since` lie past how far it was delivered, counting at most `:cap`.
 const COUNT_UNDELIVERED: &str = "\
 SELECT count(*) FROM (SELECT 1 FROM messages m WHERE m.recipient = :recipient \
-  AND m.sent_at >= :kept_since \
+  AND m.kind = :mail AND m.sent_at >= :kept_since \
   AND m.id > coalesce((SELECT delivered_up_to FROM agents WHERE name = :recipient), 0) \
   LIMIT :cap)";
 /// Records `:name` as seen at `:now` in `:project`, keeping the project it
@@ -387,6 +388,7 @@ fn ensure_room(
                 ":recipient": recipient.as_ref(),
                 ":kept_since": kept_since(now),
                 ":cap": count_param(MAIL_WAITING_MAX),
+                ":mail": MessageKind::Mail.to_string(),
             },
             |row| row.get(0),
         )
@@ -406,7 +408,8 @@ pub(crate) fn bare_sender(sender: &Author) -> Author {
 }
 
 /// One message as [`store_message`] writes it.
-#[derive(TypedBuilder)]
+#[derive(Clone, Copy, CopyGetters, TypedBuilder)]
+#[getset(get_copy = "pub(crate)")]
 pub(crate) struct MessageRow<'a> {
     /// Who sends it, as [`bare_sender`] stores it.
     sender: &'a Author,
@@ -437,22 +440,22 @@ pub(crate) fn store_message(
         .query_row(
             INSERT_MESSAGE,
             named_params! {
-                ":sender": row.sender.label(),
-                ":recipient": row.recipient.as_ref(),
-                ":project": row.project_id,
-                ":body": row.body,
-                ":kind": row.kind.to_string(),
-                ":now": epoch_param(row.now),
+                ":sender": row.sender().label(),
+                ":recipient": row.recipient().as_ref(),
+                ":project": row.project_id(),
+                ":body": row.body(),
+                ":kind": row.kind().to_string(),
+                ":now": epoch_param(row.now()),
             },
             |row| row.get(0),
         )
         .map_err(db_error)?;
-    let seen = seen_address(conn, row.recipient)?;
+    let seen = seen_address(conn, row.recipient())?;
     Ok(Sent::builder()
         .id(message_id(id)?)
         .recipient_seen(seen.is_some())
         .recipient_address(seen.flatten())
-        .claims_wake(claim_wake(conn, row.recipient, id, row.now)?)
+        .claims_wake(claim_wake(conn, row.recipient(), id, row.now())?)
         .forgotten(forgotten)
         .build())
 }

@@ -390,14 +390,12 @@ impl MusterMcp {
             .force(arg.force().unwrap_or(false))
             .build();
         let me = self.identity.author();
-        let updated = self
+        let written = self
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let store = deps.coordination().as_ref();
                 let written = store.update_todo(project.root(), &me, &id, &change)?;
-                deps.mail_room()
-                    .announce(written.notices(), deps.mail_waker().as_ref());
-                match written.outcome().clone() {
+                Ok(written.map(|outcome| match outcome {
                     TodoUpdate::Updated(todo) => Ok(todo),
                     TodoUpdate::HeldBy { owner, expires_in } => Err(ToolError::HeldByOther {
                         id: id.to_string(),
@@ -405,16 +403,19 @@ impl MusterMcp {
                         expires_in_s: expires_in.as_secs(),
                     }),
                     TodoUpdate::Missing => Err(unknown_todo(store, project.root(), &id)),
-                }
+                }))
             })
             .await?;
+        self.announce(written.notices().clone());
+        let updated = written.into_outcome()?;
         structured(&self.introduced(TodoView::at(&updated, epoch_now())), false)
     }
 
     /// Waits on a todo until it can be claimed.
     #[tool(
         description = "Ask muster to message you when a todo you cannot start yet becomes \
-            claimable: its dependencies done and no one holding it. Takes id, and cancel=true to \
+            claimable: its dependencies done and no one holding it, as the todo change that makes it \
+            so finds it (a lease that runs out is told at the next todo change). Takes id, and cancel=true to \
             stop waiting. Returns {waiting, ready, todo}; ready is true when it is claimable now, \
             and then nothing is stored. The message arrives once, like mail, and wakes you; it \
             does not claim the todo, so claim it with todo_claim, as another waiter may take it \
@@ -429,21 +430,22 @@ impl MusterMcp {
             WaitAction::Register
         };
         let me = self.identity.agent_id();
-        let wait = self
+        let view = self
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let store = deps.coordination().as_ref();
+                let now = epoch_now();
                 match store.wait_for_todo(project.root(), &me, &id, action)? {
                     TodoWait::Missing => Err(unknown_todo(store, project.root(), &id)),
-                    TodoWait::Done(_) => Err(ToolError::TodoDone(id.to_string())),
+                    TodoWait::Done => Err(ToolError::TodoDone(id.to_string())),
                     TodoWait::Full => Err(ToolError::TooManyWaits(TODO_WAITS_MAX)),
-                    wait @ (TodoWait::Waiting(_)
-                    | TodoWait::Ready(_)
-                    | TodoWait::Cancelled { .. }) => Ok(wait),
+                    TodoWait::Waiting(todo) => Ok(WaitView::now_waiting(&todo, now)),
+                    TodoWait::Ready(todo) => Ok(WaitView::now_ready(&todo, now)),
+                    TodoWait::Cancelled { .. } => Ok(WaitView::cancelled()),
                 }
             })
             .await?;
-        structured(&self.introduced(WaitView::of(&wait, epoch_now())), false)
+        structured(&self.introduced(view), false)
     }
 
     /// Deletes a todo.
@@ -455,17 +457,16 @@ impl MusterMcp {
     pub(super) async fn todo_delete(&self, Parameters(arg): Parameters<TodoIdArg>) -> ToolResult {
         let id = todo_id(arg.id())?;
         let me = self.identity.author();
-        let deleted = {
+        let written = {
             let id = id.clone();
             self.blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
-                let written = deps.coordination().delete_todo(project.root(), &me, &id)?;
-                deps.mail_room()
-                    .announce(written.notices(), deps.mail_waker().as_ref());
-                Ok(*written.outcome())
+                Ok(deps.coordination().delete_todo(project.root(), &me, &id)?)
             })
             .await?
         };
+        self.announce(written.notices().clone());
+        let deleted = written.into_outcome();
         structured(
             &TodoDeletedView::builder()
                 .id(id.to_string())
@@ -764,6 +765,7 @@ mod tests {
         port::{CoordinationStore, Mailbox, ProjectStore},
         value::EpochSeconds,
     };
+    use muster_os::test_wait::wait_until;
 
     use super::*;
     use crate::{
@@ -1165,7 +1167,7 @@ mod tests {
         let told = inbox(&fixture);
         assert_eq!(told.len(), 1);
         assert_eq!(*told[0].kind(), MessageKind::TodoReady);
-        assert_eq!(fixture.waker().woken().len(), 1);
+        wait_until("the waiter woken", || fixture.waker().woken().len() == 1);
     }
 
     /// Waiting on a todo claimable already answers ready and stores no

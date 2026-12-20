@@ -5,8 +5,8 @@ use muster_domain::{
     coordination::{
         AgentId, Author, Claim, ClaimState, EntryPage, EntryPosition, KeyValue, KvKey, KvValue,
         Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle,
-        NoteBody, NoteBodyBytes, NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId,
-        Todo, TodoChange, TodoClaim, TodoDeps, TodoId, TodoLease, TodoStatus, TodoTitle,
+        NoteBody, NoteBodyBytes, NoteHeader, NotePreview, NoticeReason, Scratchpad, ScratchpadKey,
+        SessionId, Todo, TodoChange, TodoClaim, TodoDeps, TodoId, TodoLease, TodoStatus, TodoTitle,
         TodoUpdate, TodoWait, WaitAction, Written,
     },
     port::CoordinationStore,
@@ -18,8 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, named_params, params}
 use crate::{
     coordination::{
         lock_rows,
-        notice_reason::NoticeReason,
-        waiter_rows::{self, NoticeScope, noticed, notify_waiters},
+        waiter_rows::{self, NoticeScope, Wait, noticed, notify_waiters},
     },
     sqlite_store::{
         SqliteStore, corrupt, count_param, db_error, epoch_from_secs, epoch_param, refused,
@@ -429,6 +428,15 @@ fn claim_by_id(
 /// `me` until `until`, or says nothing is.
 ///
 /// # Errors
+/// The wait of `agent` on the todo `id` of `project_id`.
+fn wait_of<'a>(project_id: i64, agent: &'a AgentId, id: &'a TodoId) -> Wait<'a> {
+    Wait::builder()
+        .project_id(project_id)
+        .agent(agent)
+        .todo(id)
+        .build()
+}
+
 /// Returns a [`ConfigError`] if the todos cannot be read or written.
 fn claim_next(
     conn: &Connection,
@@ -690,12 +698,12 @@ impl CoordinationStore for SqliteStore {
                 return Ok(Written::quiet(update));
             };
             rewrite_todo(conn, project_id, changed)?;
-            let scope = NoticeScope {
-                project_id,
-                by: me,
-                now,
-            };
-            let notices = noticed(conn, |conn| notify_waiters(conn, scope));
+            let scope = NoticeScope::builder()
+                .project_id(project_id)
+                .by(me)
+                .now(now)
+                .build();
+            let notices = noticed(conn, |conn| notify_waiters(conn, scope))?;
             Ok(Written::builder().outcome(update).notices(notices).build())
         })
     }
@@ -716,7 +724,7 @@ impl CoordinationStore for SqliteStore {
                 None => claim_next(conn, project_id, me, until, now)?,
             };
             if let (Claim::Claimed(todo), Some(agent)) = (&claim, AgentId::of(me)) {
-                waiter_rows::cancel(conn, project_id, &agent, todo.id())?;
+                waiter_rows::cancel(conn, wait_of(project_id, &agent, todo.id()))?;
             }
             Ok(claim)
         })
@@ -733,21 +741,21 @@ impl CoordinationStore for SqliteStore {
             let Some(todo) = find_todo(conn, project_id, id)? else {
                 return Ok(Written::quiet(false));
             };
-            let scope = NoticeScope {
-                project_id,
-                by: me,
-                now: epoch_now(),
-            };
+            let scope = NoticeScope::builder()
+                .project_id(project_id)
+                .by(me)
+                .now(epoch_now())
+                .build();
             let mut notices = noticed(conn, |conn| {
                 waiter_rows::notify(conn, scope, &todo, NoticeReason::Deleted)
-            });
+            })?;
             let deleted = delete_one(
                 conn,
                 "DELETE FROM todos WHERE project_id = ?1 AND id = ?2",
                 project_id,
                 id.as_ref(),
             )?;
-            notices.extend(noticed(conn, |conn| notify_waiters(conn, scope)));
+            notices.extend(noticed(conn, |conn| notify_waiters(conn, scope))?);
             Ok(Written::builder().outcome(deleted).notices(notices).build())
         })
     }
@@ -761,12 +769,11 @@ impl CoordinationStore for SqliteStore {
     ) -> Result<TodoWait, ConfigError> {
         self.write(|conn| {
             let (project_id, _) = require_project(conn, project)?;
+            let wait = wait_of(project_id, agent, id);
             match action {
-                WaitAction::Register => {
-                    waiter_rows::register(conn, project_id, agent, id, epoch_now())
-                },
+                WaitAction::Register => waiter_rows::register(conn, wait, epoch_now()),
                 WaitAction::Cancel => Ok(TodoWait::Cancelled {
-                    was_waiting: waiter_rows::cancel(conn, project_id, agent, id)?,
+                    was_waiting: waiter_rows::cancel(conn, wait)?,
                 }),
             }
         })

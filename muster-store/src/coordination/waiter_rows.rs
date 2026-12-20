@@ -128,8 +128,7 @@ pub(super) fn notify_waiters(
     Ok(notices)
 }
 
-/// Tells the waiters of `todo` why, all but the agent that made the
-/// change, and drops their waits.
+/// Tells the waiters of `todo` why and drops their waits.
 ///
 /// # Errors
 /// Returns a [`ConfigError`] if the waits cannot be taken or a notice
@@ -144,7 +143,6 @@ pub(super) fn notify(
     let body = reason.body(todo.id().as_ref(), sender.label());
     take_waiters(conn, scope.project_id(), todo.id())?
         .into_iter()
-        .filter(|recipient| !recipient.is(&sender))
         .map(|recipient| {
             let sent = store_message(
                 conn,
@@ -715,28 +713,47 @@ mod tests {
         assert_eq!(waits(&scratch), 0);
     }
 
-    /// The agent whose own change unblocks a todo it waits on is not told
-    /// by itself.
+    /// A waiter whose own unrelated write finds the todo it waits on
+    /// claimable, its hold lapsed, is told.
     #[test]
-    fn a_change_never_tells_the_agent_that_made_it() {
+    fn a_waiters_own_write_that_finds_its_todo_ready_tells_it() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let held = add(&store, &root, "held", &[]);
+        set(&store, &root, &held, TodoStatus::InProgress);
+        wait(&store, &root, &waiter(), &held);
+        lapse(&scratch, &held);
+        let own = add(&store, &root, "own", &[]);
+
+        store
+            .update_todo(
+                &root,
+                &waiter().author(),
+                own.id(),
+                &status(TodoStatus::Done, false),
+            )
+            .unwrap();
+
+        assert_eq!(inbox(&store, &waiter()).len(), 1);
+    }
+
+    /// A wait outlives the message retention: the agent waiting is kept
+    /// when a send prunes the agents not seen since.
+    #[test]
+    fn a_wait_keeps_its_agent_past_the_retention() {
         let (store, scratch) = fresh_store();
         let root = project(&store, &scratch, "shop");
         let blocker = add(&store, &root, "blocker", &[]);
         let blocked = add(&store, &root, "blocked", &[blocker.id().clone()]);
         wait(&store, &root, &waiter(), &blocked);
-
-        let finished = store
-            .update_todo(
-                &root,
-                &waiter().author(),
-                blocker.id(),
-                &status(TodoStatus::Done, false),
-            )
+        Connection::open(database(&scratch))
+            .unwrap()
+            .execute("UPDATE agents SET seen_at = 0", [])
             .unwrap();
 
-        assert!(finished.notices().is_empty());
-        assert!(inbox(&store, &waiter()).is_empty());
-        assert_eq!(waits(&scratch), 0);
+        store.send(&mail(0)).unwrap();
+
+        assert_eq!(waits(&scratch), 1);
     }
 
     /// Unread notices leave room for mail: only mail counts toward the

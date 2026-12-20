@@ -1164,8 +1164,7 @@ claims it with `todo_claim`, and another waiter may take it first.
   for any message.
 - Each wait tells once, then is gone. Waiting twice on one todo is one
   wait; `cancel=true` stops it, a wait answered ready or refused as done
-  ends any it had, claiming the todo ends the claimer's own wait, and an
-  agent whose own change unblocks the todo is not told by itself.
+  ends any it had, and claiming the todo ends the claimer's own wait.
 
 | What happens | The waiters are told |
 |---|---|
@@ -1183,8 +1182,9 @@ mail. The inbox hook
 shows them before the mail block, as muster's own lines rather than mail
 from another agent, so `mail-trust` does not govern them: each answers the
 agent's own `todo_wait` and asks nothing of it. A notice to an agent that
-is gone waits out the retention like mail, and its waits go when the
-mailbox forgets it. A lease that runs out, or an import, is not a todo change, so a todo
+is gone waits out the retention like mail; an agent with a wait standing
+is never forgotten by the mailbox, so a wait on a slow blocker outlives
+the retention. A lease that runs out, or an import, is not a todo change, so a todo
 freed that way is told on the next todo change in its project. A todo is waited
 on only through MCP: `todo_wait` names the agent waiting, and the CLI is
 no agent.

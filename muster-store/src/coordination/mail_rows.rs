@@ -44,8 +44,11 @@ VALUES (:sender, :recipient, :project, :body, :kind, :now) RETURNING id";
 const AGENT_SEEN: &str = "SELECT pane, pane_server FROM agents WHERE name = :name";
 /// Drops every message sent before `:cut`.
 const DROP_AGED_MESSAGES: &str = "DELETE FROM messages WHERE sent_at < :cut";
-/// Drops every agent last seen before `:cut`, answering each one's name.
-const DROP_AGED_AGENTS: &str = "DELETE FROM agents WHERE seen_at < :cut RETURNING name";
+/// Drops every agent last seen before `:cut` that waits on no todo,
+/// answering each one's name.
+const DROP_AGED_AGENTS: &str = "\
+DELETE FROM agents WHERE seen_at < :cut \
+  AND name NOT IN (SELECT agent FROM todo_waiters) RETURNING name";
 /// Drops every message but the newest `:keep`.
 const KEEP_NEWEST: &str = "\
 DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY id DESC LIMIT :keep)";

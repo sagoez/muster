@@ -151,7 +151,7 @@ pub fn ready_among<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, time::Duration};
+    use std::{collections::HashSet, slice, time::Duration};
 
     use super::*;
 
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn ready_among_skips_a_todo_held_by_another() {
         let held = todo(TodoStatus::InProgress, vec![], Some(("claude", 100)));
-        assert!(ready(&[held.clone()], &[&held], at(50)).is_empty());
+        assert!(ready(slice::from_ref(&held), &[&held], at(50)).is_empty());
     }
 
     /// `of` with its status set to `status`.

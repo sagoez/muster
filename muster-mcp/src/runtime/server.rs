@@ -175,16 +175,18 @@ impl MusterMcp {
             .map_err(ToolFailure::from)
     }
 
-    /// Makes the notices a todo write stored known on a thread of their
-    /// own, so the wakes, each bounded on its own, never hold the call.
+    /// Raises the flags of the notices a todo write stored, then wakes
+    /// their recipients on a thread of their own, so the wakes, each
+    /// bounded on its own, never hold the call.
     pub(crate) fn announce(&self, notices: Vec<Notice>) {
         if notices.is_empty() {
             return;
         }
+        self.deps.mail_room().flag(&notices);
         let deps = self.deps.clone();
         task::spawn_blocking(move || {
             deps.mail_room()
-                .announce(&notices, deps.mail_waker().as_ref());
+                .wake_all(&notices, deps.mail_waker().as_ref());
         });
     }
 

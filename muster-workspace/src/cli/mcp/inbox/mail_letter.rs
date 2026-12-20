@@ -109,7 +109,7 @@ impl MailLetter {
             .partition(|message| message.kind().is_notice());
         let mut parts = Vec::new();
         if !notices.is_empty() {
-            parts.push(Self::notices(&notices));
+            parts.push(Self::notices(delivery, &notices));
         }
         if !mail.is_empty() {
             parts.push(Self::mail_block(delivery, &mail, trust, fence));
@@ -120,13 +120,17 @@ impl MailLetter {
         parts.join("\n")
     }
 
-    /// The notices, each on a line of its own under muster's words, their
-    /// bodies quoted.
-    fn notices(notices: &[&Message]) -> String {
+    /// The `notices` of `delivery`, each on a line of its own under
+    /// muster's words, their bodies quoted, marked when sent before the
+    /// recipient's session.
+    fn notices(delivery: &Delivery, notices: &[&Message]) -> String {
         let mut shown = Self::Notices.to_string();
         for notice in notices {
             let (body, _) = Rendering::Quoted.fitted(notice.body(), BODY_SHOWN_MAX_BYTES, 0);
             let _ = write!(shown, "\n{} {body}", Self::Bullet);
+            if delivery.before_session(notice) {
+                let _ = write!(shown, " {}", Self::Earlier);
+            }
         }
         shown
     }
@@ -357,6 +361,24 @@ mod tests {
         let block = letter.find(&MailLetter::Open.to_string()).unwrap();
         assert!(letter.find("todo t1").unwrap() < block, "{letter}");
         assert!(letter[block..].contains("hi"), "{letter}");
+    }
+
+    /// A notice sent before the recipient's session is marked as maybe
+    /// meant for an earlier agent under its name.
+    #[test]
+    fn a_notice_before_the_session_is_marked_earlier() {
+        let delivery = Delivery::builder()
+            .messages(vec![notice("todo t1 can be claimed now")])
+            .more(false)
+            .session_started(Some(EpochSeconds::new(SESSION_START_S)))
+            .build();
+
+        let letter = MailLetter::of(&delivery, MailTrust::Information, &Fence::fixed());
+
+        assert!(
+            letter.contains(&MailLetter::Earlier.to_string()),
+            "{letter}"
+        );
     }
 
     /// Under peer trust the letter says to act as a teammate, and never

@@ -424,10 +424,6 @@ fn claim_by_id(
     })
 }
 
-/// Claims the oldest todo of `project_id` claimable without naming it for
-/// `me` until `until`, or says nothing is.
-///
-/// # Errors
 /// The wait of `agent` on the todo `id` of `project_id`.
 fn wait_of<'a>(project_id: i64, agent: &'a AgentId, id: &'a TodoId) -> Wait<'a> {
     Wait::builder()
@@ -437,6 +433,10 @@ fn wait_of<'a>(project_id: i64, agent: &'a AgentId, id: &'a TodoId) -> Wait<'a> 
         .build()
 }
 
+/// Claims the oldest todo of `project_id` claimable without naming it for
+/// `me` until `until`, or says nothing is.
+///
+/// # Errors
 /// Returns a [`ConfigError`] if the todos cannot be read or written.
 fn claim_next(
     conn: &Connection,

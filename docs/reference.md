@@ -1158,7 +1158,8 @@ claims it with `todo_claim`, and another waiter may take it first.
 - The notice is stored in the same transaction as the todo change, through
   `todo_update`, `todo_delete`, `muster todo status` or `muster todo rm`,
   inside a savepoint: if it cannot be stored, only it is undone, the change
-  succeeds and the wait stands for the next todo change in the project.
+  succeeds and the wait stands for the next todo change in the project,
+  unless the change deleted the waited todo, whose waits go with it.
   The waiting agent's flag is raised and it is woken after the change, as
   for any message.
 - Each wait tells once, then is gone. Waiting twice on one todo is one
@@ -1183,8 +1184,8 @@ shows them before the mail block, as muster's own lines rather than mail
 from another agent, so `mail-trust` does not govern them: each answers the
 agent's own `todo_wait` and asks nothing of it. A notice to an agent that
 is gone waits out the retention like mail, and its waits go when the
-mailbox forgets it. A lease that runs out is not a change, so a todo freed
-that way is told on the next todo change in its project. A todo is waited
+mailbox forgets it. A lease that runs out, or an import, is not a todo change, so a todo
+freed that way is told on the next todo change in its project. A todo is waited
 on only through MCP: `todo_wait` names the agent waiting, and the CLI is
 no agent.
 

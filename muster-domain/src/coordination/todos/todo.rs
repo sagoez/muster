@@ -261,7 +261,9 @@ mod tests {
     /// The ids of the todos `ready_among` yields from `all` for `waited`.
     fn ready(all: &[Todo], waited: &[&Todo], now: EpochSeconds) -> Vec<TodoId> {
         let waited: HashSet<TodoId> = waited.iter().map(|todo| todo.id().clone()).collect();
-        ready_among(all, &waited, now).map(|todo| todo.id().clone()).collect()
+        ready_among(all, &waited, now)
+            .map(|todo| todo.id().clone())
+            .collect()
     }
 
     /// A todo with two blockers is ready only once the second is done.

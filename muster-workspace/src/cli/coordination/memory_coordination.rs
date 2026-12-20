@@ -3,10 +3,10 @@ use std::cell::RefCell;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        Author, Claim, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock, LockAttempt,
-        LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody, NoteHeader,
-        NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoDeps, TodoId,
-        TodoLease, TodoUpdate,
+        AgentId, Author, Claim, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock,
+        LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody,
+        NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoDeps,
+        TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
     },
     port::CoordinationStore,
     value::{EpochSeconds, ProjectRoot},
@@ -159,7 +159,7 @@ impl CoordinationStore for MemoryCoordination {
         _me: &Author,
         _id: &TodoId,
         _change: &TodoChange,
-    ) -> Result<TodoUpdate, ConfigError> {
+    ) -> Result<Written<TodoUpdate>, ConfigError> {
         unreachable!("note and kv commands never touch todos")
     }
 
@@ -173,7 +173,22 @@ impl CoordinationStore for MemoryCoordination {
         unreachable!("note and kv commands never touch todos")
     }
 
-    fn delete_todo(&self, _project: &ProjectRoot, _id: &TodoId) -> Result<bool, ConfigError> {
+    fn delete_todo(
+        &self,
+        _project: &ProjectRoot,
+        _me: &Author,
+        _id: &TodoId,
+    ) -> Result<Written<bool>, ConfigError> {
+        unreachable!("note and kv commands never touch todos")
+    }
+
+    fn wait_for_todo(
+        &self,
+        _project: &ProjectRoot,
+        _agent: &AgentId,
+        _id: &TodoId,
+        _action: WaitAction,
+    ) -> Result<TodoWait, ConfigError> {
         unreachable!("note and kv commands never touch todos")
     }
 

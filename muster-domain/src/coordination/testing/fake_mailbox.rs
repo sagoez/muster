@@ -10,8 +10,8 @@ use super::guarded::lock;
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Delivery, EntryPage, EntryPosition, Message, MessageKind, Outgoing, SeenAgent, Sent,
-        WAKE_CLAIM_LIFETIME,
+        AgentId, Delivery, EntryPage, EntryPosition, Message, MessageKind, Outgoing, SeenAgent,
+        Sent, WAKE_CLAIM_LIFETIME,
     },
     port::Mailbox,
     terminal_workspace::PaneAddress,

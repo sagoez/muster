@@ -3,10 +3,11 @@ use std::str;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        Author, Claim, ClaimState, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock,
-        LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody,
-        NoteBodyBytes, NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo,
-        TodoChange, TodoClaim, TodoDeps, TodoId, TodoLease, TodoStatus, TodoTitle, TodoUpdate,
+        AgentId, Author, Claim, ClaimState, EntryPage, EntryPosition, KeyValue, KvKey, KvValue,
+        Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle,
+        NoteBody, NoteBodyBytes, NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId,
+        Todo, TodoChange, TodoClaim, TodoDeps, TodoId, TodoLease, TodoStatus, TodoTitle,
+        TodoUpdate, TodoWait, WaitAction, Written,
     },
     port::CoordinationStore,
     value::{EpochSeconds, ProjectRoot},
@@ -15,7 +16,11 @@ use muster_os::clock::epoch_now;
 use rusqlite::{Connection, OptionalExtension, Params, Row, named_params, params};
 
 use crate::{
-    coordination::lock_rows,
+    coordination::{
+        lock_rows,
+        notice_reason::NoticeReason,
+        waiter_rows::{self, NoticeScope, noticed, notify_waiters},
+    },
     sqlite_store::{
         SqliteStore, corrupt, count_param, db_error, epoch_from_secs, epoch_param, refused,
     },
@@ -355,7 +360,11 @@ fn rewrite_todo(conn: &Connection, project_id: i64, todo: &Todo) -> Result<(), C
 }
 
 /// The todo `id` of project `project_id`, if present.
-fn find_todo(conn: &Connection, project_id: i64, id: &TodoId) -> Result<Option<Todo>, ConfigError> {
+pub(super) fn find_todo(
+    conn: &Connection,
+    project_id: i64,
+    id: &TodoId,
+) -> Result<Option<Todo>, ConfigError> {
     Ok(collect(
         conn,
         &format!("SELECT {TODO_COLUMNS} FROM todos WHERE project_id = ?1 AND id = ?2"),
@@ -363,6 +372,19 @@ fn find_todo(conn: &Connection, project_id: i64, id: &TodoId) -> Result<Option<T
         todo_from_row,
     )?
     .pop())
+}
+
+/// Every todo of project `project_id`, in creation order.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the todos cannot be read.
+pub(super) fn project_todos(conn: &Connection, project_id: i64) -> Result<Vec<Todo>, ConfigError> {
+    collect(
+        conn,
+        &format!("SELECT {TODO_COLUMNS} FROM todos WHERE project_id = ?1 ORDER BY rowid"),
+        params![project_id],
+        todo_from_row,
+    )
 }
 
 /// Claims the todo `id` of project `project_id` for `me` until `until`, or
@@ -401,6 +423,35 @@ fn claim_by_id(
         },
         ClaimState::Unclaimed | ClaimState::Stale { .. } => Claim::Unavailable(todo),
     })
+}
+
+/// Claims the oldest todo of `project_id` claimable without naming it for
+/// `me` until `until`, or says nothing is.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the todos cannot be read or written.
+fn claim_next(
+    conn: &Connection,
+    project_id: i64,
+    me: &Author,
+    until: EpochSeconds,
+    now: EpochSeconds,
+) -> Result<Claim, ConfigError> {
+    let next: Option<String> = conn
+        .query_row(
+            NEXT_CLAIMABLE,
+            named_params! { ":project": project_id, ":now": epoch_param(now) },
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    match next {
+        None => Ok(Claim::NothingClaimable),
+        Some(next) => {
+            let next = TodoId::try_new(next).map_err(|error| refused("todo id", &error))?;
+            claim_by_id(conn, project_id, me, &next, until, now)
+        },
+    }
 }
 
 /// Writes a key-value with the author and time it carries; a rewrite keeps
@@ -556,12 +607,7 @@ impl CoordinationStore for SqliteStore {
     fn todos(&self, project: &ProjectRoot) -> Result<Vec<Todo>, ConfigError> {
         self.read(|conn| {
             let (project_id, _) = require_project(conn, project)?;
-            collect(
-                conn,
-                &format!("SELECT {TODO_COLUMNS} FROM todos WHERE project_id = ?1 ORDER BY rowid"),
-                params![project_id],
-                todo_from_row,
-            )
+            project_todos(conn, project_id)
         })
     }
 
@@ -632,17 +678,25 @@ impl CoordinationStore for SqliteStore {
         me: &Author,
         id: &TodoId,
         change: &TodoChange,
-    ) -> Result<TodoUpdate, ConfigError> {
+    ) -> Result<Written<TodoUpdate>, ConfigError> {
         self.write(|conn| {
             let (project_id, _) = require_project(conn, project)?;
             let Some(todo) = find_todo(conn, project_id, id)? else {
-                return Ok(TodoUpdate::Missing);
+                return Ok(Written::quiet(TodoUpdate::Missing));
             };
-            let update = todo.changed(me, change, epoch_now());
-            if let TodoUpdate::Updated(changed) = &update {
-                rewrite_todo(conn, project_id, changed)?;
-            }
-            Ok(update)
+            let now = epoch_now();
+            let update = todo.changed(me, change, now);
+            let TodoUpdate::Updated(changed) = &update else {
+                return Ok(Written::quiet(update));
+            };
+            rewrite_todo(conn, project_id, changed)?;
+            let scope = NoticeScope {
+                project_id,
+                by: me,
+                now,
+            };
+            let notices = noticed(conn, |conn| notify_waiters(conn, scope));
+            Ok(Written::builder().outcome(update).notices(notices).build())
         })
     }
 
@@ -657,36 +711,64 @@ impl CoordinationStore for SqliteStore {
             let (project_id, _) = require_project(conn, project)?;
             let now = epoch_now();
             let until = now.after(*lease.as_ref());
-            if let Some(id) = id {
-                return claim_by_id(conn, project_id, me, id, until, now);
+            let claim = match id {
+                Some(id) => claim_by_id(conn, project_id, me, id, until, now)?,
+                None => claim_next(conn, project_id, me, until, now)?,
+            };
+            if let (Claim::Claimed(todo), Some(agent)) = (&claim, AgentId::of(me)) {
+                waiter_rows::cancel(conn, project_id, &agent, todo.id())?;
             }
-            let next: Option<String> = conn
-                .query_row(
-                    NEXT_CLAIMABLE,
-                    named_params! { ":project": project_id, ":now": epoch_param(now) },
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_error)?;
-            match next {
-                None => Ok(Claim::NothingClaimable),
-                Some(next) => {
-                    let next = TodoId::try_new(next).map_err(|error| refused("todo id", &error))?;
-                    claim_by_id(conn, project_id, me, &next, until, now)
-                },
-            }
+            Ok(claim)
         })
     }
 
-    fn delete_todo(&self, project: &ProjectRoot, id: &TodoId) -> Result<bool, ConfigError> {
+    fn delete_todo(
+        &self,
+        project: &ProjectRoot,
+        me: &Author,
+        id: &TodoId,
+    ) -> Result<Written<bool>, ConfigError> {
         self.write(|conn| {
             let (project_id, _) = require_project(conn, project)?;
-            delete_one(
+            let Some(todo) = find_todo(conn, project_id, id)? else {
+                return Ok(Written::quiet(false));
+            };
+            let scope = NoticeScope {
+                project_id,
+                by: me,
+                now: epoch_now(),
+            };
+            let mut notices = noticed(conn, |conn| {
+                waiter_rows::notify(conn, scope, &todo, NoticeReason::Deleted)
+            });
+            let deleted = delete_one(
                 conn,
                 "DELETE FROM todos WHERE project_id = ?1 AND id = ?2",
                 project_id,
                 id.as_ref(),
-            )
+            )?;
+            notices.extend(noticed(conn, |conn| notify_waiters(conn, scope)));
+            Ok(Written::builder().outcome(deleted).notices(notices).build())
+        })
+    }
+
+    fn wait_for_todo(
+        &self,
+        project: &ProjectRoot,
+        agent: &AgentId,
+        id: &TodoId,
+        action: WaitAction,
+    ) -> Result<TodoWait, ConfigError> {
+        self.write(|conn| {
+            let (project_id, _) = require_project(conn, project)?;
+            match action {
+                WaitAction::Register => {
+                    waiter_rows::register(conn, project_id, agent, id, epoch_now())
+                },
+                WaitAction::Cancel => Ok(TodoWait::Cancelled {
+                    was_waiting: waiter_rows::cancel(conn, project_id, agent, id)?,
+                }),
+            }
         })
     }
 
@@ -845,27 +927,15 @@ impl CoordinationStore for SqliteStore {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, slice, thread, time::Duration};
+    use std::{path::PathBuf, slice, thread, time::Duration};
 
-    use muster_domain::{
-        coordination::{LOCKS_PER_SESSION_MAX, TODO_TITLE_MAX_CHARS, claimable},
-        port::StackStore,
-    };
-    use tempfile::TempDir;
+    use muster_domain::coordination::{LOCKS_PER_SESSION_MAX, TODO_TITLE_MAX_CHARS, claimable};
 
     use super::*;
-    use crate::test_support::{database, fresh_store, spec};
-
-    /// Registers a project at a fresh folder under `scratch`.
-    fn project(store: &SqliteStore, scratch: &TempDir, relative: &str) -> ProjectRoot {
-        let dir = scratch.path().join(relative);
-        fs::create_dir_all(&dir).unwrap();
-        let root = ProjectRoot::try_new(dir.canonicalize().unwrap()).unwrap();
-        store
-            .add_process(&root, &spec("web", "true"), &Author::human())
-            .unwrap();
-        root
-    }
+    use crate::{
+        coordination::todo_fixtures::{add, author, deps, project, status},
+        test_support::{database, fresh_store},
+    };
 
     /// The todo `id` under `root`, read back through the listing.
     fn stored_todo(store: &SqliteStore, root: &ProjectRoot, id: &TodoId) -> Option<Todo> {
@@ -879,11 +949,6 @@ mod tests {
     /// A scratchpad key named `name`.
     fn key(name: &str) -> ScratchpadKey {
         ScratchpadKey::try_new(name).unwrap()
-    }
-
-    /// The agent every entry is written by.
-    fn author() -> Author {
-        Author::agent("tester")
     }
 
     /// Writing a scratchpad twice replaces it and stamps the writer.
@@ -1040,6 +1105,8 @@ mod tests {
                 &status(TodoStatus::Done, false),
             )
             .unwrap()
+            .outcome()
+            .clone()
         else {
             panic!("an unclaimed todo updates");
         };
@@ -1053,8 +1120,18 @@ mod tests {
         );
         assert_eq!(reread.deps(), &vec![dep]);
 
-        assert!(store.delete_todo(&root, created.id()).unwrap());
-        assert!(!store.delete_todo(&root, created.id()).unwrap());
+        assert!(
+            *store
+                .delete_todo(&root, &author(), created.id())
+                .unwrap()
+                .outcome()
+        );
+        assert!(
+            !*store
+                .delete_todo(&root, &author(), created.id())
+                .unwrap()
+                .outcome()
+        );
         assert_eq!(
             store
                 .update_todo(
@@ -1063,7 +1140,9 @@ mod tests {
                     created.id(),
                     &status(TodoStatus::Done, false)
                 )
-                .unwrap(),
+                .unwrap()
+                .outcome()
+                .clone(),
             TodoUpdate::Missing
         );
     }
@@ -1204,32 +1283,6 @@ mod tests {
         };
         assert_eq!(open(10), [first.id().clone(), third.id().clone()]);
         assert_eq!(open(1), [first.id().clone()]);
-    }
-
-    /// A change that sets only `status`, forced or not.
-    fn status(status: TodoStatus, force: bool) -> TodoChange {
-        TodoChange::builder()
-            .title(None)
-            .status(Some(status))
-            .force(force)
-            .build()
-    }
-
-    /// `ids` as a todo's dependencies.
-    fn deps(ids: &[TodoId]) -> TodoDeps {
-        TodoDeps::try_new(ids.to_vec()).unwrap()
-    }
-
-    /// A pending todo titled `title` under `root`.
-    fn add(store: &SqliteStore, root: &ProjectRoot, title: &str, ids: &[TodoId]) -> Todo {
-        store
-            .add_todo(
-                root,
-                &author(),
-                &NewTodoTitle::try_new(title).unwrap(),
-                &deps(ids),
-            )
-            .unwrap()
     }
 
     /// Runs the lease of todo `id` out, as if its holder went away an hour ago.
@@ -1504,7 +1557,7 @@ mod tests {
         assert!(matches!(
             store
                 .update_todo(&root, &Author::human(), task.id(), &status(TodoStatus::Done, false))
-                .unwrap(),
+                .unwrap().outcome().clone(),
             TodoUpdate::HeldBy { owner, .. } if owner == claude
         ));
         let TodoUpdate::Updated(released) = store
@@ -1515,6 +1568,8 @@ mod tests {
                 &status(TodoStatus::Pending, false),
             )
             .unwrap()
+            .outcome()
+            .clone()
         else {
             panic!("the owner releases");
         };
@@ -1531,6 +1586,8 @@ mod tests {
                 &status(TodoStatus::Done, true),
             )
             .unwrap()
+            .outcome()
+            .clone()
         else {
             panic!("force overrides the lease");
         };

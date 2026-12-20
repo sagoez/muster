@@ -1,9 +1,10 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, thread};
 
 use getset::Getters;
 use muster_application::{MailRoom, StackEditor};
 use muster_client::{ProjectTarget, ServiceAccess};
 use muster_domain::{
+    coordination::Notice,
     port::{
         CoordinationStore, MailFlags, MailWaker, Mailbox, ProjectStore, SettingsStore,
         StackEditLog, StackStore, StateChangeNotifier, TerminalWorkspace,
@@ -75,6 +76,23 @@ impl McpDeps {
             .mailbox(self.mailbox.as_ref())
             .flags(self.mail_flags.as_ref())
             .build()
+    }
+
+    /// Raises the flags of the notices a todo write stored, then wakes
+    /// their recipients on a thread of its own, so the wakes, each bounded
+    /// on its own, never hold the call and outlive a dropped one.
+    pub fn announce(&self, notices: &[Notice]) {
+        if notices.is_empty() {
+            return;
+        }
+        self.mail_room().flag(notices);
+        let deps = self.clone();
+        let notices = notices.to_vec();
+        // A wake that cannot start leaves the raised flag for the next hook.
+        let _ = thread::Builder::new().spawn(move || {
+            deps.mail_room()
+                .wake_all(&notices, deps.mail_waker.as_ref());
+        });
     }
 
     /// The registered project a call acts on, from its `project` argument.

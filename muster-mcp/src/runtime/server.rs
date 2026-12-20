@@ -3,7 +3,6 @@ use std::{env, path::Path, sync::Arc, time::Duration};
 use muster_client::{ServiceClient, process};
 use muster_domain::{
     constants::{MCP_CONNECTION_KEY, MCP_SUBCOMMAND},
-    coordination::Notice,
     project::Project,
 };
 use rmcp::{
@@ -173,21 +172,6 @@ impl MusterMcp {
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
             .map_err(ToolFailure::from)
-    }
-
-    /// Raises the flags of the notices a todo write stored, then wakes
-    /// their recipients on a thread of their own, so the wakes, each
-    /// bounded on its own, never hold the call.
-    pub(crate) fn announce(&self, notices: Vec<Notice>) {
-        if notices.is_empty() {
-            return;
-        }
-        self.deps.mail_room().flag(&notices);
-        let deps = self.deps.clone();
-        task::spawn_blocking(move || {
-            deps.mail_room()
-                .wake_all(&notices, deps.mail_waker().as_ref());
-        });
     }
 
     /// Runs `query` against the project `project` names through the service,

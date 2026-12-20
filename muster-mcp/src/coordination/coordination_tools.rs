@@ -395,6 +395,7 @@ impl MusterMcp {
                 let project = deps.project(arg.project().as_deref())?;
                 let store = deps.coordination().as_ref();
                 let written = store.update_todo(project.root(), &me, &id, &change)?;
+                deps.announce(written.notices());
                 Ok(written.map(|outcome| match outcome {
                     TodoUpdate::Updated(todo) => Ok(todo),
                     TodoUpdate::HeldBy { owner, expires_in } => Err(ToolError::HeldByOther {
@@ -406,7 +407,6 @@ impl MusterMcp {
                 }))
             })
             .await?;
-        self.announce(written.notices().clone());
         let updated = written.into_outcome()?;
         structured(&self.introduced(TodoView::at(&updated, epoch_now())), false)
     }
@@ -466,11 +466,12 @@ impl MusterMcp {
             let id = id.clone();
             self.blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
-                Ok(deps.coordination().delete_todo(project.root(), &me, &id)?)
+                let written = deps.coordination().delete_todo(project.root(), &me, &id)?;
+                deps.announce(written.notices());
+                Ok(written)
             })
             .await?
         };
-        self.announce(written.notices().clone());
         let deleted = written.into_outcome();
         structured(
             &TodoDeletedView::builder()
@@ -764,6 +765,8 @@ impl MusterMcp {
 
 #[cfg(test)]
 mod tests {
+    use std::{future, task::Poll};
+
     use muster_client::{LISTED_VALUE_CHARS, MAX_LIST_LIMIT};
     use muster_domain::{
         coordination::{AgentId, Author, LOCKS_PER_SESSION_MAX, Message, MessageKind},
@@ -1113,18 +1116,19 @@ mod tests {
         added[ID].as_str().unwrap().to_string()
     }
 
+    /// The update marking the todo `id` done.
+    fn done(id: &str) -> Parameters<TodoUpdateArg> {
+        Parameters(
+            TodoUpdateArg::builder()
+                .id(id.to_string())
+                .status(Some("done".to_string()))
+                .build(),
+        )
+    }
+
     /// Marks the todo `id` done through `server`.
     async fn finish(server: &MusterMcp, id: &str) {
-        content(
-            server
-                .todo_update(Parameters(
-                    TodoUpdateArg::builder()
-                        .id(id.to_string())
-                        .status(Some("done".to_string()))
-                        .build(),
-                ))
-                .await,
-        );
+        content(server.todo_update(done(id)).await);
     }
 
     /// Has `server` wait on the todo `id`, answering its result.
@@ -1173,6 +1177,28 @@ mod tests {
         let told = inbox(&fixture);
         assert_eq!(told.len(), 1);
         assert_eq!(*told[0].kind(), MessageKind::TodoReady);
+        wait_until("the waiter woken", || fixture.waker().woken().len() == 1);
+    }
+
+    /// A todo update dropped once its write has started still wakes the
+    /// waiters its write told.
+    #[test]
+    fn a_dropped_update_still_wakes_its_waiter() {
+        let fixture = fixture();
+        register(&fixture);
+        let waiter = server_as(&fixture, WAITER);
+        let runtime = runtime();
+
+        runtime.block_on(async {
+            let blocker = added(fixture.server(), "blocker", &[]).await;
+            let after = added(fixture.server(), "after", &[&blocker]).await;
+            waited(&waiter, &after).await;
+
+            let mut call = Box::pin(fixture.server().todo_update(done(&blocker)));
+            let first = future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+            assert!(first.is_pending());
+        });
+
         wait_until("the waiter woken", || fixture.waker().woken().len() == 1);
     }
 

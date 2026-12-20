@@ -166,7 +166,8 @@ pub trait CoordinationStore {
     /// Removes the todo identified by `id` under `project` for `me`.
     /// Answers whether one was removed, with the notices stored, as
     /// [`Self::update_todo`] stores them, for its waiters and for those of
-    /// todos its removal made claimable.
+    /// todos its removal made claimable. A notice to its own waiters that
+    /// cannot be stored is lost, as their waits go with the todo.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.

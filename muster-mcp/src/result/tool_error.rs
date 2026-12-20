@@ -166,6 +166,15 @@ pub enum ToolError {
         /// Until the lease lapses.
         expires_in_s: u64,
     },
+    /// The todo is done, so there is nothing to wait for.
+    #[error("todo '{0}' is done; there is nothing to wait for")]
+    TodoDone(String),
+    /// The caller already waits on as many todos as it may.
+    #[error(
+        "you already wait on {0} todos, the most one agent may; cancel one with todo_wait \
+         cancel=true first"
+    )]
+    TooManyWaits(usize),
     /// A key-value key was blank.
     #[error("'{0}' is not a valid key")]
     InvalidKvKey(String),
@@ -259,7 +268,9 @@ impl ToolError {
                 why: RefusedFolder::HoldsProject(_) | RefusedFolder::InsideProject(_),
                 ..
             }
-            | Self::HeldByOther { .. } => FailureKind::Conflict,
+            | Self::HeldByOther { .. }
+            | Self::TodoDone(_)
+            | Self::TooManyWaits(_) => FailureKind::Conflict,
             Self::Unregistrable { .. }
             | Self::InvalidProject(_)
             | Self::OutsideBase { .. }
@@ -312,6 +323,8 @@ impl ToolError {
             | Self::InvalidTodoTitle(_)
             | Self::InvalidTodoId(_)
             | Self::HeldByOther { .. }
+            | Self::TodoDone(_)
+            | Self::TooManyWaits(_)
             | Self::InvalidKvKey(_)
             | Self::StackEditsReadOnly(_)
             | Self::SettingNotForAgents(_)

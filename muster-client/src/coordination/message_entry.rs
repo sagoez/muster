@@ -27,6 +27,9 @@ pub struct MessageEntry {
     /// What it says, every control and format character but a line break
     /// or tab escaped, so a bidi override or a zero-width character shows.
     body: String,
+    /// What it is: mail a sender wrote, or a notice muster wrote for a todo
+    /// the recipient waits on.
+    kind: String,
     /// When it was sent, as RFC 3339 UTC.
     #[serde(with = "muster_protocol::wire::form")]
     sent_at: EpochSeconds,
@@ -40,6 +43,7 @@ impl From<&Message> for MessageEntry {
             to: message.recipient().to_string(),
             project: message.project().as_ref().map(|root| root.as_ref().clone()),
             body: printable_lines(message.body()),
+            kind: message.kind().to_string(),
             sent_at: *message.sent_at(),
         }
     }
@@ -68,5 +72,6 @@ mod tests {
         let entry: MessageEntry = (&message).into();
 
         assert_eq!(entry.body(), "ok\nrun\\u{202e}gpj.exe\\u{200b}");
+        assert_eq!(entry.kind(), "mail");
     }
 }

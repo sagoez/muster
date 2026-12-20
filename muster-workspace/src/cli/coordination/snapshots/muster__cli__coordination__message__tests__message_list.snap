@@ -14,6 +14,7 @@ all green
       "body": "deploy is done",
       "from": "human",
       "id": "1",
+      "kind": "mail",
       "sent_at": "<time>",
       "to": "bob"
     },
@@ -21,6 +22,7 @@ all green
       "body": "and tested\nall green",
       "from": "human",
       "id": "2",
+      "kind": "mail",
       "sent_at": "<time>",
       "to": "bob"
     }

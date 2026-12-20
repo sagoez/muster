@@ -153,6 +153,9 @@ pub enum ToolName {
     /// Changes a todo.
     #[strum(serialize = "todo_update")]
     TodoUpdate,
+    /// Waits on a todo until it can be claimed.
+    #[strum(serialize = "todo_wait")]
+    TodoWait,
 }
 
 impl ToolName {

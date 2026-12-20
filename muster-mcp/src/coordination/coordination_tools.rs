@@ -439,7 +439,11 @@ impl MusterMcp {
                 match store.wait_for_todo(project.root(), &me, &id, action)? {
                     TodoWait::Missing => Err(unknown_todo(store, project.root(), &id)),
                     TodoWait::Done => Err(ToolError::TodoDone(id.to_string())),
-                    TodoWait::Full => Err(ToolError::TooManyWaits(TODO_WAITS_MAX)),
+                    TodoWait::Full => Err(ToolError::TooManyWaits {
+                        most: TODO_WAITS_MAX,
+                        tool: ToolName::TodoWait,
+                        cancel: ArgField::Cancel,
+                    }),
                     TodoWait::Waiting(todo) => Ok(WaitView::now_waiting(&todo, now)),
                     TodoWait::Ready(todo) => Ok(WaitView::now_ready(&todo, now)),
                     TodoWait::Cancelled { .. } => Ok(WaitView::cancelled()),
@@ -1151,8 +1155,9 @@ mod tests {
         let fixture = fixture();
         register(&fixture);
         let waiter = server_as(&fixture, WAITER);
+        let runtime = runtime();
 
-        runtime().block_on(async {
+        runtime.block_on(async {
             let first = added(fixture.server(), "first", &[]).await;
             let second = added(fixture.server(), "second", &[]).await;
             let after = added(fixture.server(), "after", &[&first, &second]).await;

@@ -18,7 +18,7 @@ use typed_builder::TypedBuilder;
 use crate::{
     coordination::{
         coordination_rows::{find_todo, project_todos},
-        mail_rows::{MessageRow, bare_sender, see, store_message},
+        mail_rows::{MessageRow, bare_sender, drop_aged_waits, see, store_message},
     },
     sqlite_store::{corrupt, count_param, db_error, epoch_param, refused},
 };
@@ -130,7 +130,8 @@ pub(super) fn notify_waiters(
     Ok(notices)
 }
 
-/// Tells the waiters of `todo` why and drops their waits.
+/// Tells the waiters of `todo` why and drops their waits, a wait past the
+/// retention dropped untold.
 ///
 /// # Errors
 /// Returns a [`ConfigError`] if the waits cannot be taken or a notice
@@ -141,6 +142,7 @@ pub(super) fn notify(
     todo: &Todo,
     reason: NoticeReason,
 ) -> Result<Vec<Notice>, ConfigError> {
+    drop_aged_waits(conn, scope.now())?;
     let sender = bare_sender(scope.by());
     let body = reason.body(todo.id().as_ref(), sender.label());
     take_waiters(conn, scope.project_id(), todo.id())?
@@ -223,6 +225,7 @@ pub(super) fn register(
     let Some(todo) = find_todo(conn, wait.project_id(), wait.todo())? else {
         return Ok(TodoWait::Missing);
     };
+    drop_aged_waits(conn, now)?;
     if let Some(answered) = answered_now(conn, wait, todo.clone(), now)? {
         cancel(conn, wait)?;
         return Ok(answered);
@@ -783,6 +786,23 @@ mod tests {
         store.send(&mail(0)).unwrap();
 
         assert_eq!(waits(&scratch), 1);
+    }
+
+    /// A wait past the retention neither fires nor counts toward the most,
+    /// with no mail sent to prune it.
+    #[test]
+    fn a_lapsed_wait_is_told_nothing_without_a_send() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let blocker = add(&store, &root, "blocker", &[]);
+        let blocked = add(&store, &root, "blocked", &[blocker.id().clone()]);
+        wait(&store, &root, &waiter(), &blocked);
+        age(&scratch);
+
+        set(&store, &root, &blocker, TodoStatus::Done);
+
+        assert!(inbox(&store, &waiter()).is_empty());
+        assert_eq!(waits(&scratch), 0);
     }
 
     /// An agent that takes or finishes the todo it waits on through an

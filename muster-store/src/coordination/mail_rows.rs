@@ -356,7 +356,7 @@ fn prune(
 ) -> Result<Vec<AgentId>, ConfigError> {
     let cut = named_params! { ":cut": kept_since(now) };
     conn.execute(DROP_AGED_MESSAGES, cut).map_err(db_error)?;
-    conn.execute(DROP_AGED_WAITS, cut).map_err(db_error)?;
+    drop_aged_waits(conn, now)?;
     let names: Vec<String> = conn
         .prepare(DROP_AGED_AGENTS)
         .and_then(|mut statement| {
@@ -374,6 +374,16 @@ fn prune(
         .iter()
         .filter_map(|name| AgentId::exactly(name))
         .collect())
+}
+
+/// Drops every wait last asked before [`MESSAGE_RETENTION`] ago.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the waits cannot be written.
+pub(super) fn drop_aged_waits(conn: &Connection, now: EpochSeconds) -> Result<(), ConfigError> {
+    conn.execute(DROP_AGED_WAITS, named_params! { ":cut": kept_since(now) })
+        .map_err(db_error)?;
+    Ok(())
 }
 
 /// Refuses mail for `recipient` once [`MAIL_WAITING_MAX`] messages kept at

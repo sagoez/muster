@@ -21,7 +21,8 @@ messages the registered agents, and only those.
 
 - No broadcast to every agent in a project: it wakes unrelated agents.
 - No CLI command to register; the human is not a mailbox agent.
-- Lease lapses are not writes and trigger nothing.
+- Lease lapses and imports are not todo writes: their waiters are told at
+  the next `todo_update` or `todo_delete` in the project.
 - Not fixing `todo_claim` by id ignoring dependencies (pre-existing).
 
 ## Approaches
@@ -84,9 +85,9 @@ each recipient's flag and wakes it after commit, best effort.
 ### The message
 
 - Sender: whoever made the write (agent label or the human).
-- Body, muster's fixed words around the quoted title: the todo's id and
-  title are ready, who finished the last blocker, claim it with
-  `todo_claim`, another waiter may take it first.
+- Body, muster's fixed words around the todo's id: it is ready, after a
+  change by whom, claim it with `todo_claim`, another waiter may take it
+  first. Never the title, which any agent can write.
 - Kind `todo-ready` / `todo-gone`: the inbox letter shows these as
   muster's own notices outside the peer-mail framing, so `mail-trust` does
   not gate them: they answer the agent's own registration and carry no
@@ -99,9 +100,10 @@ each recipient's flag and wakes it after commit, best effort.
 | Blocker deleted | It no longer blocks, so it can fire. |
 | Waited todo deleted | `todo-gone` notice to each waiter. |
 | Finished blocker reopened | Registrations already used stay used; before then nothing fires. |
-| Waiting agent gone | Message waits its retention; registrations go when the agent is pruned. |
+| Waiting agent gone | Message waits its retention; a wait lapses once not asked again for the retention, and keeps its agent until then. |
 | Inbox full | Notices skip `MAIL_WAITING_MAX`; bounded by `TODO_WAITS_MAX`. |
 | Several waiters | Each gets its own message and wake; the first claim wins. |
+| Waiter claims, takes or finishes the todo | Its own wait ends. |
 
 ### CLI
 

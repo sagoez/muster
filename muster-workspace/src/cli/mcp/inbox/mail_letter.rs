@@ -128,11 +128,21 @@ impl MailLetter {
         for notice in notices {
             let (body, _) = Rendering::Quoted.fitted(notice.body(), BODY_SHOWN_MAX_BYTES, 0);
             let _ = write!(shown, "\n{} {body}", Self::Bullet);
+            Self::write_project(&mut shown, notice);
             if delivery.before_session(notice) {
                 let _ = write!(shown, " {}", Self::Earlier);
             }
         }
         shown
+    }
+
+    /// Appends the folder of the project `message` was sent in to `line`,
+    /// if it names one.
+    fn write_project(line: &mut String, message: &Message) {
+        if let Some(project) = message.project() {
+            let folder = project.as_ref().to_string_lossy();
+            let _ = write!(line, " {} {}", Self::In, folder_shown(&folder));
+        }
     }
 
     /// The `mail` of `delivery` inside a block fenced with `fence`, under
@@ -162,10 +172,7 @@ impl MailLetter {
     /// than the recipient's session, then its body quoted.
     fn message(message: &Message, earlier: bool) -> String {
         let mut line = format!("{} {}", Self::Sent, credit(message.sender()));
-        if let Some(project) = message.project() {
-            let folder = project.as_ref().to_string_lossy();
-            let _ = write!(line, " {} {}", Self::In, folder_shown(&folder));
-        }
+        Self::write_project(&mut line, message);
         let _ = write!(line, " {} {}", Self::At, message.sent_at().to_wire());
         if earlier {
             let _ = write!(line, " {}", Self::Earlier);
@@ -321,7 +328,9 @@ mod tests {
             .id(EntryPosition::try_new(3).unwrap())
             .sender(Author::agent("alice"))
             .recipient(AgentId::parse("bob").unwrap())
-            .project(None)
+            .project(Some(
+                ProjectRoot::try_new(format!("/{SHOP}").into()).unwrap(),
+            ))
             .body(MessageBody::try_new(body).unwrap())
             .kind(MessageKind::TodoReady)
             .sent_at(EpochSeconds::new(0))
@@ -377,6 +386,27 @@ mod tests {
 
         assert!(
             letter.contains(&MailLetter::Earlier.to_string()),
+            "{letter}"
+        );
+    }
+
+    /// A notice names the project its todo is in.
+    #[test]
+    fn a_notice_names_its_project() {
+        let delivery = Delivery::builder()
+            .messages(vec![notice("todo t1 can be claimed now")])
+            .more(false)
+            .session_started(None)
+            .build();
+
+        let letter = MailLetter::of(&delivery, MailTrust::Information, &Fence::fixed());
+
+        assert!(
+            letter.contains(&format!(
+                "{} {}",
+                MailLetter::In,
+                folder_shown(&format!("/{SHOP}"))
+            )),
             "{letter}"
         );
     }

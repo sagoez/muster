@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-todo-waiters-design.md`
 
+The review rounds after this plan changed some of its signatures and details: the notice pass is `noticed` around `notify_waiters` and `notify`, it does not prune, and waits lapse on their own. The spec and `docs/reference.md` hold the behaviour as built.
+
 ## Global Constraints
 
 - `AGENTS.md` rules apply: no magic values, strum kebab-case enums with per-variant data as strum props, `TypedBuilder` + `Getters` on data structs, private fields, doc comment on every fn with `# Errors`, no em dashes, no dead code, more than three params or a bool flag becomes a struct or enum.

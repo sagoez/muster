@@ -1,15 +1,18 @@
+use getset::CopyGetters;
+use muster_application::MailRoom;
 use muster_client::{PageSize, TodoPage, TodoView};
 use muster_domain::{
     coordination::{
-        Author, ClaimState, NewTodoTitle, NewTodoTitleError, TODO_DEPS_MAX, TODO_ID_MAX_CHARS,
-        TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeps, TodoId, TodoIdError, TodoStatus,
-        TodoUpdate,
+        Author, ClaimState, NewTodoTitle, NewTodoTitleError, Notice, TODO_DEPS_MAX,
+        TODO_ID_MAX_CHARS, TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeps, TodoId, TodoIdError,
+        TodoStatus, TodoUpdate,
     },
-    port::CoordinationStore,
+    port::{CoordinationStore, LocalState, MailFlags, MailWaker},
     value::{EpochSeconds, ProjectRoot},
 };
 use muster_os::clock::epoch_now;
 use serde_json::json;
+use typed_builder::TypedBuilder;
 
 use crate::cli::{
     coordination::{page_cursor::parse_cursor, todo_command::TodoCommand},
@@ -34,29 +37,125 @@ const ID: &str = "id";
 /// The JSON key of whether a delete found something.
 const DELETED: &str = "deleted";
 
-/// Runs a `muster todo` action against `store` for `project`, returning what
-/// to print. Absent a subcommand, lists one page of `limit` todos after the
-/// todo `cursor` names.
-///
-/// # Errors
-/// Returns [`CliError`] when a title, id or cursor is invalid, a status
-/// targets an unknown todo or one an agent holds, or the store cannot be read
-/// or written.
-pub fn todo(
+/// One `muster todo` run: the action, the listing's page, the state it
+/// reads and writes in its project, who writes, and the flags it raises and
+/// the waker it wakes for the agents a change tells.
+#[derive(CopyGetters, TypedBuilder)]
+pub struct TodoRun<'a> {
+    /// The action; none lists the todos.
+    #[getset(skip)]
     command: Option<TodoCommand>,
+    /// How many todos one page lists.
+    #[getset(get_copy = "pub")]
     limit: PageSize,
-    cursor: Option<&str>,
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    author: &Author,
-) -> Result<Answer, CliError> {
-    match command {
-        None => list(store, project, limit, cursor, epoch_now()),
-        Some(TodoCommand::Add { title, deps }) => add(store, project, author, &title, &deps),
-        Some(TodoCommand::Status { id, status, force }) => {
-            set_status(store, project, author, &id, status, force)
-        },
-        Some(TodoCommand::Rm { id }) => remove(store, project, &id),
+    /// The cursor an earlier page printed, to read on after.
+    #[getset(get_copy = "pub")]
+    cursor: Option<&'a str>,
+    /// The state todos and messages are kept in.
+    #[getset(get_copy = "pub")]
+    state: &'a dyn LocalState,
+    /// The project the todos belong to.
+    #[getset(get_copy = "pub")]
+    project: &'a ProjectRoot,
+    /// Who writes.
+    #[getset(skip)]
+    author: Author,
+    /// The flags a notice raises.
+    #[getset(get_copy = "pub")]
+    flags: &'a dyn MailFlags,
+    /// What wakes the agent a notice is for.
+    #[getset(get_copy = "pub")]
+    waker: &'a dyn MailWaker,
+}
+
+impl TodoRun<'_> {
+    /// Runs the action, returning what to print. Absent a subcommand, lists
+    /// one page of todos after the todo [`Self::cursor`] names.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when a title, id or cursor is invalid, a status
+    /// targets an unknown todo or one an agent holds, or the store cannot be
+    /// read or written.
+    pub fn run(self) -> Result<Answer, CliError> {
+        match &self.command {
+            None => list(
+                self.state(),
+                self.project(),
+                self.limit(),
+                self.cursor(),
+                epoch_now(),
+            ),
+            Some(TodoCommand::Add { title, deps }) => {
+                add(self.state(), self.project(), &self.author, title, deps)
+            },
+            Some(TodoCommand::Status { id, status, force }) => self.set_status(id, *status, *force),
+            Some(TodoCommand::Rm { id }) => self.remove(id),
+        }
+    }
+
+    /// Sets the status of the todo identified by `id`, overriding an
+    /// agent's live claim when `force` is set, and tells the agents waiting
+    /// on a todo the change made claimable or finished.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidTodoId`] for a blank id,
+    /// [`CliError::UnknownTodo`] when no todo has that id,
+    /// [`CliError::HeldByOther`] when an agent holds it and `force` is off,
+    /// or a store failure.
+    fn set_status(&self, id: &str, status: TodoStatus, force: bool) -> Result<Answer, CliError> {
+        let parsed = parse_id(id)?;
+        let change = TodoChange::builder()
+            .title(None)
+            .status(Some(status))
+            .force(force)
+            .build();
+        let written = self
+            .state()
+            .update_todo(self.project(), &self.author, &parsed, &change)?;
+        self.announce(written.notices());
+        match written.outcome().clone() {
+            TodoUpdate::Updated(updated) => Answer::of(
+                vec![Row::unlabeled(RowKind::Ok, format!("{parsed} is {status}"))],
+                &TodoView::at(&updated, epoch_now()),
+            ),
+            TodoUpdate::HeldBy { owner, expires_in } => Err(CliError::HeldByOther {
+                what: format!("todo '{parsed}'"),
+                owner,
+                expires_in,
+            }),
+            TodoUpdate::Missing => Err(CliError::UnknownTodo(id.to_string())),
+        }
+    }
+
+    /// Deletes the todo identified by `id`, telling its waiters and those
+    /// of the todos its removal made claimable. Deleting an absent todo is
+    /// not an error.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidTodoId`] for a blank id, or a store
+    /// failure.
+    fn remove(&self, id: &str) -> Result<Answer, CliError> {
+        let parsed = parse_id(id)?;
+        let written = self
+            .state()
+            .delete_todo(self.project(), &self.author, &parsed)?;
+        self.announce(written.notices());
+        let deleted = *written.outcome();
+        let row = if deleted {
+            Row::unlabeled(RowKind::Ok, format!("removed '{parsed}'"))
+        } else {
+            Row::unlabeled(RowKind::Hint, format!("no todo '{parsed}' to remove"))
+        };
+        Answer::of(vec![row], &json!({ ID: parsed.as_ref(), DELETED: deleted }))
+    }
+
+    /// Makes `notices` known to their agents, as a send does.
+    fn announce(&self, notices: &[Notice]) {
+        MailRoom::builder()
+            .mailbox(self.state())
+            .flags(self.flags())
+            .build()
+            .announce(notices, self.waker());
     }
 }
 
@@ -181,73 +280,16 @@ fn add(
     )
 }
 
-/// Sets the status of the todo identified by `id`; `force` overrides an
-/// agent's live claim.
-///
-/// # Errors
-/// Returns [`CliError::InvalidTodoId`] for a blank id, [`CliError::UnknownTodo`]
-/// when no todo has that id, [`CliError::HeldByOther`] when an agent holds it
-/// and `force` is off, or a store failure.
-fn set_status(
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    author: &Author,
-    id: &str,
-    status: TodoStatus,
-    force: bool,
-) -> Result<Answer, CliError> {
-    let parsed = parse_id(id)?;
-    let change = TodoChange::builder()
-        .title(None)
-        .status(Some(status))
-        .force(force)
-        .build();
-    match store
-        .update_todo(project, author, &parsed, &change)?
-        .outcome()
-        .clone()
-    {
-        TodoUpdate::Updated(updated) => Answer::of(
-            vec![Row::unlabeled(RowKind::Ok, format!("{parsed} is {status}"))],
-            &TodoView::at(&updated, epoch_now()),
-        ),
-        TodoUpdate::HeldBy { owner, expires_in } => Err(CliError::HeldByOther {
-            what: format!("todo '{parsed}'"),
-            owner,
-            expires_in,
-        }),
-        TodoUpdate::Missing => Err(CliError::UnknownTodo(id.to_string())),
-    }
-}
-
-/// Deletes the todo identified by `id`. Deleting an absent todo is not an error.
-///
-/// # Errors
-/// Returns [`CliError::InvalidTodoId`] for a blank id, or a store failure.
-fn remove(
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    id: &str,
-) -> Result<Answer, CliError> {
-    let parsed = parse_id(id)?;
-    let deleted = *store
-        .delete_todo(project, &Author::human(), &parsed)?
-        .outcome();
-    let row = if deleted {
-        Row::unlabeled(RowKind::Ok, format!("removed '{parsed}'"))
-    } else {
-        Row::unlabeled(RowKind::Hint, format!("no todo '{parsed}' to remove"))
-    };
-    Answer::of(vec![row], &json!({ ID: parsed.as_ref(), DELETED: deleted }))
-}
-
 #[cfg(test)]
 mod tests {
     use std::{fs, time::Duration};
 
     use muster_domain::{
-        coordination::{Claim, TodoLease},
-        port::StackStore,
+        coordination::{
+            AgentId, Claim, Message, MessageKind, TodoLease, WaitAction,
+            testing::{FakeMailFlags, RecordingWaker},
+        },
+        port::{MailFlags, Mailbox, StackStore},
     };
     use muster_store::{
         SqliteStore,
@@ -351,21 +393,139 @@ mod tests {
         );
     }
 
+    /// The run of `command` by the human over `store` in `root`, raising
+    /// `flags` and waking through `waker`.
+    fn run_of<'a>(
+        command: Option<TodoCommand>,
+        store: &'a SqliteStore,
+        root: &'a ProjectRoot,
+        flags: &'a FakeMailFlags,
+        waker: &'a RecordingWaker,
+    ) -> TodoRun<'a> {
+        TodoRun::builder()
+            .command(command)
+            .limit(PageSize::default())
+            .cursor(None)
+            .state(store)
+            .project(root)
+            .author(Author::human())
+            .flags(flags)
+            .waker(waker)
+            .build()
+    }
+
+    /// The agent waiting on a todo in the CLI tests.
+    fn waiter() -> AgentId {
+        AgentId::parse("waiter").unwrap()
+    }
+
+    /// The messages kept for the waiter.
+    fn told(store: &SqliteStore) -> Vec<Message> {
+        store
+            .messages(Some(&waiter()), None, 10)
+            .unwrap()
+            .entries()
+            .clone()
+    }
+
+    /// A todo waiting on two blockers, the waiter registered on it, and the
+    /// blockers' ids.
+    fn blocked_twice(store: &SqliteStore, root: &ProjectRoot) -> (String, String) {
+        let first = added_id(store, root, "first");
+        let second = added_id(store, root, "second");
+        let blocked = add(store, root, &Author::human(), "blocked", &[
+            first.clone(),
+            second.clone(),
+        ])
+        .unwrap()
+        .rows()[0]
+            .detail()
+            .clone();
+        store
+            .wait_for_todo(
+                root,
+                &waiter(),
+                &parse_id(&blocked).unwrap(),
+                WaitAction::Register,
+            )
+            .unwrap();
+        (first, second)
+    }
+
+    /// Finishing the last of two blockers with `muster todo status` tells
+    /// the waiter once, raising its flag and waking it.
+    #[test]
+    fn finishing_the_last_blocker_from_the_cli_tells_the_waiter() {
+        let (store, root, _scratch) = fixture();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        let (first, second) = blocked_twice(&store, &root);
+
+        for id in [first, second] {
+            let command = TodoCommand::Status {
+                id,
+                status: TodoStatus::Done,
+                force: false,
+            };
+            run_of(Some(command), &store, &root, &flags, &waker)
+                .run()
+                .unwrap();
+            if told(&store).is_empty() {
+                assert!(!flags.is_raised(&waiter()));
+            }
+        }
+
+        let told = told(&store);
+        assert_eq!(told.len(), 1);
+        assert_eq!(*told[0].kind(), MessageKind::TodoReady);
+        assert!(told[0].sender().is_human());
+        assert!(flags.is_raised(&waiter()));
+        assert_eq!(waker.woken().len(), 1);
+    }
+
+    /// Removing the last blocker with `muster todo rm` tells the waiter.
+    #[test]
+    fn removing_the_last_blocker_from_the_cli_tells_the_waiter() {
+        let (store, root, _scratch) = fixture();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        let (first, second) = blocked_twice(&store, &root);
+        run_of(
+            Some(TodoCommand::Status {
+                id: first,
+                status: TodoStatus::Done,
+                force: false,
+            }),
+            &store,
+            &root,
+            &flags,
+            &waker,
+        )
+        .run()
+        .unwrap();
+
+        run_of(
+            Some(TodoCommand::Rm { id: second }),
+            &store,
+            &root,
+            &flags,
+            &waker,
+        )
+        .run()
+        .unwrap();
+
+        assert_eq!(*told(&store)[0].kind(), MessageKind::TodoReady);
+        assert_eq!(waker.woken().len(), 1);
+    }
+
     /// Setting a status updates the listed line; an unknown id errors.
     #[test]
     fn status_updates_and_unknown_errors() {
         let (store, root, _scratch) = fixture();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
         let id = added_id(&store, &root, "task");
 
-        let ok = set_status(
-            &store,
-            &root,
-            &Author::human(),
-            &id,
-            TodoStatus::Done,
-            false,
-        )
-        .unwrap();
+        let ok = run_of(None, &store, &root, &flags, &waker)
+            .set_status(&id, TodoStatus::Done, false)
+            .unwrap();
         assert_eq!(ok.rows()[0].kind(), RowKind::Ok);
         assert_eq!(ok.json()["status"], "done");
         assert!(
@@ -377,10 +537,7 @@ mod tests {
 
         let unknown = TodoId::generate().unwrap();
         assert!(matches!(
-            set_status(
-                &store,
-                &root,
-                &Author::human(),
+            run_of(None, &store, &root, &flags, &waker).set_status(
                 unknown.as_ref(),
                 TodoStatus::Done,
                 false
@@ -394,24 +551,21 @@ mod tests {
     #[test]
     fn a_held_todo_needs_force() {
         let (store, root, _scratch) = fixture();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
         let id = added_id(&store, &root, "task");
         claim(&store, &root, "claude", &id);
 
-        let refused = set_status(
-            &store,
-            &root,
-            &Author::human(),
-            &id,
-            TodoStatus::Done,
-            false,
-        );
+        let refused =
+            run_of(None, &store, &root, &flags, &waker).set_status(&id, TodoStatus::Done, false);
         assert!(matches!(
             refused,
             Err(CliError::HeldByOther { ref owner, .. }) if owner == &Author::agent("claude")
         ));
         assert!(refused.unwrap_err().to_string().contains("--force"));
 
-        set_status(&store, &root, &Author::human(), &id, TodoStatus::Done, true).unwrap();
+        run_of(None, &store, &root, &flags, &waker)
+            .set_status(&id, TodoStatus::Done, true)
+            .unwrap();
         assert!(
             list(&store, &root, PageSize::default(), None, now())
                 .unwrap()
@@ -424,17 +578,12 @@ mod tests {
     #[test]
     fn list_aligns_titles_past_the_widest_status() {
         let (store, root, _scratch) = fixture();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
         let started = added_id(&store, &root, "started");
         let waiting = added_id(&store, &root, "waiting");
-        set_status(
-            &store,
-            &root,
-            &Author::human(),
-            &started,
-            TodoStatus::InProgress,
-            false,
-        )
-        .unwrap();
+        run_of(None, &store, &root, &flags, &waker)
+            .set_status(&started, TodoStatus::InProgress, false)
+            .unwrap();
 
         let listed = list(&store, &root, PageSize::default(), None, now()).unwrap();
         let lines: Vec<String> = listed.shown().lines().map(str::to_string).collect();
@@ -449,13 +598,20 @@ mod tests {
     #[test]
     fn remove_is_idempotent() {
         let (store, root, _scratch) = fixture();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
         let id = added_id(&store, &root, "task");
 
-        let first = remove(&store, &root, &id).unwrap();
+        let first = run_of(None, &store, &root, &flags, &waker)
+            .remove(&id)
+            .unwrap();
         assert_eq!(first.rows()[0].kind(), RowKind::Ok);
         assert_eq!(first.json()["deleted"], true);
         assert_eq!(
-            remove(&store, &root, &id).unwrap().rows()[0].kind(),
+            run_of(None, &store, &root, &flags, &waker)
+                .remove(&id)
+                .unwrap()
+                .rows()[0]
+                .kind(),
             RowKind::Hint
         );
     }
@@ -464,6 +620,7 @@ mod tests {
     #[test]
     fn blank_inputs_are_rejected() {
         let (store, root, _scratch) = fixture();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
         assert!(matches!(
             add(&store, &root, &Author::human(), "   ", &[]),
             Err(CliError::InvalidTodoTitle(_))
@@ -486,7 +643,7 @@ mod tests {
             Err(CliError::InvalidTodoId(_))
         ));
         assert!(matches!(
-            remove(&store, &root, "  "),
+            run_of(None, &store, &root, &flags, &waker).remove("  "),
             Err(CliError::InvalidTodoId(_))
         ));
     }

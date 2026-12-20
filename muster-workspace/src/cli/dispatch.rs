@@ -65,7 +65,7 @@ use super::{
         wait::{condition, wait_rows, wait_through},
         wait_args::WaitArgs,
     },
-    coordination::{kv::kv, lock::lock, message::MessageRun, note::note, todo::todo},
+    coordination::{kv::kv, lock::lock, message::MessageRun, note::note, todo::TodoRun},
     diagnose::{
         doctor::{
             any_failed, completions_probe, database_probe, doctor_report, error_chain,
@@ -369,16 +369,25 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
             limit,
             cursor,
             json,
-        }) => with_root(invocation, json, CommandName::Todo, |store, root| {
-            todo(
-                command,
-                limit,
-                cursor.as_deref(),
-                store,
-                root,
-                &Author::human(),
-            )
-        }),
+        }) => print_answer(
+            json,
+            CommandName::Todo,
+            invocation.store().and_then(|store| {
+                let project = invocation.project(store.as_ref())?;
+                let waker = invocation.ports().mail_waker(store.clone());
+                TodoRun::builder()
+                    .command(command)
+                    .limit(limit)
+                    .cursor(cursor.as_deref())
+                    .state(store.as_ref())
+                    .project(project.root())
+                    .author(Author::human())
+                    .flags(invocation.ports().mail_flags().as_ref())
+                    .waker(waker.as_ref())
+                    .build()
+                    .run()
+            }),
+        ),
         Some(Command::Kv {
             command,
             limit,

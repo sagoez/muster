@@ -1178,14 +1178,15 @@ claims it with `todo_claim`, and another waiter may take it first.
 
 A notice is a message of its kind, `todo-ready` or `todo-gone`, which
 `message_list` shows. Notices neither meet nor count toward the 200-unread
-limit, since an agent waits on at most 32 todos at once, and age out with
-mail. The inbox hook
+limit, since each answers a wait the agent asked for itself, and age out
+with mail. The inbox hook
 shows them before the mail block, as muster's own lines rather than mail
 from another agent, so `mail-trust` does not govern them: each answers the
 agent's own `todo_wait` and asks nothing of it. A notice to an agent that
 is gone waits out the retention like mail. A wait lasts the 7-day
 retention from when it was last asked, and asking again renews it, so
-an agent that ended leaves none behind for the next one under its name.
+an agent that ended leaves its waits behind for at most the retention: a
+new agent under its name is told them until then.
 A lease that runs out, or an import, is not a todo change, so a todo
 freed that way is told on the next todo change in its project. A todo is waited
 on only through MCP: `todo_wait` names the agent waiting, and the CLI is

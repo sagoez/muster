@@ -101,7 +101,7 @@ each recipient's flag and wakes it after commit, best effort.
 | Waited todo deleted | `todo-gone` notice to each waiter. |
 | Finished blocker reopened | Registrations already used stay used; before then nothing fires. |
 | Waiting agent gone | Message waits its retention; a wait lapses once not asked again for the retention, and keeps its agent until then. |
-| Inbox full | Notices skip `MAIL_WAITING_MAX`; bounded by `TODO_WAITS_MAX`. |
+| Inbox full | Notices skip `MAIL_WAITING_MAX`: each answers a wait the agent asked for itself. |
 | Several waiters | Each gets its own message and wake; the first claim wins. |
 | Waiter claims, takes or finishes the todo | Its own wait ends. |
 

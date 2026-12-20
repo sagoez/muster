@@ -774,6 +774,7 @@ mod tests {
         value::EpochSeconds,
     };
     use muster_os::test_wait::wait_until;
+    use muster_store::test_support::hold_writes;
 
     use super::*;
     use crate::{
@@ -1194,9 +1195,12 @@ mod tests {
             let after = added(fixture.server(), "after", &[&blocker]).await;
             waited(&waiter, &after).await;
 
+            let writes = hold_writes(&fixture.database());
             let mut call = Box::pin(fixture.server().todo_update(done(&blocker)));
             let first = future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
             assert!(first.is_pending());
+            drop(call);
+            drop(writes);
         });
 
         wait_until("the waiter woken", || fixture.waker().woken().len() == 1);

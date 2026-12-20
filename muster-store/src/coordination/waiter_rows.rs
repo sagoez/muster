@@ -805,6 +805,29 @@ mod tests {
         assert_eq!(waits(&scratch), 0);
     }
 
+    /// An agent whose waits all lapsed may wait again up to the most, with
+    /// no mail sent to prune them.
+    #[test]
+    fn lapsed_waits_leave_room_for_new_ones() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let blocker = add(&store, &root, "blocker", &[]);
+        for at in 0..TODO_WAITS_MAX {
+            let blocked = add(&store, &root, &format!("blocked {at}"), &[blocker
+                .id()
+                .clone()]);
+            wait(&store, &root, &waiter(), &blocked);
+        }
+        age(&scratch);
+        let later = add(&store, &root, "later", &[blocker.id().clone()]);
+
+        assert!(matches!(
+            wait(&store, &root, &waiter(), &later),
+            TodoWait::Waiting(_)
+        ));
+        assert_eq!(waits(&scratch), 1);
+    }
+
     /// An agent that takes or finishes the todo it waits on through an
     /// update ends its own wait, and is told nothing about its own work.
     #[test]

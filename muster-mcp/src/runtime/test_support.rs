@@ -72,6 +72,11 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    /// The database the fixture's store keeps.
+    pub fn database(&self) -> PathBuf {
+        self._dir.path().join(DATABASE)
+    }
+
     /// The binary the server's next open reads.
     pub fn binary(&self) -> PathBuf {
         self.binary.lock().unwrap().clone()

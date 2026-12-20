@@ -47,6 +47,14 @@ pub fn database(scratch: &TempDir) -> PathBuf {
     scratch.path().join(STATE_DIR).join(DATABASE_FILE)
 }
 
+/// A connection holding the write lock of the database at `database`, so
+/// every write waits until it is dropped.
+pub fn hold_writes(database: &Path) -> Connection {
+    let holder = Connection::open(database).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    holder
+}
+
 /// A store over a new database in a scratch directory, which also holds any
 /// project folders the test makes.
 pub fn fresh_store() -> (SqliteStore, TempDir) {

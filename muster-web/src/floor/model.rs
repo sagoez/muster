@@ -722,7 +722,7 @@ mod tests {
     use std::{slice, time::UNIX_EPOCH};
 
     use muster_domain::{
-        coordination::{AgentId, Author, EntryPosition, MessageBody, ScratchpadKey},
+        coordination::{AgentId, Author, EntryPosition, MessageBody, MessageKind, ScratchpadKey},
         process::{ProcessIcon, ProcessState, Readiness},
         project::Project,
         value::EpochSeconds,
@@ -1369,6 +1369,7 @@ mod tests {
             .recipient(AgentId::parse("bob").unwrap())
             .project(None)
             .body(MessageBody::try_new("the api is up").unwrap())
+            .kind(MessageKind::Mail)
             .sent_at(EpochSeconds::new(100))
             .build()
     }

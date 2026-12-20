@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX, MESSAGE_RETENTION,
+        AgentId, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX, MESSAGE_RETENTION, MessageKind,
         MESSAGES_KEPT_MAX, Message, MessageBody, Outgoing, SeenAgent, Sent, WAKE_CLAIM_LIFETIME,
     },
     port::Mailbox,
@@ -288,6 +288,7 @@ fn message_from_row(row: &Row) -> Result<Message, ConfigError> {
         .recipient(agent_from(&recipient)?)
         .project(project_from(row)?)
         .body(MessageBody::try_new(body).map_err(|error| refused(MESSAGE_BODY, &error))?)
+        .kind(MessageKind::Mail)
         .sent_at(epoch_from_secs(SEND_TIME, sent_at)?)
         .build())
 }

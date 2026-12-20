@@ -164,7 +164,7 @@ fn folder_shown(folder: &str) -> String {
 #[cfg(test)]
 mod tests {
     use muster_domain::{
-        coordination::{AgentId, Author, EntryPosition, MESSAGE_BODY_MAX_BYTES, MessageBody},
+        coordination::{AgentId, Author, EntryPosition, MESSAGE_BODY_MAX_BYTES, MessageBody, MessageKind},
         value::{EpochSeconds, ProjectRoot},
     };
     use strum::IntoEnumIterator;
@@ -191,6 +191,7 @@ mod tests {
                 ProjectRoot::try_new(format!("/{}{SHOP}", "deep/".repeat(200)).into()).unwrap(),
             ))
             .body(MessageBody::try_new(body).unwrap())
+            .kind(MessageKind::Mail)
             .sent_at(EpochSeconds::new(0))
             .build()
     }
@@ -244,6 +245,7 @@ mod tests {
             .recipient(AgentId::parse("bob").unwrap())
             .project(None)
             .body(MessageBody::try_new("for you").unwrap())
+            .kind(MessageKind::Mail)
             .sent_at(EpochSeconds::new(SESSION_START_S))
             .build();
         let delivery = Delivery::builder()

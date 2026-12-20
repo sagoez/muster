@@ -164,7 +164,9 @@ fn folder_shown(folder: &str) -> String {
 #[cfg(test)]
 mod tests {
     use muster_domain::{
-        coordination::{AgentId, Author, EntryPosition, MESSAGE_BODY_MAX_BYTES, MessageBody, MessageKind},
+        coordination::{
+            AgentId, Author, EntryPosition, MESSAGE_BODY_MAX_BYTES, MessageBody, MessageKind,
+        },
         value::{EpochSeconds, ProjectRoot},
     };
     use strum::IntoEnumIterator;

@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX, MESSAGE_RETENTION, MessageKind,
-        MESSAGES_KEPT_MAX, Message, MessageBody, Outgoing, SeenAgent, Sent, WAKE_CLAIM_LIFETIME,
+        AgentId, Author, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX, MESSAGE_RETENTION,
+        MESSAGES_KEPT_MAX, Message, MessageBody, MessageKind, Outgoing, SeenAgent, Sent,
+        WAKE_CLAIM_LIFETIME,
     },
     port::Mailbox,
     terminal_workspace::PaneAddress,
@@ -13,6 +14,7 @@ use muster_domain::{
 use muster_os::clock::epoch_now;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use strum::EnumProperty;
+use typed_builder::TypedBuilder;
 
 use crate::{
     coordination::coordination_rows::{author_from, collect},
@@ -27,15 +29,15 @@ use crate::{
 /// or after `:kept_since`, so mail past the retention never shows even
 /// when no send has pruned it yet.
 const SELECT_MESSAGE: &str = "\
-SELECT m.id, m.sender, m.recipient, p.root AS project, m.body, m.sent_at \
+SELECT m.id, m.sender, m.recipient, p.root AS project, m.body, m.kind, m.sent_at \
 FROM messages m LEFT JOIN projects p ON p.id = m.project_id \
 WHERE m.sent_at >= :kept_since";
 /// The property holding what a [`MessageRead`] adds to [`SELECT_MESSAGE`].
 const CLAUSE: &str = "clause";
 /// Stores a message, answering its id.
 const INSERT_MESSAGE: &str = "\
-INSERT INTO messages (sender, recipient, project_id, body, sent_at) \
-VALUES (:sender, :recipient, :project, :body, :now) RETURNING id";
+INSERT INTO messages (sender, recipient, project_id, body, kind, sent_at) \
+VALUES (:sender, :recipient, :project, :body, :kind, :now) RETURNING id";
 /// The pane of the agent named `:name` and its server, no row when it was
 /// never seen.
 const AGENT_SEEN: &str = "SELECT pane, pane_server FROM agents WHERE name = :name";
@@ -119,6 +121,8 @@ const PROJECT_ROOT: &str = "project root";
 const MESSAGE_ID: &str = "message id";
 /// What a stored message body is called in a refusal.
 const MESSAGE_BODY: &str = "message body";
+/// What a stored message kind is called in a refusal.
+const MESSAGE_KIND: &str = "message kind";
 /// What a stored send time is called in a refusal.
 const SEND_TIME: &str = "send time";
 /// What a stored time an agent was seen is called in a refusal.
@@ -282,13 +286,17 @@ fn message_from_row(row: &Row) -> Result<Message, ConfigError> {
     let recipient: String = row.get("recipient").map_err(db_error)?;
     let sent_at: i64 = row.get("sent_at").map_err(db_error)?;
     let body: String = row.get("body").map_err(db_error)?;
+    let kind: String = row.get("kind").map_err(db_error)?;
     Ok(Message::builder()
         .id(message_id(id)?)
         .sender(author_from(&sender)?)
         .recipient(agent_from(&recipient)?)
         .project(project_from(row)?)
         .body(MessageBody::try_new(body).map_err(|error| refused(MESSAGE_BODY, &error))?)
-        .kind(MessageKind::Mail)
+        .kind(
+            kind.parse::<MessageKind>()
+                .map_err(|error| corrupt(MESSAGE_KIND, error))?,
+        )
         .sent_at(epoch_from_secs(SEND_TIME, sent_at)?)
         .build())
 }
@@ -312,7 +320,7 @@ fn seen_agent_from_row(row: &Row) -> Result<SeenAgent, ConfigError> {
 ///
 /// # Errors
 /// Returns a [`ConfigError`] if the agents cannot be written.
-fn see(
+pub(crate) fn see(
     conn: &Connection,
     agent: &AgentId,
     project_id: Option<i64>,
@@ -391,14 +399,70 @@ fn ensure_room(
     Ok(())
 }
 
+/// The author a message from `sender` is stored as: an agent by its bare
+/// id, without its client name, or the human.
+pub(crate) fn bare_sender(sender: &Author) -> Author {
+    AgentId::of(sender).map_or_else(|| sender.clone(), |agent| agent.author())
+}
+
+/// One message as [`store_message`] writes it.
+#[derive(TypedBuilder)]
+pub(crate) struct MessageRow<'a> {
+    /// Who sends it, as [`bare_sender`] stores it.
+    sender: &'a Author,
+    /// The agent it is for.
+    recipient: &'a AgentId,
+    /// The row id of the project it is sent from, if any.
+    project_id: Option<i64>,
+    /// What it says.
+    body: &'a str,
+    /// Whether a sender wrote it or muster did.
+    kind: MessageKind,
+    /// When it is sent.
+    now: EpochSeconds,
+}
+
+/// Stores `row` and claims its recipient's wake, answering what the send
+/// came to, with `forgotten` the agents its pruning dropped.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the message or the wake claim cannot be
+/// written.
+pub(crate) fn store_message(
+    conn: &Connection,
+    row: &MessageRow<'_>,
+    forgotten: Vec<AgentId>,
+) -> Result<Sent, ConfigError> {
+    let id: i64 = conn
+        .query_row(
+            INSERT_MESSAGE,
+            named_params! {
+                ":sender": row.sender.label(),
+                ":recipient": row.recipient.as_ref(),
+                ":project": row.project_id,
+                ":body": row.body,
+                ":kind": row.kind.to_string(),
+                ":now": epoch_param(row.now),
+            },
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    let seen = seen_address(conn, row.recipient)?;
+    Ok(Sent::builder()
+        .id(message_id(id)?)
+        .recipient_seen(seen.is_some())
+        .recipient_address(seen.flatten())
+        .claims_wake(claim_wake(conn, row.recipient, id, row.now)?)
+        .forgotten(forgotten)
+        .build())
+}
+
 impl Mailbox for SqliteStore {
     fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError> {
         let (sender, recipient) = (message.sender(), message.recipient());
         let (project, body) = (message.project().as_ref(), message.body());
         let agent = AgentId::of(sender);
-        let bare = agent
-            .as_ref()
-            .map_or_else(|| sender.clone(), AgentId::author);
+        let bare = bare_sender(sender);
         self.write(|conn| {
             let now = epoch_now();
             let forgotten = prune(conn, now, MESSAGES_KEPT_MAX)?;
@@ -407,27 +471,18 @@ impl Mailbox for SqliteStore {
             if let Some(agent) = &agent {
                 see(conn, agent, project_id, now)?;
             }
-            let id: i64 = conn
-                .query_row(
-                    INSERT_MESSAGE,
-                    named_params! {
-                        ":sender": bare.label(),
-                        ":recipient": recipient.as_ref(),
-                        ":project": project_id,
-                        ":body": body.as_ref(),
-                        ":now": epoch_param(now),
-                    },
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
-            let seen = seen_address(conn, recipient)?;
-            Ok(Sent::builder()
-                .id(message_id(id)?)
-                .recipient_seen(seen.is_some())
-                .recipient_address(seen.flatten())
-                .claims_wake(claim_wake(conn, recipient, id, now)?)
-                .forgotten(forgotten)
-                .build())
+            store_message(
+                conn,
+                &MessageRow::builder()
+                    .sender(&bare)
+                    .recipient(recipient)
+                    .project_id(project_id)
+                    .body(body.as_ref())
+                    .kind(MessageKind::Mail)
+                    .now(now)
+                    .build(),
+                forgotten,
+            )
         })
     }
 

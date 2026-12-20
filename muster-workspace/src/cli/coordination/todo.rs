@@ -202,7 +202,11 @@ fn set_status(
         .status(Some(status))
         .force(force)
         .build();
-    match store.update_todo(project, author, &parsed, &change)? {
+    match store
+        .update_todo(project, author, &parsed, &change)?
+        .outcome()
+        .clone()
+    {
         TodoUpdate::Updated(updated) => Answer::of(
             vec![Row::unlabeled(RowKind::Ok, format!("{parsed} is {status}"))],
             &TodoView::at(&updated, epoch_now()),
@@ -226,7 +230,9 @@ fn remove(
     id: &str,
 ) -> Result<Answer, CliError> {
     let parsed = parse_id(id)?;
-    let deleted = store.delete_todo(project, &parsed)?;
+    let deleted = *store
+        .delete_todo(project, &Author::human(), &parsed)?
+        .outcome();
     let row = if deleted {
         Row::unlabeled(RowKind::Ok, format!("removed '{parsed}'"))
     } else {
@@ -509,7 +515,12 @@ mod tests {
             first.rows()
         );
         let id = TodoId::try_new(ids[1].as_str()).unwrap();
-        assert!(store.delete_todo(&root, &id).unwrap());
+        assert!(
+            *store
+                .delete_todo(&root, &Author::human(), &id)
+                .unwrap()
+                .outcome()
+        );
 
         let rest = list(&store, &root, two, Some(&cursor), now()).unwrap();
         assert_eq!(rest.json()["todos"][0]["id"], ids[2].as_str());

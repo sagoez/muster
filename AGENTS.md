@@ -232,8 +232,8 @@ What each part does:
 - **Driven adapters** - `muster-tracker` (`Trackers` over Linear's and Jira Cloud's APIs and
   `TokenSource` over the shell), `muster-store` (one `SqliteStore` implements
   every store port; its schema holds the `process_ports` table of declared
-  ports, the `process_after` table of each process's start order and the
-  `idle_stop_*` columns of `settings` and `projects`), `muster-terminal` (the
+  ports, the `process_after` table of each process's start order, the
+  `todo_waiters` table of the agents waiting on todos and the `idle_stop_*` columns of `settings` and `projects`), `muster-terminal` (the
   VT emulator, keyboard tracker and log line renderer), `muster-herdr` (the
   `TerminalWorkspace` and `MailWaker` ports over the herdr CLI, each call
   bounded and its child killed and reaped), and in `muster-workspace`:

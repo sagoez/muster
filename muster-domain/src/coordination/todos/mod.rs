@@ -9,6 +9,9 @@ mod todo_id;
 mod todo_status;
 mod todo_title;
 mod todo_update;
+mod todo_wait;
+mod todo_waits;
+mod written;
 
 pub use new_todo_title::*;
 pub use new_todo_title_error::*;
@@ -19,3 +22,6 @@ pub use todo_id::*;
 pub use todo_status::*;
 pub use todo_title::*;
 pub use todo_update::*;
+pub use todo_wait::*;
+pub use todo_waits::*;
+pub use written::*;

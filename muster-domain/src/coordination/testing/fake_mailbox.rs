@@ -10,7 +10,7 @@ use super::guarded::lock;
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Delivery, EntryPage, EntryPosition, Message, Outgoing, SeenAgent, Sent,
+        AgentId, Delivery, EntryPage, EntryPosition, Message, MessageKind, Outgoing, SeenAgent, Sent,
         WAKE_CLAIM_LIFETIME,
     },
     port::Mailbox,
@@ -122,6 +122,7 @@ impl Mailbox for FakeMailbox {
                 .recipient(message.recipient().clone())
                 .project(message.project().clone())
                 .body(message.body().clone())
+                .kind(MessageKind::Mail)
                 .sent_at(self.now())
                 .build(),
         );

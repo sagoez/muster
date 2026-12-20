@@ -4,7 +4,7 @@ use getset::Getters;
 use typed_builder::TypedBuilder;
 
 use crate::{
-    coordination::{AgentId, Author, EntryPosition, MessageBody},
+    coordination::{AgentId, Author, EntryPosition, MessageBody, MessageKind},
     value::{EpochSeconds, ONE_DAY, ProjectRoot},
 };
 
@@ -40,6 +40,8 @@ pub struct Message {
     project: Option<ProjectRoot>,
     /// What it says.
     body: MessageBody,
+    /// Whether a sender wrote it or muster did.
+    kind: MessageKind,
     /// When it was sent.
     sent_at: EpochSeconds,
 }

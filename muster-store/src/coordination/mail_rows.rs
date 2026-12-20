@@ -44,6 +44,8 @@ VALUES (:sender, :recipient, :project, :body, :kind, :now) RETURNING id";
 const AGENT_SEEN: &str = "SELECT pane, pane_server FROM agents WHERE name = :name";
 /// Drops every message sent before `:cut`.
 const DROP_AGED_MESSAGES: &str = "DELETE FROM messages WHERE sent_at < :cut";
+/// Drops every wait last asked before `:cut`.
+const DROP_AGED_WAITS: &str = "DELETE FROM todo_waiters WHERE since < :cut";
 /// Drops every agent last seen before `:cut` that waits on no todo,
 /// answering each one's name.
 const DROP_AGED_AGENTS: &str = "\
@@ -354,6 +356,7 @@ fn prune(
 ) -> Result<Vec<AgentId>, ConfigError> {
     let cut = named_params! { ":cut": kept_since(now) };
     conn.execute(DROP_AGED_MESSAGES, cut).map_err(db_error)?;
+    conn.execute(DROP_AGED_WAITS, cut).map_err(db_error)?;
     let names: Vec<String> = conn
         .prepare(DROP_AGED_AGENTS)
         .and_then(|mut statement| {

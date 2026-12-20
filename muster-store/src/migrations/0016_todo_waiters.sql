@@ -1,6 +1,6 @@
 -- The agents waiting on a todo, each told once when it can be claimed or is
--- gone, then forgotten. A wait goes with its todo, and with its agent once
--- the mailbox forgets it.
+-- gone, then forgotten. A wait goes with its todo, or once not asked again
+-- for the message retention.
 CREATE TABLE todo_waiters (
     project_id INTEGER NOT NULL,
     todo_id    TEXT    NOT NULL,

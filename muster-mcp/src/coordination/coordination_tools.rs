@@ -419,8 +419,9 @@ impl MusterMcp {
             stop waiting. Returns {waiting, ready, todo}; ready is true when it is claimable now, \
             and then nothing is stored. The message arrives once, like mail, and wakes you; it \
             does not claim the todo, so claim it with todo_claim, as another waiter may take it \
-            first. A todo finished or deleted while you wait is told too. At most \
-            <todo-waits-max> waits per agent; a done todo is refused."
+            first. A todo finished or deleted while you wait is told too. A wait lasts <message-retention-days> days; \
+            asking again renews it. At most <todo-waits-max> waits per agent; a done todo is \
+            refused."
     )]
     pub(super) async fn todo_wait(&self, Parameters(arg): Parameters<TodoWaitArg>) -> ToolResult {
         let id = todo_id(arg.id())?;

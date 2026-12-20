@@ -38,10 +38,12 @@ SELECT EXISTS (SELECT 1 FROM todo_waiters \
   WHERE project_id = :project AND todo_id = :todo AND agent = :agent)";
 /// How many todos `:agent` waits on, in any project.
 const COUNT_WAITS: &str = "SELECT count(*) FROM todo_waiters WHERE agent = :agent";
-/// Has `:agent` wait on the todo `:todo` of `:project` since `:now`.
+/// Has `:agent` wait on the todo `:todo` of `:project` from `:now`,
+/// renewing a wait it had.
 const ADD_WAIT: &str = "\
-INSERT OR IGNORE INTO todo_waiters (project_id, todo_id, agent, since) \
-VALUES (:project, :todo, :agent, :now)";
+INSERT INTO todo_waiters (project_id, todo_id, agent, since) \
+VALUES (:project, :todo, :agent, :now) \
+ON CONFLICT (project_id, todo_id, agent) DO UPDATE SET since = excluded.since";
 /// Opens the savepoint a notice pass runs in.
 const OPEN_NOTICES: &str = "SAVEPOINT todo_notices";
 /// Keeps what a notice pass wrote.
@@ -412,6 +414,14 @@ mod tests {
             .unwrap();
     }
 
+    /// Makes every wait and agent older than the message retention.
+    fn age(scratch: &TempDir) {
+        Connection::open(database(scratch))
+            .unwrap()
+            .execute_batch("UPDATE todo_waiters SET since = 0; UPDATE agents SET seen_at = 0;")
+            .unwrap();
+    }
+
     /// How many registrations the database holds.
     fn waits(scratch: &TempDir) -> i64 {
         Connection::open(database(scratch))
@@ -754,6 +764,60 @@ mod tests {
         store.send(&mail(0)).unwrap();
 
         assert_eq!(waits(&scratch), 1);
+    }
+
+    /// A wait not asked again within the retention lapses, and its agent
+    /// with it once unseen; asking again renews it.
+    #[test]
+    fn a_wait_lapses_after_the_retention_unless_asked_again() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let blocker = add(&store, &root, "blocker", &[]);
+        let blocked = add(&store, &root, "blocked", &[blocker.id().clone()]);
+        let renewed = add(&store, &root, "renewed", &[blocker.id().clone()]);
+        wait(&store, &root, &waiter(), &blocked);
+        wait(&store, &root, &waiter(), &renewed);
+        age(&scratch);
+        wait(&store, &root, &waiter(), &renewed);
+
+        store.send(&mail(0)).unwrap();
+
+        assert_eq!(waits(&scratch), 1);
+    }
+
+    /// An agent that takes or finishes the todo it waits on through an
+    /// update ends its own wait, and is told nothing about its own work.
+    #[test]
+    fn taking_or_finishing_the_waited_todo_ends_the_own_wait() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let held = add(&store, &root, "held", &[]);
+        set(&store, &root, &held, TodoStatus::InProgress);
+        wait(&store, &root, &waiter(), &held);
+        set(&store, &root, &held, TodoStatus::Pending);
+        let mine = add(&store, &root, "mine", &[]);
+        let blocker = add(&store, &root, "blocker", &[]);
+        let later = add(&store, &root, "later", &[blocker.id().clone()]);
+        wait(&store, &root, &waiter(), &later);
+        set(&store, &root, &blocker, TodoStatus::Done);
+        assert_eq!(inbox(&store, &waiter()).len(), 2);
+
+        wait(&store, &root, &waiter(), &mine);
+        set(&store, &root, &mine, TodoStatus::InProgress);
+        wait(&store, &root, &waiter(), &mine);
+        for status in [TodoStatus::InProgress, TodoStatus::Done] {
+            store
+                .update_todo(
+                    &root,
+                    &waiter().author(),
+                    mine.id(),
+                    &self::status(status, true),
+                )
+                .unwrap();
+        }
+
+        assert_eq!(inbox(&store, &waiter()).len(), 2);
+        assert_eq!(waits(&scratch), 0);
     }
 
     /// Unread notices leave room for mail: only mail counts toward the

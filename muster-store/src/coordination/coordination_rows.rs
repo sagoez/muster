@@ -698,6 +698,10 @@ impl CoordinationStore for SqliteStore {
                 return Ok(Written::quiet(update));
             };
             rewrite_todo(conn, project_id, changed)?;
+            let taken = *changed.status() != TodoStatus::Pending;
+            if let (true, Some(agent)) = (taken, AgentId::of(me)) {
+                waiter_rows::cancel(conn, wait_of(project_id, &agent, id))?;
+            }
             let scope = NoticeScope::builder()
                 .project_id(project_id)
                 .by(me)

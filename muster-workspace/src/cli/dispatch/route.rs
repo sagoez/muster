@@ -134,15 +134,24 @@ impl Dispatcher<'_> {
                 limit,
                 cursor,
                 json,
-            }) => self.with_root(json, CommandName::Todo, |store, root| {
-                Todos::builder()
-                    .store(store)
-                    .project(root)
-                    .author(&Author::human())
-                    .trackers(store)
-                    .build()
-                    .run(command, limit, cursor.as_deref())
-            }),
+            }) => Self::print_answer(
+                json,
+                CommandName::Todo,
+                self.invocation.store().and_then(|store| {
+                    let project = self.invocation.project(store.as_ref())?;
+                    let waker = self.invocation.ports().mail_waker(store.clone());
+                    Todos::builder()
+                        .store(store.as_ref())
+                        .project(project.root())
+                        .author(&Author::human())
+                        .trackers(store.as_ref())
+                        .mailbox(store.as_ref())
+                        .flags(self.invocation.ports().mail_flags().as_ref())
+                        .waker(waker.as_ref())
+                        .build()
+                        .run(command, limit, cursor.as_deref())
+                }),
+            ),
             Some(Command::Kv {
                 command,
                 limit,

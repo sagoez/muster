@@ -89,8 +89,9 @@ pick up where you left off.
 
 ## Record what you do
 
-- Pass `intent` to `todo_claim`: a claim that takes the todo records it
-  as the todo's first ledger entry.
+- Pass `intent` to `todo_claim` when you start: a claim that succeeds
+  records it as a ledger entry on the todo, each time you pass it, so
+  leave it out when renewing.
 - `ledger_note` writes an entry the next agent reads: `intent` when you
   start, `status` for progress others need, `decision` with its reason, and
   `handover` for what is left when you stop. Pass the todo's id to put it

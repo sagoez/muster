@@ -210,9 +210,9 @@ fn waited_todos(conn: &Connection, project_id: i64) -> Result<HashSet<TodoId>, C
         .collect()
 }
 
-/// Has `wait` stand from `now`, unless its todo is missing, done or
-/// claimable already, when any wait it had is dropped, or its agent waits
-/// on as many as it may.
+/// Has `wait` stand from `now`, unless its todo is missing, done, held by
+/// its own agent or claimable already, when any wait it had is dropped, or
+/// its agent waits on as many as it may.
 ///
 /// # Errors
 /// Returns a [`ConfigError`] if the todos or waits cannot be read or

@@ -182,7 +182,8 @@ pub trait CoordinationStore {
     /// `project`, as `action` says. Registering runs in one transaction with
     /// todo writes, so a todo claimable as it asks is answered ready and
     /// nothing is stored, and one that is not is told by the write that
-    /// makes it so. Either action answers missing when no todo has `id`.
+    /// makes it so; one the agent holds itself is refused. Either action
+    /// answers missing when no todo has `id`.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.

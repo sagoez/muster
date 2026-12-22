@@ -169,10 +169,9 @@ pub enum ToolError {
     /// The todo is done, so there is nothing to wait for.
     #[error("todo '{0}' is done; there is nothing to wait for")]
     TodoDone(String),
-    /// The caller holds the todo itself, so there is nothing to wait for.
-    #[error(
-        "you hold todo '{id}' yourself; there is nothing to wait for, finish or release it with {tool}"
-    )]
+    /// The caller holds the todo itself, so a wait on it could only be told
+    /// of its own release.
+    #[error("you hold todo '{id}' yourself; release it with {tool} to wait on it, or finish it")]
     HoldingTodo {
         /// The todo the caller holds.
         id: String,

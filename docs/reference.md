@@ -1157,9 +1157,10 @@ claims it with `todo_claim`, and another waiter may take it first.
   that makes it so, never neither.
 - The notice is stored in the same transaction as the todo change, through
   `todo_update`, `todo_delete`, `muster todo status`, `muster todo rm` or
-  `muster coordination import`, inside a savepoint: if it cannot be stored, only it is undone, the change
-  succeeds and the wait stands for the next todo change in the project,
-  unless the change deleted the waited todo, whose waits go with it.
+  `muster coordination import`, inside a savepoint: if it cannot be
+  stored, only it is undone, the change succeeds and the wait stands for
+  the next todo change in the project, unless the change deleted the
+  waited todo, whose waits go with it.
   The waiting agent's flag is raised and it is woken after the change, as
   for any message. An MCP server whose agent leaves during or right after
   the change waits up to 5 seconds for the change and its wakes before it

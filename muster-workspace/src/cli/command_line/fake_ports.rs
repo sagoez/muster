@@ -15,7 +15,6 @@ use muster_domain::{
         AgentMarkers, LocalState, MailFlags, MailWaker, PaneOccupant, SettingsReader,
         ShellRegistry, StateChangeNotifier, TerminalWorkspace,
     },
-    terminal_workspace::PaneOccupancy,
     value::{Pid, ProjectRoot},
 };
 use muster_os::{no_state_dir::NoStateDir, private_dir::claimed_by};
@@ -94,15 +93,6 @@ impl FakePorts {
         }
     }
 
-    /// These ports find `occupancy` in every terminal pane they are asked
-    /// about.
-    pub(crate) fn with_pane_running(self, occupancy: PaneOccupancy) -> Self {
-        Self {
-            occupant: Arc::new(FakePaneOccupant::running(occupancy)),
-            ..self
-        }
-    }
-
     /// These ports run straight from the hooked shell `pid`, working in
     /// `folder`.
     pub(crate) fn hooked_from(self, pid: Pid, folder: &Path) -> Self {
@@ -145,12 +135,6 @@ impl FakePorts {
     /// The notifier these ports hand out, to read what it was told.
     pub(super) fn notifier(&self) -> &RecordingNotifier {
         &self.notifier
-    }
-
-    /// The occupant check these ports hand out, to set what runs in a pane
-    /// and read which panes were asked about.
-    pub(crate) fn occupant(&self) -> &FakePaneOccupant {
-        &self.occupant
     }
 
     /// The wakes of every mail waker these ports handed out, oldest first.

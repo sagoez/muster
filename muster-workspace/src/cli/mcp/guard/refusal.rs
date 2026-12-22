@@ -5,8 +5,8 @@
 use muster_domain::{
     constants::{APP_NAME, MCP_SUBCOMMAND},
     coordination::{
-        AgentId, Author, ClaimState, HERDR_PANE_ENV, LOCK_NOTE_MAX_CHARS, LOCK_TTL_MAX, Lock,
-        MUSTER_AGENT_ENV, TODO_LEASE_MAX, Todo, TodoStatus,
+        AgentId, Author, ClaimState, LOCK_NOTE_MAX_CHARS, LOCK_TTL_MAX, Lock, MUSTER_AGENT_ENV,
+        TODO_LEASE_MAX, Todo, TodoStatus,
     },
     project::Project,
     text::{ListForm, Mark, ValueList},
@@ -155,7 +155,7 @@ pub fn refusal(
     if !fixes.is_empty() {
         let id = bounded(me.as_ref(), ID_MAX_BYTES);
         let command = Mark::Code.around(format!("{APP_NAME} {MCP_SUBCOMMAND}"));
-        let namers = ValueList::of_values([AS_FLAG, MUSTER_AGENT_ENV, HERDR_PANE_ENV])
+        let namers = ValueList::of_values([AS_FLAG, MUSTER_AGENT_ENV])
             .marked(Mark::Code)
             .written(ListForm::Either);
         fixes.push(format!(

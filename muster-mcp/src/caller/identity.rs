@@ -125,7 +125,7 @@ impl Identity {
                 named.clone()
             },
             (None, Some(served)) => served
-                .name_or_adopt(self.unhooked())
+                .name_or_adopt(self.unhooked(), &self.fallback)
                 .unwrap_or_else(|| self.fallback.clone()),
             (None, None) => self.unhooked().clone(),
         }
@@ -362,5 +362,20 @@ mod tests {
         let identity = Identity::new(None, &declared, None);
 
         assert_eq!(identity.author().label(), "designer");
+    }
+
+    /// A server adopting the pane's name for an agent no hook named never
+    /// takes it from another running agent, so two unhooked agents in one
+    /// pane stay two.
+    #[test]
+    fn a_server_never_adopts_a_pane_name_another_agent_holds() {
+        let markers = Arc::new(FakeAgentMarkers::default());
+        markers.mark_another(&AgentId::parse("herdr-pane-3").unwrap());
+        let identity = Identity::new(None, &in_herdr, Some(served(&markers, None)));
+
+        let label = identity.author().label().to_string();
+
+        assert_ne!(label, "herdr-pane-3");
+        assert!(label.starts_with("session-"), "{label}");
     }
 }

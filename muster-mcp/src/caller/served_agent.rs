@@ -31,15 +31,18 @@ impl ServedAgent {
         self.markers.name(&self.agent)
     }
 
-    /// The agent's name, giving it `fallback` when no hook has named it, so
-    /// what the server writes now stays the agent's and its hooks see the
-    /// same name. The agent is marked again first, for a server whose
+    /// The agent's name, giving it `preferred` when no hook has named it,
+    /// or `fallback` when another running agent already holds `preferred`,
+    /// so what the server writes now stays the agent's and its hooks see
+    /// the same name. The agent is marked again first, for a server whose
     /// marker could not be written at start. A hook that named it first
     /// keeps its name; none when the marker cannot be read or written.
-    pub fn name_or_adopt(&self, fallback: &AgentId) -> Option<AgentId> {
+    pub fn name_or_adopt(&self, preferred: &AgentId, fallback: &AgentId) -> Option<AgentId> {
         self.name().or_else(|| {
             self.serve(None);
-            let _ = self.markers.name_session(&self.agent, fallback);
+            let _ = self
+                .markers
+                .name_session_unless_held(&self.agent, preferred, fallback);
             self.name()
         })
     }

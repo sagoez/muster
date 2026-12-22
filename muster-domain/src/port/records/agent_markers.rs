@@ -39,7 +39,19 @@ pub trait AgentMarkers: Send + Sync {
     /// the name its environment gives.
     fn is_served(&self, agent: &AgentProcess) -> bool;
 
-    /// Whether another running agent's marker already holds `name`, so a
-    /// name taken from the environment never merges two agents.
-    fn held_by_another(&self, agent: &AgentProcess, name: &AgentId) -> bool;
+    /// Names `agent` `name`, derived from the pane it runs in, while its
+    /// marker has no name yet and no other running agent's marker holds
+    /// `name`; `fallback` otherwise. The check and the write are one step
+    /// under the markers lock, so two agents never both take a name.
+    /// Returns whether it wrote: never for an agent no server marked or one
+    /// already named.
+    ///
+    /// # Errors
+    /// Returns [`AgentMarkerError::Write`] when the marker cannot be written.
+    fn name_session_unless_held(
+        &self,
+        agent: &AgentProcess,
+        name: &AgentId,
+        fallback: &AgentId,
+    ) -> Result<bool, AgentMarkerError>;
 }

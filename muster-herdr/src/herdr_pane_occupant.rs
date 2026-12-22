@@ -9,8 +9,9 @@ use super::{
     herdr_call::call, herdr_workspace::herdr_program, pane_verb::PaneVerb, reply::PaneReply,
 };
 
-/// How long one herdr call may take; a hook waits on it.
-const OCCUPANT_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the one herdr call of a hook may take: a local socket answers
+/// at once, and a hook's watchdog ends it at three seconds.
+pub const OCCUPANT_CALL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// A [`PaneOccupant`] that asks the herdr server a pane belongs to which
 /// agent session runs in it.

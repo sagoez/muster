@@ -34,6 +34,12 @@ impl FakePaneOccupant {
         }
     }
 
+    /// Makes every later answer `occupancy`, as herdr's own hook reporting
+    /// a new session does.
+    pub fn run(&self, occupancy: PaneOccupancy) {
+        *lock(&self.occupancy) = occupancy;
+    }
+
     /// Every pane asked about so far, oldest first.
     pub fn asked(&self) -> Vec<PaneAddress> {
         lock(&self.asked).clone()

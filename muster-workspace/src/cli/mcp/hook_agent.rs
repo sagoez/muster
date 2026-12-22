@@ -5,7 +5,7 @@ use std::{
 
 use getset::CopyGetters;
 use muster_domain::{
-    coordination::{AgentId, AgentProcess},
+    coordination::{AgentId, AgentMarkerError, AgentProcess},
     port::{AgentMarkers, PaneOccupant},
     terminal_workspace::PaneAddress,
     value::Pid,
@@ -68,30 +68,52 @@ impl HookAgent<'_> {
     /// The name of `agent`, which a server marked, giving it its first name
     /// when it has none yet.
     fn marked_name(&self, agent: &AgentProcess) -> Option<AgentId> {
-        if self.markers.name(agent).is_none()
-            && let Some(name) = self.first_name(agent)
-        {
-            let _ = self.markers.name_session(agent, &name);
+        if self.markers.name(agent).is_none() {
+            let _ = self.name_first(agent);
         }
         self.markers.name(agent)
     }
 
-    /// The first name of `agent`, from the session the hook was handed: the
-    /// pane's when the pane is the agent's, else the session's own.
-    fn first_name(&self, agent: &AgentProcess) -> Option<AgentId> {
+    /// Gives `agent` its first name, from the session the hook was handed:
+    /// the pane's when the pane is the agent's and no running agent holds
+    /// it, else the session's own. An agent that cannot take the pane never
+    /// ends up unnamed in a pane, which its server would then adopt: a
+    /// session id too short to name it gets a random id.
+    ///
+    /// # Errors
+    /// Returns [`AgentMarkerError::Write`] when the marker cannot be written;
+    /// none for a hook handed no session.
+    fn name_first(&self, agent: &AgentProcess) -> Option<Result<bool, AgentMarkerError>> {
         let session = self.session?;
-        self.pane_name(agent, session)
-            .or_else(|| AgentId::of_session(session))
+        let pane = AgentId::of_pane(self.env);
+        let fallback =
+            AgentId::of_session(session).or_else(|| pane.is_some().then(AgentId::random))?;
+        Some(match self.claimable_pane(session) {
+            Some(pane) => self
+                .markers
+                .name_session_unless_held(agent, &pane, &fallback),
+            None => self.markers.name_session(agent, &fallback),
+        })
     }
 
-    /// The pane's name, when herdr says the pane runs `session`, or names
-    /// none, and no other live agent already has the name.
-    fn pane_name(&self, agent: &AgentProcess, session: &str) -> Option<AgentId> {
+    /// The pane's name, when herdr does not say another session runs there.
+    fn claimable_pane(&self, session: &str) -> Option<AgentId> {
         let address = PaneAddress::from_env(self.env)?;
         let pane = AgentId::of_pane(self.env)?;
-        (self.occupant.occupancy(&address).admits(session)
-            && !self.markers.held_by_another(agent, &pane))
-        .then_some(pane)
+        self.occupant
+            .occupancy(&address)
+            .admits(session)
+            .then_some(pane)
+    }
+
+    /// The herdr pane the agent runs in, when it took the pane's name: the
+    /// address a wake prompts. An agent that was refused the pane records
+    /// none, so mail for it never prompts the pane's own agent, and one
+    /// that took the pane keeps its address across a `/clear`, whatever
+    /// herdr names there by then.
+    pub fn pane_address(&self) -> Option<PaneAddress> {
+        let address = PaneAddress::from_env(self.env)?;
+        (self.resolve()? == AgentId::of_pane(self.env)?).then_some(address)
     }
 
     /// The agent above the hook a server marked, looked for until the wait
@@ -356,5 +378,78 @@ mod tests {
 
             assert_eq!(name.as_deref(), Some("herdr-pane-3"));
         }
+    }
+
+    /// The hook of an agent in the environment `in_herdr` handed `session`,
+    /// over `markers` and `occupant`.
+    fn hook_of<'a>(
+        markers: &'a FakeAgentMarkers,
+        occupant: &'a FakePaneOccupant,
+        session: &'a str,
+    ) -> HookAgent<'a> {
+        HookAgent::builder()
+            .markers(markers)
+            .occupant(occupant)
+            .env(&in_herdr)
+            .session(Some(session))
+            .hook(Pid::try_new(process::id()).unwrap())
+            .wait(Duration::ZERO)
+            .build()
+    }
+
+    /// The pane's own agent records the pane for wakes, and keeps it across
+    /// a `/clear` even when herdr, not yet told of the new session, still
+    /// names the old one: the address follows the name the agent took, not
+    /// a second look at herdr.
+    #[test]
+    fn the_pane_s_own_agent_keeps_its_address_across_a_clear() {
+        let markers = FakeAgentMarkers::above_agent();
+        markers.serve(&FakeAgentMarkers::agent(), None).unwrap();
+        let occupant = FakePaneOccupant::default();
+
+        let started = hook_of(&markers, &occupant, SESSION).pane_address();
+        occupant.run(PaneOccupancy::Session(
+            AgentSessionId::try_new(SESSION).unwrap(),
+        ));
+        let cleared = hook_of(&markers, &occupant, OTHER_SESSION).pane_address();
+
+        assert_eq!(started.map(|a| a.pane().to_string()), Some("3".to_owned()));
+        assert_eq!(cleared.map(|a| a.pane().to_string()), Some("3".to_owned()));
+        assert_eq!(occupant.asked().len(), 1);
+    }
+
+    /// An agent refused the pane records no address, whether herdr names
+    /// another session there or cannot vouch and the pane's name is held:
+    /// its mail never prompts the pane's own agent.
+    #[test]
+    fn an_agent_refused_the_pane_records_no_address() {
+        let named_elsewhere = FakeAgentMarkers::above_agent();
+        named_elsewhere
+            .serve(&FakeAgentMarkers::agent(), None)
+            .unwrap();
+        let held = FakeAgentMarkers::above_agent();
+        held.serve(&FakeAgentMarkers::agent(), None).unwrap();
+        held.mark_another(&AgentId::parse("herdr-pane-3").unwrap());
+
+        let elsewhere = hook_of(&named_elsewhere, &running(OTHER_SESSION), SESSION).pane_address();
+        let unvouched = hook_of(&held, &FakePaneOccupant::default(), SESSION).pane_address();
+
+        assert_eq!(elsewhere, None);
+        assert_eq!(unvouched, None);
+    }
+
+    /// An agent refused the pane whose session id is too short to name it
+    /// still never stays unnamed for its server to give the pane's name.
+    #[test]
+    fn a_refused_agent_with_a_short_session_id_is_not_left_to_the_pane() {
+        let markers = FakeAgentMarkers::above_agent();
+        markers.serve(&FakeAgentMarkers::agent(), None).unwrap();
+        let occupant = running(OTHER_SESSION);
+
+        let name = resolved_with(&markers, &occupant, &in_herdr, Some("default"));
+
+        let name = name.unwrap();
+        assert_ne!(name, "herdr-pane-3");
+        assert!(name.starts_with("session-"), "{name}");
     }
 }

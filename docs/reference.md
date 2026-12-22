@@ -876,8 +876,11 @@ the client's name (`claude-code@agent-6b73f9b0d2a1`). The name is the first of:
    first call. The marker then takes it, so the server's writes stay the
    agent's and its hooks see the same name.
 
-An agent that did not take its pane's name records no pane address either,
-so a wake prompt is never typed into the pane's own agent.
+An agent records the pane address a wake prompts only when it took the
+pane's name, and keeps it across a `/clear`, whatever herdr names in the
+pane by then; one refused the pane records none, so a wake prompt is never
+typed into the pane's own agent. A refused agent whose session id is too
+short to name it gets a random id, never the pane's.
 
 The MCP server knows no session id, so it and the hooks meet in a marker
 file, `agents/<pid>-<start>.agent` in the runtime folder the service

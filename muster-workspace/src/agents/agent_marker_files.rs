@@ -179,6 +179,16 @@ impl AgentMarkerFiles {
             .collect()
     }
 
+    /// Whether the marker of a running agent other than `agent` holds
+    /// `name`; the markers of `ended` agents are passed by, so a name its
+    /// last agent left behind never counts as held.
+    fn holds(&self, agent: &AgentProcess, name: &AgentId, ended: &[AgentProcess]) -> bool {
+        self.marked()
+            .into_iter()
+            .filter(|other| other != agent && !ended.contains(other))
+            .any(|other| self.read(&other).name() == Some(name))
+    }
+
     /// Removes the markers of `ended`, agents [`Self::ended`] found gone.
     fn prune(&self, ended: &[AgentProcess]) {
         for agent in ended {
@@ -233,14 +243,31 @@ impl AgentMarkers for AgentMarkerFiles {
         self.read(agent).is_marked()
     }
 
-    /// Markers of agents no longer running are passed by, so a name its
-    /// last agent left behind never counts as held.
-    fn held_by_another(&self, agent: &AgentProcess, name: &AgentId) -> bool {
+    /// The check and the write run under one hold of the markers lock, so
+    /// two agents racing for a pane's name never both take it; the ended
+    /// agents are found before the lock, as every probe of processes is.
+    fn name_session_unless_held(
+        &self,
+        agent: &AgentProcess,
+        name: &AgentId,
+        fallback: &AgentId,
+    ) -> Result<bool, AgentMarkerError> {
+        if self.read(agent) != MarkerState::Unnamed {
+            return Ok(false);
+        }
         let ended = self.ended();
-        self.marked()
-            .into_iter()
-            .filter(|other| other != agent && !ended.contains(other))
-            .any(|other| self.read(&other).name() == Some(name))
+        let _lock = self.lock().map_err(|error| failed(agent, &error))?;
+        if self.read(agent) != MarkerState::Unnamed {
+            return Ok(false);
+        }
+        let chosen = if self.holds(agent, name, &ended) {
+            fallback
+        } else {
+            name
+        };
+        let record = MarkerRecord::builder().name(chosen.clone()).build();
+        self.write(agent, &record.to_text())?;
+        Ok(true)
     }
 }
 
@@ -610,27 +637,46 @@ mod tests {
         assert!(!files.path(&agent).exists());
     }
 
-    /// A name is held by another agent only while that agent runs: the
-    /// agent's own marker never counts, and a marker an ended agent left
-    /// behind frees its name.
+    /// A pane's name goes to the first agent to ask for it: a later one
+    /// asking while the first runs gets its fallback, an agent never holds
+    /// its own name against itself, and a name an ended agent left behind
+    /// is free.
     #[test]
-    fn a_name_is_held_only_by_another_running_agent() {
+    fn a_name_goes_to_one_running_agent() {
         let files = ScratchMarkers::new();
         let me = this_agent(&files);
         let mut sleeper = Sleeper::start();
         let other = files.identify(sleeper.pid()).unwrap();
-        files.serve(&me, Some(&id("herdr-pane-3"))).unwrap();
-        files.serve(&other, Some(&id("herdr-pane-4"))).unwrap();
+        files.serve(&me, None).unwrap();
+        files.serve(&other, None).unwrap();
 
-        let own = files.held_by_another(&me, &id("herdr-pane-3"));
-        let taken = files.held_by_another(&me, &id("herdr-pane-4"));
-        let free = files.held_by_another(&me, &id("herdr-pane-5"));
+        let first = files
+            .name_session_unless_held(&other, &id("herdr-pane-3"), &id("agent-b"))
+            .unwrap();
+        let second = files
+            .name_session_unless_held(&me, &id("herdr-pane-3"), &id("agent-a"))
+            .unwrap();
+        let again = files
+            .name_session_unless_held(&me, &id("herdr-pane-3"), &id("agent-c"))
+            .unwrap();
+
+        assert!(first && second);
+        assert!(!again);
+        assert_eq!(files.name(&other), Some(id("herdr-pane-3")));
+        assert_eq!(files.name(&me), Some(id("agent-a")));
+
+        let left_behind = MarkerRecord::builder().name(id("herdr-pane-9")).build();
+        files.write(&gone(me), &left_behind.to_text()).unwrap();
+        let mut third_sleeper = Sleeper::start();
+        let third = files.identify(third_sleeper.pid()).unwrap();
+        files.serve(&third, None).unwrap();
+        let freed = files
+            .name_session_unless_held(&third, &id("herdr-pane-9"), &id("agent-d"))
+            .unwrap();
+        third_sleeper.stop();
         sleeper.stop();
-        let after_it_ended = files.held_by_another(&me, &id("herdr-pane-4"));
 
-        assert!(!own);
-        assert!(taken);
-        assert!(!free);
-        assert!(!after_it_ended);
+        assert!(freed);
+        assert_eq!(files.name(&third), Some(id("herdr-pane-9")));
     }
 }

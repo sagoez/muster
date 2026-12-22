@@ -68,7 +68,9 @@ impl AgentId {
 
     /// The id an agent names itself by, first match wins: `flag` (`--as`),
     /// [`MUSTER_AGENT_ENV`], then `herdr-pane-<HERDR_PANE_ID>`; none when
-    /// nothing names it, as a random id no other process can reproduce.
+    /// nothing names it, as a random id no other process can reproduce. The
+    /// pane step is the environment's word alone: an agent whose hooks name
+    /// it takes the pane's name only once herdr agrees.
     #[must_use]
     pub fn named(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
         Self::declared(flag, env).or_else(|| Self::of_pane(env))

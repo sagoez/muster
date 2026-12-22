@@ -151,9 +151,23 @@ impl AgentMarkers for FakeAgentMarkers {
         self.markers().contains_key(agent)
     }
 
-    fn held_by_another(&self, agent: &AgentProcess, name: &AgentId) -> bool {
-        self.markers()
+    fn name_session_unless_held(
+        &self,
+        agent: &AgentProcess,
+        name: &AgentId,
+        fallback: &AgentId,
+    ) -> Result<bool, AgentMarkerError> {
+        self.refusal(agent)?;
+        let mut markers = self.markers();
+        let held = markers
             .iter()
-            .any(|(other, held)| other != agent && held.as_ref() == Some(name))
+            .any(|(other, held)| other != agent && held.as_ref() == Some(name));
+        match markers.get_mut(agent) {
+            Some(marker @ None) => {
+                *marker = Some(if held { fallback } else { name }.clone());
+                Ok(true)
+            },
+            Some(Some(_)) | None => Ok(false),
+        }
     }
 }

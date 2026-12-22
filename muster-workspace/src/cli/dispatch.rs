@@ -36,6 +36,7 @@ use muster_domain::{
         ProjectRoot,
     },
 };
+use muster_herdr::OCCUPANT_CALL_TIMEOUT;
 use muster_os::{
     clock::epoch_now,
     path::{expand_home, home_dir},
@@ -1723,15 +1724,18 @@ fn pass_through(outcome: Result<Option<i32>, CliError>) {
     }
 }
 
-/// How many times the context's input and marker waits its deadline holds:
-/// as much again covers the marker's lock wait, a poll's overshoot and
-/// reading the state.
-const CONTEXT_HEADROOM_FACTOR: u128 = 2;
+/// What the context's deadline keeps beyond its waits, in milliseconds: the
+/// marker's lock wait, a poll's overshoot and reading the state.
+const CONTEXT_HEADROOM_MS: u128 = 1000;
 
-/// The context's waits for its input and its agent's marker, with their
-/// headroom, fit its deadline, so the watchdog never ends a healthy run.
+/// The context's waits for its input and its agent's marker, the one herdr
+/// call that names the agent, and their headroom fit its deadline, so the
+/// watchdog never ends a healthy run.
 const _: () = assert!(
-    CONTEXT_HEADROOM_FACTOR * (SESSION_INPUT_WAIT.as_millis() + SESSION_MARKER_WAIT.as_millis())
+    SESSION_INPUT_WAIT.as_millis()
+        + SESSION_MARKER_WAIT.as_millis()
+        + OCCUPANT_CALL_TIMEOUT.as_millis()
+        + CONTEXT_HEADROOM_MS
         <= CONTEXT_DEADLINE.as_millis()
 );
 

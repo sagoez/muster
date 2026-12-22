@@ -22,14 +22,18 @@ pub struct PaneAddress {
 }
 
 impl PaneAddress {
+    /// The pane `pane` at the server socket `server`; none unless the socket
+    /// path is absolute, as a relative one would name another server from
+    /// the folder it is read in.
+    pub fn at(pane: WorkspacePaneId, server: PathBuf) -> Option<Self> {
+        server.is_absolute().then_some(Self { pane, server })
+    }
+
     /// The herdr pane `env` names, with its server's socket; none unless
-    /// the pane is not blank and the socket path is absolute, as a relative
-    /// one would name another server from a sender's folder.
+    /// the pane is not blank and the socket path is absolute.
     pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Option<Self> {
         let pane = WorkspacePaneId::try_new(env(HERDR_PANE_ENV)?).ok()?;
-        let server =
-            Some(PathBuf::from(env(HERDR_SOCKET_ENV)?)).filter(|path| path.is_absolute())?;
-        Some(Self { pane, server })
+        Self::at(pane, PathBuf::from(env(HERDR_SOCKET_ENV)?))
     }
 }
 

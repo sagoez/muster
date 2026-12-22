@@ -1139,8 +1139,8 @@ herdr instance is reached too:
 | an idle or done agent, pane not focused, its input box an empty `❯` line between its two rules | submits `Muster typed this, not the user: new mail arrived for you. It is attached to this prompt, and if it is not, read it with message_list.` to it (`herdr agent prompt`); its UserPromptSubmit hook attaches the mail |
 | an idle agent with text at its prompt, or no prompt muster knows | a desktop notification: a nudge would send your draft with it |
 | an idle agent in the focused pane | a desktop notification: you may be typing there |
-| a working agent | nothing: its next hook shows the mail, or the next send finds it idle |
-| a blocked agent | nothing: a typed line never answers a permission prompt |
+| a working agent | nothing yet: its next hook shows the mail, and the service tries the nudge again once it idles |
+| a blocked agent | nothing yet: a typed line never answers a permission prompt, so the service nudges only once it idles |
 | no agent it knows, or no answer in time | a desktop notification: a line typed into a shell would run |
 | no such pane or server | nothing: the agent left with its pane |
 
@@ -1149,17 +1149,23 @@ the notification. An agent seen in no herdr pane gets it too, and a nudge
 herdr refuses falls back to one. A batch of unread mail wakes its agent
 once: the send that reaches the agent or you claims the wake, so the sends
 after it stay quiet until the agent is shown its mail, or for a minute at
-most, while a wake that reached no one, as for a working agent or with
-notifications off, leaves the next send to try again. A notification names
-the agent, never the sender, and shows only while `desktop-notifications`
+most, while a wake that reached no one, as for an agent that left its pane or
+with notifications off, leaves the next send to try again, and one that
+found the agent working keeps its claim, as the service tries it again.
+A notification names the agent, never the sender, and says why the agent
+was not prompted (no herdr pane on record, its pane focused, a draft at its
+prompt, herdr not reporting it waiting, herdr's answer unreadable, or herdr
+unreachable or refusing the prompt). It shows only while `desktop-notifications`
 is on; a send waits at most a second for it. The nudge names no sender
 either, as no sender is verified, and holds nothing a shell acts on.
 
 The checks are best effort. The pane is checked, then typed into, so you
 focusing it and typing in the second between can have the nudge land on
-your draft. And mail sent in the moment an agent ends its turn, while herdr
-still reports it working, waits for the agent's next prompt or the next
-send to it.
+your draft. Mail sent while herdr reports the agent working or blocked is
+shown by its hooks on its next step, and the running service also tries the
+wake again every 5 seconds for 10 minutes, nudging the agent once it idles
+while mail still waits; with no service running, the mail waits for the
+agent's next prompt or the next send to it.
 
 A reply wakes its recipient like any other message, so two agents can keep
 each other going. muster does not cap that: the letter tells each agent to

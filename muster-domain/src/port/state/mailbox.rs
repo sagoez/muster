@@ -61,6 +61,13 @@ pub trait Mailbox {
         limit: usize,
     ) -> Result<Delivery, ConfigError>;
 
+    /// Whether `recipient` has mail not yet delivered, read without seeing
+    /// the agent or writing anything.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read.
+    fn has_unread(&self, recipient: &AgentId) -> Result<bool, ConfigError>;
+
     /// Marks what `recipient` was shown delivered through `through`, never
     /// moving its mark back, and ends a wake claim taken by mail through
     /// it, as mail shown did the claim's work even when more remains; says

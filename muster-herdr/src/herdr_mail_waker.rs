@@ -1,8 +1,8 @@
 use std::{ffi::OsString, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
 use muster_domain::{
-    coordination::{MailArrival, Woken},
-    port::MailWaker,
+    coordination::{MailArrival, NoticeReason, Woken},
+    port::{MailNotice, MailWaker, WakeRetry},
     terminal_workspace::PaneAddress,
 };
 
@@ -34,42 +34,50 @@ const MAIL_NUDGE: &str = "Muster typed this, not the user: new mail arrived for 
 /// A [`MailWaker`] for agents in herdr panes: types [`MAIL_NUDGE`] into an
 /// idle agent's empty prompt, asking the herdr server the agent's pane
 /// belongs to, and tells the user through `fallback` when it cannot or
-/// should not type.
+/// should not type, and asks `retry` to try again once an agent mid-turn
+/// idles.
 pub struct HerdrMailWaker {
     /// The herdr binary.
     program: PathBuf,
     /// How long one call may take.
     timeout: Duration,
     /// What tells the user when typing is not the way.
-    fallback: Arc<dyn MailWaker + Send + Sync>,
+    fallback: Arc<dyn MailNotice + Send + Sync>,
+    /// What tries a wake again for an agent mid-turn.
+    retry: Arc<dyn WakeRetry + Send + Sync>,
 }
 
 impl HerdrMailWaker {
-    /// A waker on the herdr binary `env` names, falling back to `fallback`.
-    /// Needs no pane of its own: the sender may run outside herdr.
+    /// A waker on the herdr binary `env` names, falling back to `fallback`
+    /// and retrying through `retry`. Needs no pane of its own: the sender
+    /// may run outside herdr.
     pub fn from_env(
         env: impl Fn(&str) -> Option<OsString>,
-        fallback: Arc<dyn MailWaker + Send + Sync>,
+        fallback: Arc<dyn MailNotice + Send + Sync>,
+        retry: Arc<dyn WakeRetry + Send + Sync>,
     ) -> Self {
         Self {
             program: herdr_program(env),
             timeout: WAKE_CALL_TIMEOUT,
             fallback,
+            retry,
         }
     }
 
     /// A waker on `program`, bounded by `timeout`, falling back to
-    /// `fallback`.
+    /// `fallback` and retrying through `retry`.
     #[cfg(test)]
     pub(crate) fn with(
         program: PathBuf,
         timeout: Duration,
-        fallback: Arc<dyn MailWaker + Send + Sync>,
+        fallback: Arc<dyn MailNotice + Send + Sync>,
+        retry: Arc<dyn WakeRetry + Send + Sync>,
     ) -> Self {
         Self {
             program,
             timeout,
             fallback,
+            retry,
         }
     }
 
@@ -93,7 +101,9 @@ impl HerdrMailWaker {
                 |answer| Self::wake_described(&answer),
             );
         match wake {
-            PaneWake::Nudge if !self.shows_empty_prompt(address) => PaneWake::Notify,
+            PaneWake::Nudge => self
+                .prompt_blocker(address)
+                .map_or(PaneWake::Nudge, PaneWake::Notify),
             wake => wake,
         }
     }
@@ -102,7 +112,9 @@ impl HerdrMailWaker {
     /// a form muster cannot read is told the user.
     fn wake_described(answer: &str) -> PaneWake {
         serde_json::from_str::<PaneReply>(answer)
-            .map_or(PaneWake::Notify, |reply| PaneWake::of(&reply))
+            .map_or(PaneWake::Notify(NoticeReason::Unreadable), |reply| {
+                PaneWake::of(&reply)
+            })
     }
 
     /// The wake for a pane herdr did not describe because of `failure`: a
@@ -111,19 +123,24 @@ impl HerdrMailWaker {
     /// is told the user.
     fn wake_unanswered(failure: &HerdrFailure) -> PaneWake {
         let HerdrFailure::Exited { stderr, .. } = failure else {
-            return PaneWake::Notify;
+            return PaneWake::Notify(NoticeReason::HerdrFailed);
         };
         match serde_json::from_str::<ErrorReply>(stderr) {
             Ok(reply) if GoneCode::from_str(reply.error().code()).is_ok() => PaneWake::Leave,
-            _ => PaneWake::Notify,
+            _ => PaneWake::Notify(NoticeReason::HerdrFailed),
         }
     }
 
-    /// Whether the pane at `address` shows an empty input line.
-    fn shows_empty_prompt(&self, address: &PaneAddress) -> bool {
+    /// Why the pane at `address` is not safe to type into: a screen that
+    /// could not be read, or an input line holding a draft; none when it
+    /// shows an empty input line.
+    fn prompt_blocker(&self, address: &PaneAddress) -> Option<NoticeReason> {
         let args = PaneVerb::Read.args(&[address.pane().as_ref(), SOURCE_FLAG, VISIBLE_SOURCE]);
-        self.on_server(&args, address)
-            .is_ok_and(|screen| empty_prompt(&screen))
+        match self.on_server(&args, address) {
+            Ok(screen) if empty_prompt(&screen) => None,
+            Ok(_) => Some(NoticeReason::Draft),
+            Err(_) => Some(NoticeReason::HerdrFailed),
+        }
     }
 
     /// Submits [`MAIL_NUDGE`] to the agent in the pane at `address`, as one
@@ -138,18 +155,23 @@ impl MailWaker for HerdrMailWaker {
     /// Asks herdr about the agent's pane, never typing into a pane it does
     /// not report an idle agent in, so a pane reused by a shell since never
     /// runs the nudge as a command. A working agent is left to its hooks,
-    /// reaching no one now, so a later send tries again.
+    /// reaching no one now and asking for a retry once it idles.
     fn wake(&self, arrival: &MailArrival) -> Woken {
         let Some(address) = arrival
             .address()
             .as_ref()
             .filter(|address| addresses_a_pane(address.pane().as_ref()))
         else {
-            return self.fallback.wake(arrival);
+            return self.fallback.notify(arrival, NoticeReason::NoPane);
         };
         match self.wake_for(address) {
             PaneWake::Nudge if self.nudge(address) => Woken::Agent,
-            PaneWake::Nudge | PaneWake::Notify => self.fallback.wake(arrival),
+            PaneWake::Nudge => self.fallback.notify(arrival, NoticeReason::HerdrFailed),
+            PaneWake::Notify(reason) => self.fallback.notify(arrival, reason),
+            PaneWake::Busy => {
+                self.retry.retry_when_idle(arrival);
+                Woken::Busy
+            },
             PaneWake::Leave => Woken::Nobody,
         }
     }
@@ -158,7 +180,10 @@ impl MailWaker for HerdrMailWaker {
 #[cfg(test)]
 mod tests {
     use muster_domain::{
-        coordination::{AgentId, testing::RecordingWaker},
+        coordination::{
+            AgentId,
+            testing::{RecordingNotice, RecordingRetry},
+        },
         value::WorkspacePaneId,
     };
 
@@ -192,11 +217,20 @@ mod tests {
 
     /// A waker on `herdr`, bounded by `timeout`, and its fallback, which
     /// reaches the user.
-    fn waker(herdr: &FakeHerdr, timeout: Duration) -> (HerdrMailWaker, Arc<RecordingWaker>) {
-        let fallback = Arc::new(RecordingWaker::default());
-        fallback.reach(Woken::User);
-        let waker = HerdrMailWaker::with(herdr.program(), timeout, fallback.clone());
+    fn waker(herdr: &FakeHerdr, timeout: Duration) -> (HerdrMailWaker, Arc<RecordingNotice>) {
+        let (waker, fallback, _retry) = retrying_waker(herdr, timeout);
         (waker, fallback)
+    }
+
+    /// [`waker`] with the retries it asked for.
+    fn retrying_waker(
+        herdr: &FakeHerdr,
+        timeout: Duration,
+    ) -> (HerdrMailWaker, Arc<RecordingNotice>, Arc<RecordingRetry>) {
+        let fallback = Arc::new(RecordingNotice::default());
+        let retry = Arc::new(RecordingRetry::default());
+        let waker = HerdrMailWaker::with(herdr.program(), timeout, fallback.clone(), retry.clone());
+        (waker, fallback, retry)
     }
 
     /// herdr's description of [`PANE`] with `fields` beside its id.
@@ -254,7 +288,7 @@ mod tests {
             assert_eq!(herdr.socket(verb), SERVER, "{verb}");
         }
         assert_eq!(herdr.prompt_socket(), SERVER);
-        assert!(fallback.woken().is_empty());
+        assert!(fallback.noticed().is_empty());
     }
 
     /// The nudge holds no character a shell acts on, so typed into a pane a
@@ -280,7 +314,22 @@ mod tests {
         assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User);
 
         assert_eq!(herdr.calls(), up_to_the_screen());
-        assert_eq!(fallback.woken(), [arrival(Some(PANE))]);
+        assert_eq!(fallback.noticed(), [arrival(Some(PANE))]);
+        assert_eq!(fallback.reasons(), [NoticeReason::Draft]);
+    }
+
+    /// A screen herdr cannot read is not called a draft: the notice says
+    /// herdr failed.
+    #[test]
+    fn an_unreadable_screen_is_not_called_a_draft() {
+        let herdr = FakeHerdr::new();
+        herdr.answer("get", &described(IDLE));
+        herdr.refuse("read", OTHER_REFUSAL, 1);
+        let (waker, fallback) = waker(&herdr, AMPLE);
+
+        assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User);
+
+        assert_eq!(fallback.reasons(), [NoticeReason::HerdrFailed]);
     }
 
     /// A nudge herdr refuses falls back to telling the user.
@@ -294,7 +343,8 @@ mod tests {
 
         assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User);
 
-        assert_eq!(fallback.woken(), [arrival(Some(PANE))]);
+        assert_eq!(fallback.noticed(), [arrival(Some(PANE))]);
+        assert_eq!(fallback.reasons(), [NoticeReason::HerdrFailed]);
     }
 
     /// A focused pane, a pane with no agent herdr knows, and a pane herdr
@@ -302,9 +352,15 @@ mod tests {
     /// than being gone are never typed into: the user is told.
     #[test]
     fn a_pane_not_safe_to_type_into_tells_the_user() {
-        for fields in [
-            r#","agent_status":"idle","focused":true"#,
-            r#","agent_status":"unknown","focused":false"#,
+        for (fields, reason) in [
+            (
+                r#","agent_status":"idle","focused":true"#,
+                NoticeReason::Focused,
+            ),
+            (
+                r#","agent_status":"unknown","focused":false"#,
+                NoticeReason::NotWaiting,
+            ),
         ] {
             let herdr = FakeHerdr::new();
             herdr.answer("get", &described(fields));
@@ -313,9 +369,13 @@ mod tests {
             assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User, "{fields}");
 
             assert_eq!(herdr.calls(), [argv(&["pane", "get", PANE])], "{fields}");
-            assert_eq!(fallback.woken(), [arrival(Some(PANE))], "{fields}");
+            assert_eq!(fallback.noticed(), [arrival(Some(PANE))], "{fields}");
+            assert_eq!(fallback.reasons(), [reason], "{fields}");
         }
-        for (answer, refusal) in [("not json", None), ("", Some(OTHER_REFUSAL))] {
+        for (answer, refusal, reason) in [
+            ("not json", None, NoticeReason::Unreadable),
+            ("", Some(OTHER_REFUSAL), NoticeReason::HerdrFailed),
+        ] {
             let herdr = FakeHerdr::new();
             herdr.answer("get", answer);
             if let Some(refusal) = refusal {
@@ -323,7 +383,8 @@ mod tests {
             }
             let (waker, fallback) = waker(&herdr, AMPLE);
             assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User, "{answer}");
-            assert_eq!(fallback.woken(), [arrival(Some(PANE))], "{answer}");
+            assert_eq!(fallback.noticed(), [arrival(Some(PANE))], "{answer}");
+            assert_eq!(fallback.reasons(), [reason], "{answer}");
         }
     }
 
@@ -338,12 +399,12 @@ mod tests {
 
             assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::Nobody, "{refusal}");
 
-            assert!(fallback.woken().is_empty(), "{refusal}");
+            assert!(fallback.noticed().is_empty(), "{refusal}");
         }
     }
 
-    /// A working or blocked agent is left alone, reaching no one now: its
-    /// hooks show the mail, and a later send tries again.
+    /// A working or blocked agent is left alone, reaching no one yet: its
+    /// hooks show the mail, and a retry is asked for once it idles.
     #[test]
     fn a_working_or_blocked_agent_is_left_alone() {
         for status in ["working", "blocked"] {
@@ -352,12 +413,13 @@ mod tests {
                 "get",
                 &described(&format!(r#","agent_status":"{status}","focused":false"#)),
             );
-            let (waker, fallback) = waker(&herdr, AMPLE);
+            let (waker, fallback, retry) = retrying_waker(&herdr, AMPLE);
 
-            assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::Nobody, "{status}");
+            assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::Busy, "{status}");
+            assert_eq!(retry.retried(), [arrival(Some(PANE))], "{status}");
 
             assert_eq!(herdr.calls(), [argv(&["pane", "get", PANE])], "{status}");
-            assert!(fallback.woken().is_empty(), "{status}");
+            assert!(fallback.noticed().is_empty(), "{status}");
         }
     }
 
@@ -370,7 +432,7 @@ mod tests {
 
         assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User);
 
-        assert_eq!(fallback.woken(), [arrival(Some(PANE))]);
+        assert_eq!(fallback.noticed(), [arrival(Some(PANE))]);
     }
 
     /// An agent seen in no pane, or in one herdr would read as a flag, is
@@ -384,6 +446,7 @@ mod tests {
         assert_eq!(waker.wake(&arrival(Some("--help"))), Woken::User);
 
         assert!(herdr.calls().is_empty());
-        assert_eq!(fallback.woken(), [arrival(None), arrival(Some("--help"))]);
+        assert_eq!(fallback.noticed(), [arrival(None), arrival(Some("--help"))]);
+        assert_eq!(fallback.reasons(), [NoticeReason::NoPane; 2]);
     }
 }

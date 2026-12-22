@@ -364,6 +364,7 @@ fn in_process_service(
             .edits(Box::new(store))
             .listening(None)
             .shells(Arc::new(ShellFiles::under(&state_dir)))
+            .wakes(None)
             .exit_signals(None)
             .build();
         ServiceRuntime::run(singleton, deps)

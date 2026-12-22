@@ -13,12 +13,15 @@ use muster::{
     shell::ShellFiles,
     worktrees::GitWorktrees,
 };
-use muster_client::{OpenedState, RunningServiceNotifier, ServiceAccess, UserService, this_binary};
+use muster_client::{
+    OpenedState, RunningServiceNotifier, ServiceAccess, ServiceWakeRetry, UserService, this_binary,
+};
 use muster_domain::{
     config::ConfigError,
     port::{
-        AgentMarkers, LocalState, MailFlags, MailWaker, Notifier, PaneOccupant, PortOccupants,
-        SettingsReader, ShellRegistry, StateChangeNotifier, TerminalWorkspace, Worktrees,
+        AgentMarkers, LocalState, MailFlags, MailWaker, NoWakeRetry, Notifier, PaneOccupant,
+        PortOccupants, SettingsReader, ShellRegistry, StateChangeNotifier, TerminalWorkspace,
+        WakeRetry,
     },
     value::{Pid, ProjectRoot},
 };
@@ -37,7 +40,7 @@ use muster_protocol::{
     service::{ServiceVersion, endpoint},
 };
 use muster_service::{
-    HolderRunner, ProjectPorts, ServiceDeps, ServiceError, ServiceRuntime, Singleton,
+    HolderRunner, ProjectPorts, ServiceDeps, ServiceError, ServiceRuntime, Singleton, WakeDeps,
     redirect_stderr,
 };
 use muster_store::{DATABASE_FILE, ExistingDatabase, SqliteStore};
@@ -126,7 +129,10 @@ impl CliPorts for LocalPorts {
     }
 
     fn mail_waker(&self, settings: Arc<dyn SettingsReader + Send + Sync>) -> Arc<dyn MailWaker> {
-        Arc::new(mail_waker(settings))
+        Arc::new(mail_waker(
+            settings,
+            Arc::new(ServiceWakeRetry::new(CliPorts::service(self))),
+        ))
     }
 
     fn hooked_shell_in(&self, root: &ProjectRoot) -> Option<Pid> {
@@ -201,7 +207,10 @@ fn serve_mcp(launch: McpLaunch) -> Result<(), MusterError> {
         .mailbox(Arc::new(store.clone()))
         .ledger(Arc::new(store.clone()))
         .mail_flags(mail_flags())
-        .mail_waker(Arc::new(mail_waker(Arc::new(store.clone()))))
+        .mail_waker(Arc::new(mail_waker(
+            Arc::new(store.clone()),
+            Arc::new(ServiceWakeRetry::new(service.clone())),
+        )))
         .stacks(Arc::new(store.clone()))
         .settings(Arc::new(store.clone()))
         .edits(Arc::new(store))
@@ -238,11 +247,15 @@ fn mail_flags() -> Arc<dyn MailFlags> {
 
 /// What wakes an agent mail was sent to: a nudge submitted to its herdr
 /// pane when it waits idle there, else a desktop notice while `settings`
-/// allow.
-fn mail_waker(settings: Arc<dyn SettingsReader + Send + Sync>) -> HerdrMailWaker {
+/// allow. An agent mid-turn is asked again through `retry` once it idles.
+fn mail_waker(
+    settings: Arc<dyn SettingsReader + Send + Sync>,
+    retry: Arc<dyn WakeRetry + Send + Sync>,
+) -> HerdrMailWaker {
     HerdrMailWaker::from_env(
         |name| env::var_os(name),
         Arc::new(DesktopMailNotice::new(settings)),
+        retry,
     )
 }
 
@@ -331,6 +344,7 @@ fn run_service() -> Result<(), MusterError> {
     };
     let store = SqliteStore::open_default()?;
     let recorder_store = SqliteStore::open_default()?;
+    let wake_store = SqliteStore::open_default()?;
     let binary = env::current_exe()?;
     let launcher = ExecHolderLauncher::builder()
         .binary(binary.clone())
@@ -355,6 +369,15 @@ fn run_service() -> Result<(), MusterError> {
         .edits(Box::new(store))
         .listening(Some(Box::new(OsListeningPorts::default())))
         .shells(Arc::new(ShellFiles::under(&state_dir)))
+        .wakes(Some(
+            WakeDeps::builder()
+                .waker(Arc::new(mail_waker(
+                    Arc::new(wake_store.clone()),
+                    Arc::new(NoWakeRetry),
+                )))
+                .mailbox(Arc::new(wake_store))
+                .build(),
+        ))
         .exit_signals(Some(Signals::new(SERVICE_EXIT_SIGNALS)?))
         .build();
     Ok(ServiceRuntime::run(singleton, deps)?)

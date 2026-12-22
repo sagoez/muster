@@ -17,6 +17,7 @@ mod service_error;
 mod shells;
 pub mod supervisor;
 mod wait;
+mod wake;
 
 pub use event_loop::*;
 pub use events::*;
@@ -30,3 +31,4 @@ pub use sampling::*;
 pub use service_error::*;
 pub use shells::*;
 pub use wait::*;
+pub use wake::*;

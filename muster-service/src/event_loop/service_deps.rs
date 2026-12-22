@@ -10,6 +10,7 @@ use typed_builder::TypedBuilder;
 
 use crate::{
     event_loop::project_ports::ProjectPorts, holder_client::pool::holder_pool::HolderPool,
+    wake::WakeDeps,
 };
 
 /// What the service runs on. No `Getters`: the service takes it apart once.
@@ -57,6 +58,9 @@ pub struct ServiceDeps {
     /// The shells running muster's hook and the last report each made, read
     /// at start to know who is in which project; ended ones are forgotten.
     pub(super) shells: Arc<dyn ShellRegistry>,
+    /// What retries the wake of an agent that was mid-turn when mail arrived;
+    /// absent for a service that wakes no one, such as a test's.
+    pub(super) wakes: Option<WakeDeps>,
     /// The signals that stop the service as a client's stop does; absent
     /// for a service run inside another program, such as a test.
     pub(super) exit_signals: Option<Signals>,

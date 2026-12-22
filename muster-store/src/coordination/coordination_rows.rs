@@ -776,9 +776,7 @@ impl CoordinationStore for SqliteStore {
             let wait = wait_of(project_id, agent, id);
             match action {
                 WaitAction::Register => waiter_rows::register(conn, wait, epoch_now()),
-                WaitAction::Cancel => Ok(TodoWait::Cancelled {
-                    was_waiting: waiter_rows::cancel(conn, wait)?,
-                }),
+                WaitAction::Cancel => waiter_rows::withdraw(conn, wait),
             }
         })
     }

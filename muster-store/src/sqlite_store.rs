@@ -27,7 +27,7 @@ const NANOS_PER_MILLI: u128 = 1_000_000;
 pub const DATABASE_FILE: &str = "muster.db";
 /// How long a connection waits for another process's write lock before
 /// failing.
-const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 /// Pause before switching a fresh file to WAL again after another opener
 /// held its lock.
 const BUSY_RETRY: Duration = Duration::from_millis(10);

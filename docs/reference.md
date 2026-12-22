@@ -1165,7 +1165,10 @@ claims it with `todo_claim`, and another waiter may take it first.
 - Each wait tells once, then is gone. Waiting twice on one todo is one
   wait; `cancel=true` stops it, a wait answered ready or refused as done
   ends any it had, and claiming, taking or finishing the todo ends the
-  agent's own wait on it.
+  agent's own wait on it. A wait or a cancel on an id no todo has is
+  refused, naming the project's todo ids.
+- An agent waits on at most 32 todos at once, across every project; a
+  33rd is refused until it cancels one or one is told.
 
 | What happens | The waiters are told |
 |---|---|
@@ -1233,8 +1236,8 @@ The tools:
   `todo_delete`, `todo_wait` (see [Waiting on a todo](#waiting-on-a-todo)),
   `lock_acquire`, `lock_release`, `note_read`, `note_write`,
   `note_delete`, `kv_read`, `kv_write`, `kv_delete`. A note body holds at most
-  65536 characters, a value 4096, a todo title 500, a key 128, and a todo at
-  most 32 dependencies. Listings page with `limit` and `cursor`. Setting a todo
+  65536 characters, a value 4096, a todo title 500, a key 128, a todo at
+  most 32 dependencies, and an agent waits on at most 32 todos. Listings page with `limit` and `cursor`. Setting a todo
   `in-progress` claims it. They need a registered project and never register
   one: outside every project they fail and name `project_register`. Notes
   are the memory every agent on a project shares, so the server's

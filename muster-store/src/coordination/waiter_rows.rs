@@ -286,6 +286,21 @@ fn waits_of(conn: &Connection, agent: &AgentId) -> Result<i64, ConfigError> {
     .map_err(db_error)
 }
 
+/// Takes `wait` back, answering whether it stood, or that no todo has its
+/// id.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the todo cannot be read or the wait
+/// written.
+pub(super) fn withdraw(conn: &Connection, wait: Wait<'_>) -> Result<TodoWait, ConfigError> {
+    if find_todo(conn, wait.project_id(), wait.todo())?.is_none() {
+        return Ok(TodoWait::Missing);
+    }
+    Ok(TodoWait::Cancelled {
+        was_waiting: cancel(conn, wait)?,
+    })
+}
+
 /// Drops `wait`, answering whether it stood.
 ///
 /// # Errors
@@ -554,6 +569,16 @@ mod tests {
         });
         set(&store, &root, &blocker, TodoStatus::Done);
         assert!(inbox(&store, &waiter()).is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_missing_todo_is_missing() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let gone = add(&store, &root, "gone", &[]);
+        store.delete_todo(&root, &author(), gone.id()).unwrap();
+
+        assert_eq!(stop_waiting(&store, &root, &gone), TodoWait::Missing);
     }
 
     /// A waiter whose inbox is full of unread mail is still told.

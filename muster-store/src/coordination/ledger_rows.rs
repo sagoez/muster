@@ -46,6 +46,17 @@ DELETE FROM ledger WHERE project_id = :project AND at < :cut AND NOT (todo_id IS
 const DELETE_SURPLUS: &str = "\
 DELETE FROM ledger WHERE project_id = :project AND id NOT IN (\
     SELECT id FROM ledger WHERE project_id = :project ORDER BY id DESC LIMIT :keep)";
+/// Selects the entry columns [`EntryRow::read`] reads, the newest entry of
+/// each thread of `:project` whose todo is not done, newest first.
+const SELECT_THREADS: &str = "\
+SELECT l.id, l.agent, p.root AS project, l.todo_id, l.kind, l.detail, l.at \
+FROM ledger l JOIN projects p ON p.id = l.project_id \
+WHERE l.project_id = :project AND l.todo_id IS NOT NULL \
+  AND l.id = (SELECT MAX(m.id) FROM ledger m \
+              WHERE m.project_id = l.project_id AND m.todo_id = l.todo_id) \
+  AND EXISTS (SELECT 1 FROM todos t WHERE t.project_id = l.project_id \
+              AND t.id = l.todo_id AND t.status != 'done') \
+ORDER BY l.id DESC LIMIT :limit";
 /// The position a read starts after when none is given: before every entry.
 const PAGE_START: i64 = 0;
 /// What a stored agent name is called in a refusal.
@@ -134,6 +145,24 @@ impl Ledger for SqliteStore {
                 )
                 .map_err(db_error)?;
             EntryPosition::try_new(id).map_err(|error| refused(ENTRY_ID, &error))
+        })
+    }
+
+    fn open_threads(
+        &self,
+        project: &ProjectRoot,
+        limit: usize,
+    ) -> Result<Vec<Result<LedgerEntry, ConfigError>>, ConfigError> {
+        self.read(|conn| {
+            let project = require_project(conn, project)?.0;
+            let mut statement = conn.prepare(SELECT_THREADS).map_err(db_error)?;
+            let rows = statement
+                .query_map(
+                    named_params! { ":project": project, ":limit": count_param(limit) },
+                    |row| Ok(EntryRow::read(row)),
+                )
+                .map_err(db_error)?;
+            rows.map(|row| row.map_err(db_error)).collect()
         })
     }
 
@@ -448,5 +477,46 @@ mod tests {
             .unwrap();
 
         assert_eq!(count, 0);
+    }
+
+    /// Each todo that is not done shows its newest entry, newest first; a
+    /// done todo and a note on no todo show none.
+    #[test]
+    fn open_threads_show_the_newest_entry_of_each_unfinished_todo() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch);
+        let thread = open_thread(&store, &root);
+        store
+            .record(&entry(
+                &root,
+                AGENT,
+                Some(&thread),
+                LedgerKind::Intent,
+                "start",
+            ))
+            .unwrap();
+        store
+            .record(&entry(
+                &root,
+                AGENT,
+                Some(&thread),
+                LedgerKind::Handover,
+                "left off",
+            ))
+            .unwrap();
+        store
+            .record(&entry(&root, AGENT, None, LedgerKind::Status, "loose"))
+            .unwrap();
+
+        let open = store.open_threads(&root, 10).unwrap();
+        Connection::open(database(&scratch))
+            .unwrap()
+            .execute("UPDATE todos SET status = 'done'", [])
+            .unwrap();
+        let closed = store.open_threads(&root, 10).unwrap();
+
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].as_ref().unwrap().detail().to_string(), "left off");
+        assert!(closed.is_empty());
     }
 }

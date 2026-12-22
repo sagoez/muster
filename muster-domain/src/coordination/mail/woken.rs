@@ -5,7 +5,10 @@ pub enum Woken {
     Agent,
     /// The user, told the agent has mail.
     User,
-    /// No one: the agent was busy, or nothing could reach it or the user,
-    /// so a later send tries again.
+    /// No one yet: the agent is mid-turn, so its hooks show the mail on its
+    /// next step and a retry once it idles may prompt it.
+    Busy,
+    /// No one: nothing could reach the agent or the user, so a later send
+    /// tries again.
     Nobody,
 }

@@ -2,7 +2,7 @@ use std::{ffi::OsString, path::PathBuf, str::FromStr, sync::Arc, time::Duration}
 
 use muster_domain::{
     coordination::{MailArrival, Woken},
-    port::MailWaker,
+    port::{MailWaker, WakeRetry},
     terminal_workspace::PaneAddress,
 };
 
@@ -34,7 +34,8 @@ const MAIL_NUDGE: &str = "Muster typed this, not the user: new mail arrived for 
 /// A [`MailWaker`] for agents in herdr panes: types [`MAIL_NUDGE`] into an
 /// idle agent's empty prompt, asking the herdr server the agent's pane
 /// belongs to, and tells the user through `fallback` when it cannot or
-/// should not type.
+/// should not type, and asks `retry` to try again once an agent mid-turn
+/// idles.
 pub struct HerdrMailWaker {
     /// The herdr binary.
     program: PathBuf,
@@ -42,34 +43,41 @@ pub struct HerdrMailWaker {
     timeout: Duration,
     /// What tells the user when typing is not the way.
     fallback: Arc<dyn MailWaker + Send + Sync>,
+    /// What tries a wake again for an agent mid-turn.
+    retry: Arc<dyn WakeRetry + Send + Sync>,
 }
 
 impl HerdrMailWaker {
-    /// A waker on the herdr binary `env` names, falling back to `fallback`.
-    /// Needs no pane of its own: the sender may run outside herdr.
+    /// A waker on the herdr binary `env` names, falling back to `fallback`
+    /// and retrying through `retry`. Needs no pane of its own: the sender
+    /// may run outside herdr.
     pub fn from_env(
         env: impl Fn(&str) -> Option<OsString>,
         fallback: Arc<dyn MailWaker + Send + Sync>,
+        retry: Arc<dyn WakeRetry + Send + Sync>,
     ) -> Self {
         Self {
             program: herdr_program(env),
             timeout: WAKE_CALL_TIMEOUT,
             fallback,
+            retry,
         }
     }
 
     /// A waker on `program`, bounded by `timeout`, falling back to
-    /// `fallback`.
+    /// `fallback` and retrying through `retry`.
     #[cfg(test)]
     pub(crate) fn with(
         program: PathBuf,
         timeout: Duration,
         fallback: Arc<dyn MailWaker + Send + Sync>,
+        retry: Arc<dyn WakeRetry + Send + Sync>,
     ) -> Self {
         Self {
             program,
             timeout,
             fallback,
+            retry,
         }
     }
 
@@ -138,7 +146,7 @@ impl MailWaker for HerdrMailWaker {
     /// Asks herdr about the agent's pane, never typing into a pane it does
     /// not report an idle agent in, so a pane reused by a shell since never
     /// runs the nudge as a command. A working agent is left to its hooks,
-    /// reaching no one now, so a later send tries again.
+    /// reaching no one now and asking for a retry once it idles.
     fn wake(&self, arrival: &MailArrival) -> Woken {
         let Some(address) = arrival
             .address()
@@ -150,6 +158,10 @@ impl MailWaker for HerdrMailWaker {
         match self.wake_for(address) {
             PaneWake::Nudge if self.nudge(address) => Woken::Agent,
             PaneWake::Nudge | PaneWake::Notify => self.fallback.wake(arrival),
+            PaneWake::Busy => {
+                self.retry.retry_when_idle(arrival);
+                Woken::Busy
+            },
             PaneWake::Leave => Woken::Nobody,
         }
     }
@@ -158,7 +170,10 @@ impl MailWaker for HerdrMailWaker {
 #[cfg(test)]
 mod tests {
     use muster_domain::{
-        coordination::{AgentId, testing::RecordingWaker},
+        coordination::{
+            AgentId,
+            testing::{RecordingRetry, RecordingWaker},
+        },
         value::WorkspacePaneId,
     };
 
@@ -193,10 +208,20 @@ mod tests {
     /// A waker on `herdr`, bounded by `timeout`, and its fallback, which
     /// reaches the user.
     fn waker(herdr: &FakeHerdr, timeout: Duration) -> (HerdrMailWaker, Arc<RecordingWaker>) {
+        let (waker, fallback, _retry) = retrying_waker(herdr, timeout);
+        (waker, fallback)
+    }
+
+    /// [`waker`] with the retries it asked for.
+    fn retrying_waker(
+        herdr: &FakeHerdr,
+        timeout: Duration,
+    ) -> (HerdrMailWaker, Arc<RecordingWaker>, Arc<RecordingRetry>) {
         let fallback = Arc::new(RecordingWaker::default());
         fallback.reach(Woken::User);
-        let waker = HerdrMailWaker::with(herdr.program(), timeout, fallback.clone());
-        (waker, fallback)
+        let retry = Arc::new(RecordingRetry::default());
+        let waker = HerdrMailWaker::with(herdr.program(), timeout, fallback.clone(), retry.clone());
+        (waker, fallback, retry)
     }
 
     /// herdr's description of [`PANE`] with `fields` beside its id.
@@ -342,8 +367,8 @@ mod tests {
         }
     }
 
-    /// A working or blocked agent is left alone, reaching no one now: its
-    /// hooks show the mail, and a later send tries again.
+    /// A working or blocked agent is left alone, reaching no one yet: its
+    /// hooks show the mail, and a retry is asked for once it idles.
     #[test]
     fn a_working_or_blocked_agent_is_left_alone() {
         for status in ["working", "blocked"] {
@@ -352,9 +377,10 @@ mod tests {
                 "get",
                 &described(&format!(r#","agent_status":"{status}","focused":false"#)),
             );
-            let (waker, fallback) = waker(&herdr, AMPLE);
+            let (waker, fallback, retry) = retrying_waker(&herdr, AMPLE);
 
-            assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::Nobody, "{status}");
+            assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::Busy, "{status}");
+            assert_eq!(retry.retried(), [arrival(Some(PANE))], "{status}");
 
             assert_eq!(herdr.calls(), [argv(&["pane", "get", PANE])], "{status}");
             assert!(fallback.woken().is_empty(), "{status}");

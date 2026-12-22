@@ -5,8 +5,10 @@ mod mail_waker;
 mod notifier;
 mod pane_occupant;
 mod terminal_workspace;
+mod wake_retry;
 
 pub use mail_waker::*;
 pub use notifier::*;
 pub use pane_occupant::*;
 pub use terminal_workspace::*;
+pub use wake_retry::*;

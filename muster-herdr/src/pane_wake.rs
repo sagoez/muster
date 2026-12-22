@@ -10,9 +10,11 @@ pub(crate) enum PaneWake {
     /// Tell the user instead: the user may be typing there, or herdr knows
     /// no agent in it, and a line typed into a shell would run.
     Notify,
-    /// Nothing: a working agent's hooks show the mail on its next step, a
-    /// later send finds it idle, and a blocked one waits on a prompt no
-    /// typed line may answer.
+    /// Nothing yet: a working agent's hooks show the mail on its next step,
+    /// and a blocked one waits on a prompt no typed line may answer; either
+    /// may idle later, so the wake is tried again.
+    Busy,
+    /// Nothing: herdr says the pane or its server is gone.
     Leave,
 }
 
@@ -22,7 +24,7 @@ impl PaneWake {
         let pane = reply.result().pane();
         match (pane.agent_status(), pane.focused()) {
             (Some(AgentStatus::Idle | AgentStatus::Done), Some(false)) => Self::Nudge,
-            (Some(AgentStatus::Working | AgentStatus::Blocked), _) => Self::Leave,
+            (Some(AgentStatus::Working | AgentStatus::Blocked), _) => Self::Busy,
             _ => Self::Notify,
         }
     }
@@ -52,11 +54,11 @@ mod tests {
             (r#","agent_status":"idle""#, PaneWake::Notify),
             (
                 r#","agent_status":"working","focused":false"#,
-                PaneWake::Leave,
+                PaneWake::Busy,
             ),
             (
                 r#","agent_status":"blocked","focused":false"#,
-                PaneWake::Leave,
+                PaneWake::Busy,
             ),
             (
                 r#","agent_status":"unknown","focused":false"#,

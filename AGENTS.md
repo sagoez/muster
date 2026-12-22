@@ -292,7 +292,7 @@ muster-holder/src/     # the launcher; serve/ (the holder loop), clients/, child
   pty/                 # ProcessRunner via portable-pty
 muster-service/src/    # the per-user service
   event_loop/          # the runtime loop, its events and deps
-  instance/, events/, notice/, wait/, readiness/, output/, recording/, shells/, sampling/
+  instance/, events/, notice/, wait/, wake/ (retries the wake of an agent mid-turn when mail arrived), readiness/, output/, recording/, shells/, sampling/
   supervisor/          # one supervisor per loaded project: adopt/, launch/, run/, stack/, wait/, log_read/, screen/, usage/, testing/
   holder_client/       # the service's side of its holders: connection/, launch/, pool/
 muster-client/src/     # what both drivers share: connect/ (ServiceAccess, the client), startup/, lifecycle/ (process use cases), wait/, logs/, project/ (resolving -p, and the command words a pasted command names a project and a process with), OpenedState (what opening the state read-only found), and each feature's views

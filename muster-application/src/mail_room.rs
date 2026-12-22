@@ -55,7 +55,7 @@ impl MailRoom<'_> {
             .recipient(recipient.clone())
             .address(sent.recipient_address().clone())
             .build();
-        if waker.wake(&arrival) == Woken::Nobody {
+        if matches!(waker.wake(&arrival), Woken::Nobody | Woken::Busy) {
             let _ = self.mailbox.release_wake(recipient, sent.id());
         }
     }

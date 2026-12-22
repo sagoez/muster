@@ -1151,9 +1151,11 @@ either, as no sender is verified, and holds nothing a shell acts on.
 
 The checks are best effort. The pane is checked, then typed into, so you
 focusing it and typing in the second between can have the nudge land on
-your draft. And mail sent in the moment an agent ends its turn, while herdr
-still reports it working, waits for the agent's next prompt or the next
-send to it.
+your draft. Mail sent while herdr reports the agent working or blocked is
+shown by its hooks on its next step, and the running service also tries the
+wake again every 5 seconds for 10 minutes, nudging the agent once it idles
+while mail still waits; with no service running, the mail waits for the
+agent's next prompt or the next send to it.
 
 A reply wakes its recipient like any other message, so two agents can keep
 each other going. muster does not cap that: the letter tells each agent to

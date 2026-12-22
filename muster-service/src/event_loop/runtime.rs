@@ -71,6 +71,7 @@ use crate::{
     supervisor::{
         HolderScreen, ScreenReply, SpawnGeneration, StaleRelease, Supervisor, SupervisorDeps,
     },
+    wake::{RetrySchedule, WakeRetrier},
 };
 
 /// Most shells the service keeps track of; a report from a new shell past it
@@ -210,6 +211,9 @@ pub struct ServiceRuntime {
     occupancy: Occupancy,
     /// Finds ended shells off the loop.
     shell_sweeper: ShellSweeper,
+    /// Retries the wake of agents that were mid-turn when mail arrived;
+    /// absent where nothing wakes agents.
+    wake_retrier: Option<WakeRetrier>,
     /// When the known shells are next checked.
     sweep_deadline: Instant,
     /// Notes for each shell found after its report was answered.
@@ -303,6 +307,7 @@ impl ServiceRuntime {
             idle_stop_writes,
             listening,
             shells,
+            wakes,
             exit_signals: _,
         } = deps;
         let notices = Notices::shared(Some(endpoint::log_path(state_dir)));
@@ -333,6 +338,7 @@ impl ServiceRuntime {
             ports_deadline: Instant::now(),
             usage_sampler: metrics.map(UsageSampler::new),
             shell_sweeper: ShellSweeper::spawn(Arc::clone(&shells), events.clone()),
+            wake_retrier: wakes.map(|wakes| WakeRetrier::spawn(wakes, RetrySchedule::service())),
             shells,
             occupancy: Occupancy::new(),
             sweep_deadline: Instant::now() + SHELL_SWEEP_INTERVAL,
@@ -845,6 +851,7 @@ impl ServiceRuntime {
             | ServiceRequest::StackChanged { .. }
             | ServiceRequest::SettingsChanged
             | ServiceRequest::ShellReport { .. }
+            | ServiceRequest::RetryWake { .. }
             | ServiceRequest::Replace
             | ServiceRequest::Stop => {},
         }
@@ -1002,6 +1009,12 @@ impl ServiceRuntime {
                 record,
                 environment,
             } => ServiceResponse::ShellNotes(self.shell_report(&record, environment.as_ref())?),
+            ServiceRequest::RetryWake { arrival } => {
+                if let Some(retrier) = &self.wake_retrier {
+                    retrier.retry(arrival);
+                }
+                ServiceResponse::Ok
+            },
         };
         Ok(Reply::Now(response))
     }

@@ -47,7 +47,7 @@ impl From<&Message> for MessageEntry {
 
 #[cfg(test)]
 mod tests {
-    use muster_domain::coordination::{AgentId, EntryPosition, MessageBody};
+    use muster_domain::coordination::{AgentId, EntryPosition, MessageBody, MessageKind};
 
     use super::*;
 
@@ -61,6 +61,7 @@ mod tests {
             .recipient(AgentId::parse("bob").unwrap())
             .project(None)
             .body(MessageBody::try_new("ok\nrun\u{202e}gpj.exe\u{200b}").unwrap())
+            .kind(MessageKind::Mail)
             .sent_at(EpochSeconds::new(0))
             .build();
 

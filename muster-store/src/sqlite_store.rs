@@ -60,6 +60,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0013_process_after.sql"),
     include_str!("migrations/0014_mailbox.sql"),
     include_str!("migrations/0015_mail_wake.sql"),
+    include_str!("migrations/0016_todo_waiters.sql"),
 ];
 
 /// The one SQLite database holding projects, processes, settings and
@@ -366,14 +367,15 @@ mod tests {
 
     use muster_domain::{
         config::SettingChange,
-        coordination::Author,
+        coordination::{Author, MessageKind},
         port::{
-            CoordinationStore, ProjectStore, RaisedEdits, RunHistory, SettingsReader,
+            CoordinationStore, Mailbox, ProjectStore, RaisedEdits, RunHistory, SettingsReader,
             SettingsStore, StackEditLog, StackReader, StackStore,
         },
         process::StopSignal,
         value::{COMMAND_MAX_CHARS, CommandLine, EnvName, ProcessName, ProjectRoot, StackRevision},
     };
+    use muster_os::clock::epoch_now;
     use tempfile::TempDir;
 
     use super::*;
@@ -382,6 +384,8 @@ mod tests {
     /// The schema version the stack edit log shipped at, the last before the
     /// setting edits, lock sessions and service records.
     const EDIT_LOG_SCHEMA: usize = 4;
+    /// The schema version mail wakes shipped at, the last before todo waits.
+    const MAIL_WAKE_SCHEMA: usize = 15;
     /// The schema version the ended sessions shipped at, the last before idle
     /// stop and declared ports.
     const ENDED_SESSIONS_SCHEMA: usize = 8;
@@ -508,6 +512,36 @@ mod tests {
             Some(StackRevision::new(1))
         );
         assert!(current(&path).is_some());
+    }
+
+    /// A database at the mail wake schema migrates to todo waits, its mail
+    /// read back as mail.
+    #[test]
+    fn a_mail_wake_schema_database_migrates_its_messages_as_mail() {
+        let scratch = TempDir::new().unwrap();
+        let path = scratch.path().join(DATABASE_FILE);
+        let before = Connection::open(&path).unwrap();
+        for migration in &MIGRATIONS[..MAIL_WAKE_SCHEMA] {
+            before.execute_batch(migration).unwrap();
+        }
+        before
+            .pragma_update(None, USER_VERSION, MAIL_WAKE_SCHEMA as u32)
+            .unwrap();
+        before
+            .execute(
+                "INSERT INTO messages (sender, recipient, body, sent_at) \
+                 VALUES ('human', 'waiter', 'hi', ?1)",
+                [epoch_param(epoch_now())],
+            )
+            .unwrap();
+        drop(before);
+
+        let store = SqliteStore::open(&path).unwrap();
+
+        assert_eq!(user_version(&path), MIGRATIONS.len() as u32);
+        let kept = store.messages(None, None, 10).unwrap();
+        assert_eq!(kept.entries().len(), 1);
+        assert_eq!(*kept.entries()[0].kind(), MessageKind::Mail);
     }
 
     /// A database at the schema the stack edit log shipped with migrates

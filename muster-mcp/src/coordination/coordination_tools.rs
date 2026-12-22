@@ -392,7 +392,11 @@ impl MusterMcp {
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let store = deps.coordination().as_ref();
-                match store.update_todo(project.root(), &me, &id, &change)? {
+                match store
+                    .update_todo(project.root(), &me, &id, &change)?
+                    .outcome()
+                    .clone()
+                {
                     TodoUpdate::Updated(todo) => Ok(todo),
                     TodoUpdate::HeldBy { owner, expires_in } => Err(ToolError::HeldByOther {
                         id: id.to_string(),
@@ -412,11 +416,15 @@ impl MusterMcp {
     )]
     pub(super) async fn todo_delete(&self, Parameters(arg): Parameters<TodoIdArg>) -> ToolResult {
         let id = todo_id(arg.id())?;
+        let me = self.identity.author();
         let deleted = {
             let id = id.clone();
             self.blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
-                Ok(deps.coordination().delete_todo(project.root(), &id)?)
+                Ok(*deps
+                    .coordination()
+                    .delete_todo(project.root(), &me, &id)?
+                    .outcome())
             })
             .await?
         };

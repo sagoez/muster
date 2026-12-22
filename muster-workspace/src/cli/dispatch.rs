@@ -36,6 +36,7 @@ use muster_domain::{
         ProjectRoot,
     },
 };
+use muster_herdr::OCCUPANT_CALL_TIMEOUT;
 use muster_os::{
     clock::epoch_now,
     path::{expand_home, home_dir},
@@ -95,7 +96,7 @@ use super::{
             memory_file::{CLAUDE_CONFIG_DIR_ENV, claude_dir},
         },
         hook_agent::{HookAgent, SESSION_MARKER_WAIT},
-        hook_run::{hook_input, print_reply},
+        hook_run::{HOOK_DEADLINE, hook_input, print_reply},
         inbox::inbox_answer::InboxAnswer,
         mcp_command::McpCommand,
         mcp_launch::McpLaunch,
@@ -1723,15 +1724,25 @@ fn pass_through(outcome: Result<Option<i32>, CliError>) {
     }
 }
 
-/// How many times the context's input and marker waits its deadline holds:
-/// as much again covers the marker's lock wait, a poll's overshoot and
-/// reading the state.
-const CONTEXT_HEADROOM_FACTOR: u128 = 2;
+/// What the context's deadline keeps beyond its waits, in milliseconds: the
+/// marker's lock wait, a poll's overshoot and reading the state.
+const CONTEXT_HEADROOM_MS: u128 = 1000;
 
-/// The context's waits for its input and its agent's marker, with their
-/// headroom, fit its deadline, so the watchdog never ends a healthy run.
+/// A hook's wait for its agent's marker, the one herdr call that names the
+/// agent, and their headroom fit the hook's deadline.
 const _: () = assert!(
-    CONTEXT_HEADROOM_FACTOR * (SESSION_INPUT_WAIT.as_millis() + SESSION_MARKER_WAIT.as_millis())
+    SESSION_MARKER_WAIT.as_millis() + OCCUPANT_CALL_TIMEOUT.as_millis() + CONTEXT_HEADROOM_MS
+        <= HOOK_DEADLINE.as_millis()
+);
+
+/// The context's waits for its input and its agent's marker, the one herdr
+/// call that names the agent, and their headroom fit its deadline, so the
+/// watchdog never ends a healthy run.
+const _: () = assert!(
+    SESSION_INPUT_WAIT.as_millis()
+        + SESSION_MARKER_WAIT.as_millis()
+        + OCCUPANT_CALL_TIMEOUT.as_millis()
+        + CONTEXT_HEADROOM_MS
         <= CONTEXT_DEADLINE.as_millis()
 );
 
@@ -1772,9 +1783,11 @@ fn print_session_context(invocation: &Invocation<'_>) {
 fn session_agent(invocation: &Invocation<'_>) -> Option<AgentId> {
     let input = SessionStartInput::from_stdin(SESSION_INPUT_WAIT);
     let markers = invocation.ports().agent_markers();
+    let occupant = invocation.ports().pane_occupant();
     let hook = Pid::try_new(own_pid()).ok()?;
     HookAgent::builder()
         .markers(markers.as_ref())
+        .occupant(occupant.as_ref())
         .env(&|key| env::var(key).ok())
         .session(input.as_ref().and_then(SessionStartInput::session))
         .hook(hook)

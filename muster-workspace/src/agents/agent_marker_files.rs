@@ -10,6 +10,7 @@ use std::{
 use muster_domain::{
     coordination::{AgentId, AgentMarkerError, AgentProcess},
     port::AgentMarkers,
+    terminal_workspace::AgentSessionId,
     value::Pid,
 };
 use muster_os::{
@@ -179,6 +180,25 @@ impl AgentMarkerFiles {
             .collect()
     }
 
+    /// The markers of the running agents other than `agent`: those of
+    /// `ended` agents are passed by, so what an agent left behind never
+    /// counts as held.
+    fn others(&self, agent: &AgentProcess, ended: &[AgentProcess]) -> Vec<MarkerState> {
+        self.marked()
+            .into_iter()
+            .filter(|other| other != agent && !ended.contains(other))
+            .map(|other| self.read(&other))
+            .collect()
+    }
+
+    /// Whether the marker of a running agent other than `agent` holds
+    /// `name`.
+    fn holds(&self, agent: &AgentProcess, name: &AgentId, ended: &[AgentProcess]) -> bool {
+        self.others(agent, ended)
+            .iter()
+            .any(|other| other.name() == Some(name))
+    }
+
     /// Removes the markers of `ended`, agents [`Self::ended`] found gone.
     fn prune(&self, ended: &[AgentProcess]) {
         for agent in ended {
@@ -232,6 +252,60 @@ impl AgentMarkers for AgentMarkerFiles {
     fn is_served(&self, agent: &AgentProcess) -> bool {
         self.read(agent).is_marked()
     }
+
+    /// The check and the write run under one hold of the markers lock, so
+    /// two agents racing for a pane's name never both take it; the ended
+    /// agents are found before the lock, as every probe of processes is.
+    fn name_session_unless_held(
+        &self,
+        agent: &AgentProcess,
+        name: &AgentId,
+        fallback: &AgentId,
+    ) -> Result<bool, AgentMarkerError> {
+        if self.read(agent) != MarkerState::Unnamed {
+            return Ok(false);
+        }
+        let ended = self.ended();
+        let _lock = self.lock().map_err(|error| failed(agent, &error))?;
+        if self.read(agent) != MarkerState::Unnamed {
+            return Ok(false);
+        }
+        let chosen = if self.holds(agent, name, &ended) {
+            fallback
+        } else {
+            name
+        };
+        let record = MarkerRecord::builder().name(chosen.clone()).build();
+        self.write(agent, &record.to_text())?;
+        Ok(true)
+    }
+
+    /// Only a marker whose session differs takes the markers lock, so the
+    /// hooks of an agent that ran no `/clear` never contend for it.
+    fn note_session(
+        &self,
+        agent: &AgentProcess,
+        session: &AgentSessionId,
+    ) -> Result<bool, AgentMarkerError> {
+        if self.read(agent).session() == Some(session) {
+            return Ok(false);
+        }
+        let _lock = self.lock().map_err(|error| failed(agent, &error))?;
+        match self.read(agent) {
+            MarkerState::Named(record) if record.session().as_ref() != Some(session) => {
+                self.write(agent, &record.with_session(session.clone()).to_text())?;
+                Ok(true)
+            },
+            _ => Ok(false),
+        }
+    }
+
+    fn session_held_by_another(&self, agent: &AgentProcess, session: &AgentSessionId) -> bool {
+        let ended = self.ended();
+        self.others(agent, &ended)
+            .iter()
+            .any(|other| other.session() == Some(session))
+    }
 }
 
 /// Whether `pid` runs now: alive and not exited waiting to be reaped.
@@ -255,7 +329,7 @@ mod tests {
         process::{self, Child, Command},
     };
 
-    use muster_domain::value::StartToken;
+    use muster_domain::{terminal_workspace::AgentSessionId, value::StartToken};
     use muster_os::{
         private_dir::{PRIVATE_DIR_MODE, create_private_dir_all, is_owned_private_dir},
         test_scratch::SHARED_DIR_MODE,
@@ -598,5 +672,76 @@ mod tests {
         assert!(is_owned_private_dir(files.folder.root()).unwrap());
         assert!(files.serve(&agent, None).is_err());
         assert!(!files.path(&agent).exists());
+    }
+
+    /// A pane's name goes to the first agent to ask for it: a later one
+    /// asking while the first runs gets its fallback, an agent never holds
+    /// its own name against itself, and a name an ended agent left behind
+    /// is free.
+    #[test]
+    fn a_name_goes_to_one_running_agent() {
+        let files = ScratchMarkers::new();
+        let me = this_agent(&files);
+        let mut sleeper = Sleeper::start();
+        let other = files.identify(sleeper.pid()).unwrap();
+        files.serve(&me, None).unwrap();
+        files.serve(&other, None).unwrap();
+
+        let first = files
+            .name_session_unless_held(&other, &id("herdr-pane-3"), &id("agent-b"))
+            .unwrap();
+        let second = files
+            .name_session_unless_held(&me, &id("herdr-pane-3"), &id("agent-a"))
+            .unwrap();
+        let again = files
+            .name_session_unless_held(&me, &id("herdr-pane-3"), &id("agent-c"))
+            .unwrap();
+
+        assert!(first && second);
+        assert!(!again);
+        assert_eq!(files.name(&other), Some(id("herdr-pane-3")));
+        assert_eq!(files.name(&me), Some(id("agent-a")));
+
+        let left_behind = MarkerRecord::builder().name(id("herdr-pane-9")).build();
+        files.write(&gone(me), &left_behind.to_text()).unwrap();
+        let mut third_sleeper = Sleeper::start();
+        let third = files.identify(third_sleeper.pid()).unwrap();
+        files.serve(&third, None).unwrap();
+        let freed = files
+            .name_session_unless_held(&third, &id("herdr-pane-9"), &id("agent-d"))
+            .unwrap();
+        third_sleeper.stop();
+        sleeper.stop();
+
+        assert!(freed);
+        assert_eq!(files.name(&third), Some(id("herdr-pane-9")));
+    }
+
+    /// A session is noted only for a named agent and rewritten only when it
+    /// changes, and a running agent's session is held against every other
+    /// agent while an ended agent's, and the agent's own, never are.
+    #[test]
+    fn a_session_is_noted_and_held_by_running_agents_alone() {
+        let files = ScratchMarkers::new();
+        let me = this_agent(&files);
+        let mut sleeper = Sleeper::start();
+        let other = files.identify(sleeper.pid()).unwrap();
+        let first = AgentSessionId::try_new("session-one").unwrap();
+        let second = AgentSessionId::try_new("session-two").unwrap();
+        files.serve(&me, None).unwrap();
+        files.serve(&other, Some(&id("designer"))).unwrap();
+
+        assert!(!files.note_session(&me, &first).unwrap());
+        files.name_session(&me, &id("agent-a")).unwrap();
+        assert!(files.note_session(&me, &first).unwrap());
+        assert!(!files.note_session(&me, &first).unwrap());
+        assert!(files.note_session(&other, &second).unwrap());
+
+        assert_eq!(files.name(&me), Some(id("agent-a")));
+        assert!(files.session_held_by_another(&me, &second));
+        assert!(!files.session_held_by_another(&me, &first));
+        assert!(files.session_held_by_another(&other, &first));
+        sleeper.stop();
+        assert!(!files.session_held_by_another(&me, &second));
     }
 }

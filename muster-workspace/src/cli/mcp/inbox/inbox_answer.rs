@@ -1,6 +1,6 @@
 use getset::CopyGetters;
 use muster_application::{MailCheck, MailRoom};
-use muster_domain::{coordination::MailTrust, terminal_workspace::PaneAddress, value::Pid};
+use muster_domain::{coordination::MailTrust, value::Pid};
 use typed_builder::TypedBuilder;
 
 use crate::cli::{
@@ -48,14 +48,17 @@ impl InboxAnswer<'_> {
             return None;
         }
         let markers = self.ports().agent_markers();
-        let me = HookAgent::builder()
+        let occupant = self.ports().pane_occupant();
+        let agent = HookAgent::builder()
             .markers(markers.as_ref())
+            .occupant(occupant.as_ref())
             .env(self.env())
             .session(input.session())
             .hook(self.hook())
             .wait(input.marker_wait())
-            .build()
-            .resolve()?;
+            .build();
+        let identity = agent.identity()?;
+        let me = identity.name().clone();
         let flags = self.ports().mail_flags();
         if check == MailCheck::WhenFlagged && !flags.is_raised(&me) {
             return None;
@@ -71,8 +74,7 @@ impl InboxAnswer<'_> {
             .flags(flags.as_ref())
             .build();
         if input.changes_the_conversation() {
-            let address = PaneAddress::from_env(self.env());
-            let _ = room.start_session(&me, project.as_ref(), address.as_ref());
+            let _ = room.start_session(&me, project.as_ref(), identity.pane().as_ref());
         }
         let delivery = room
             .collect(&me, project.as_ref(), DELIVERY_MAX, check)
@@ -105,7 +107,7 @@ mod tests {
 
     use muster_domain::{
         coordination::{AgentId, Author, HERDR_PANE_ENV, MailArrival, MessageBody, Outgoing},
-        terminal_workspace::HERDR_SOCKET_ENV,
+        terminal_workspace::{HERDR_SOCKET_ENV, PaneAddress},
     };
     use muster_store::test_support::fresh_store;
     use serde_json::{Value, json};

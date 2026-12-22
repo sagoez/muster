@@ -10,6 +10,7 @@ use super::guarded::lock;
 use crate::{
     coordination::{AgentId, AgentMarkerError, AgentProcess},
     port::AgentMarkers,
+    terminal_workspace::AgentSessionId,
     value::{Pid, StartToken},
 };
 
@@ -17,6 +18,8 @@ use crate::{
 const AGENT_PID: u32 = 4242;
 /// Its start token.
 const AGENT_START: u64 = 7;
+/// The pid of a second agent a fake marks.
+const OTHER_AGENT_PID: u32 = 4343;
 /// Why a refused write failed.
 const REFUSAL: &str = "the markers lock is held";
 
@@ -26,6 +29,8 @@ const REFUSAL: &str = "the markers lock is held";
 pub struct FakeAgentMarkers {
     /// Each marked agent's name, once it has one.
     markers: Mutex<HashMap<AgentProcess, Option<AgentId>>>,
+    /// The session each marked agent records.
+    sessions: Mutex<HashMap<AgentProcess, AgentSessionId>>,
     /// The agent [`AgentMarkers::agent_of`] finds above every hook.
     above: Mutex<Option<AgentProcess>>,
     /// Whether every write fails, as a marker whose lock stays held does.
@@ -78,6 +83,32 @@ impl FakeAgentMarkers {
     /// How many times an agent was asked whether it is served.
     pub fn checks(&self) -> usize {
         self.checks.load(Ordering::SeqCst)
+    }
+
+    /// Marks another agent, as a second one running beside the first,
+    /// holding `name`.
+    pub fn mark_another(&self, name: &AgentId) {
+        self.markers()
+            .insert(Self::other_agent(), Some(name.clone()));
+    }
+
+    /// Marks another agent holding `name` and running `session`.
+    pub fn mark_another_running(&self, name: &AgentId, session: &AgentSessionId) {
+        self.mark_another(name);
+        lock(&self.sessions).insert(Self::other_agent(), session.clone());
+    }
+
+    /// The session `agent` records, none until it noted one.
+    pub fn session_of(&self, agent: &AgentProcess) -> Option<AgentSessionId> {
+        lock(&self.sessions).get(agent).cloned()
+    }
+
+    /// The second agent a fake marks.
+    fn other_agent() -> AgentProcess {
+        AgentProcess::builder()
+            .pid(Pid::try_new(OTHER_AGENT_PID).unwrap())
+            .start(StartToken::try_new(AGENT_START).unwrap())
+            .build()
     }
 
     /// The markers, poison or not.
@@ -137,5 +168,44 @@ impl AgentMarkers for FakeAgentMarkers {
     fn is_served(&self, agent: &AgentProcess) -> bool {
         self.checks.fetch_add(1, Ordering::SeqCst);
         self.markers().contains_key(agent)
+    }
+
+    fn name_session_unless_held(
+        &self,
+        agent: &AgentProcess,
+        name: &AgentId,
+        fallback: &AgentId,
+    ) -> Result<bool, AgentMarkerError> {
+        self.refusal(agent)?;
+        let mut markers = self.markers();
+        let held = markers
+            .iter()
+            .any(|(other, held)| other != agent && held.as_ref() == Some(name));
+        match markers.get_mut(agent) {
+            Some(marker @ None) => {
+                *marker = Some(if held { fallback } else { name }.clone());
+                Ok(true)
+            },
+            Some(Some(_)) | None => Ok(false),
+        }
+    }
+
+    fn note_session(
+        &self,
+        agent: &AgentProcess,
+        session: &AgentSessionId,
+    ) -> Result<bool, AgentMarkerError> {
+        self.refusal(agent)?;
+        if self.name(agent).is_none() || self.session_of(agent).as_ref() == Some(session) {
+            return Ok(false);
+        }
+        lock(&self.sessions).insert(*agent, session.clone());
+        Ok(true)
+    }
+
+    fn session_held_by_another(&self, agent: &AgentProcess, session: &AgentSessionId) -> bool {
+        lock(&self.sessions)
+            .iter()
+            .any(|(other, held)| other != agent && held == session)
     }
 }

@@ -68,13 +68,67 @@ impl AgentId {
 
     /// The id an agent names itself by, first match wins: `flag` (`--as`),
     /// [`MUSTER_AGENT_ENV`], then `herdr-pane-<HERDR_PANE_ID>`; none when
-    /// nothing names it, as a random id no other process can reproduce.
+    /// nothing names it, as a random id no other process can reproduce. The
+    /// pane step is the environment's word alone: an agent whose hooks name
+    /// it takes the pane's name only once herdr agrees.
     #[must_use]
     pub fn named(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        Self::declared(flag, env).or_else(|| Self::of_pane(env))
+    }
+
+    /// The id the agent was told to use: `flag` (`--as`), else
+    /// [`MUSTER_AGENT_ENV`], unless it starts as a name muster gives (a
+    /// pane's, a session's or a random one's), which is then ignored.
+    /// Unlike a pane's, it is never taken from an
+    /// environment the agent merely inherited.
+    #[must_use]
+    pub fn declared(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
         flag.and_then(slug)
-            .or_else(|| env(MUSTER_AGENT_ENV).as_deref().and_then(slug))
-            .or_else(|| herdr_pane_id(env))
+            .filter(|name| !Self::is_reserved(name))
+            .or_else(|| {
+                env(MUSTER_AGENT_ENV)
+                    .as_deref()
+                    .and_then(slug)
+                    .filter(|name| !Self::is_reserved(name))
+            })
             .map(Self)
+    }
+
+    /// Whether `name` is one muster gives: a herdr pane's, or the exact shape
+    /// of a session's or a random one's. A declared name there could deny
+    /// the agent muster would give it, or merge two agents; one that merely
+    /// starts like them is the user's.
+    fn is_reserved(name: &str) -> bool {
+        name.starts_with(HERDR_PANE_PREFIX) || Self::is_made_up(name)
+    }
+
+    /// Whether `name` is `agent-` or `session-` and exactly the characters
+    /// muster makes up after it.
+    fn is_made_up(name: &str) -> bool {
+        [AGENT_SESSION_PREFIX, SESSION_PREFIX]
+            .iter()
+            .filter_map(|prefix| name.strip_prefix(prefix))
+            .any(|tail| {
+                tail.len() == AGENT_SESSION_CHARS
+                    && tail
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+            })
+    }
+
+    /// `herdr-pane-<HERDR_PANE_ID>`, as `env` names the pane. The variable
+    /// only shows where a process was started from, so an agent takes the
+    /// name only once herdr says the pane runs it.
+    #[must_use]
+    pub fn of_pane(env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        herdr_pane_id(env).map(Self)
+    }
+
+    /// Whether muster made this id up for the agent, from its session or at
+    /// random, instead of the agent or its pane naming it.
+    #[must_use]
+    pub fn is_inferred(&self) -> bool {
+        Self::is_made_up(&self.0)
     }
 
     /// The id an agent's hooks derive from `session`, the session id the
@@ -352,5 +406,54 @@ mod tests {
             .with_client(Some("codex"));
         assert_eq!(id.author(), Author::agent("codex@lead"));
         assert!(!id.author().is_human());
+    }
+
+    /// A declared name never comes from the pane, which only shows where an
+    /// agent was started from; the pane's name is its own accessor.
+    #[test]
+    fn a_declared_name_is_never_the_pane_s() {
+        let herdr = env_of(&[(HERDR_PANE_ENV, "3")]);
+        let both = env_of(&[(MUSTER_AGENT_ENV, "designer"), (HERDR_PANE_ENV, "3")]);
+
+        assert_eq!(AgentId::declared(None, &herdr), None);
+        assert_eq!(AgentId::declared(None, &both).unwrap().as_ref(), "designer");
+        assert_eq!(AgentId::of_pane(&herdr).unwrap().as_ref(), "herdr-pane-3");
+        assert_eq!(AgentId::declared(Some("herdr-pane-3"), &env_of(&[])), None);
+        assert_eq!(
+            AgentId::declared(Some("agent-6b73f9b0d2a1"), &env_of(&[])),
+            None
+        );
+        assert_eq!(
+            AgentId::declared(Some("agent-reviewer"), &env_of(&[]))
+                .unwrap()
+                .as_ref(),
+            "agent-reviewer"
+        );
+        assert_eq!(
+            AgentId::declared(Some("session-lead"), &env_of(&[]))
+                .unwrap()
+                .as_ref(),
+            "session-lead"
+        );
+        assert_eq!(
+            AgentId::declared(None, &env_of(&[(MUSTER_AGENT_ENV, "herdr-pane-9")])),
+            None
+        );
+        assert_eq!(AgentId::of_pane(&env_of(&[])), None);
+    }
+
+    /// An id made up from a session or at random reads as inferred; one an
+    /// agent or its pane gave does not.
+    #[test]
+    fn only_made_up_ids_are_inferred() {
+        assert!(
+            AgentId::of_session("019a7c2e-5b1d-7f3a-9e4c-6b73f9b0d2a1")
+                .unwrap()
+                .is_inferred()
+        );
+        assert!(AgentId::random().is_inferred());
+        assert!(!AgentId::parse("designer").unwrap().is_inferred());
+        assert!(!AgentId::parse("agent-reviewer").unwrap().is_inferred());
+        assert!(!AgentId::parse("herdr-pane-3").unwrap().is_inferred());
     }
 }

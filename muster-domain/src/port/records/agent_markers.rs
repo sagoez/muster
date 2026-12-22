@@ -1,5 +1,6 @@
 use crate::{
     coordination::{AgentId, AgentMarkerError, AgentProcess},
+    terminal_workspace::AgentSessionId,
     value::Pid,
 };
 
@@ -38,4 +39,37 @@ pub trait AgentMarkers: Send + Sync {
     /// name. One that does not read counts as none, so a hook falls back to
     /// the name its environment gives.
     fn is_served(&self, agent: &AgentProcess) -> bool;
+
+    /// Names `agent` `name`, derived from the pane it runs in, while its
+    /// marker has no name yet and no other running agent's marker holds
+    /// `name`; `fallback` otherwise. The check and the write are one step
+    /// under the markers lock, so two agents never both take a name.
+    /// Returns whether it wrote: never for an agent no server marked or one
+    /// already named.
+    ///
+    /// # Errors
+    /// Returns [`AgentMarkerError::Write`] when the marker cannot be written.
+    fn name_session_unless_held(
+        &self,
+        agent: &AgentProcess,
+        name: &AgentId,
+        fallback: &AgentId,
+    ) -> Result<bool, AgentMarkerError>;
+
+    /// Records `session` in the marker of `agent`, which says which session
+    /// the agent runs now, so another agent finds out whose a session herdr
+    /// names in a pane is. Returns whether it wrote: never for an agent with
+    /// no name yet, or one already recording `session`.
+    ///
+    /// # Errors
+    /// Returns [`AgentMarkerError::Write`] when the marker cannot be written.
+    fn note_session(
+        &self,
+        agent: &AgentProcess,
+        session: &AgentSessionId,
+    ) -> Result<bool, AgentMarkerError>;
+
+    /// Whether a running agent other than `agent` records `session`: the
+    /// session is then a live agent's, not one an agent left behind.
+    fn session_held_by_another(&self, agent: &AgentProcess, session: &AgentSessionId) -> bool;
 }

@@ -3712,7 +3712,7 @@ const DEADLINE_SLACK: Duration = Duration::from_millis(1_500);
 /// git, which `mcp guard` asks for a checkout's root.
 const GIT: &str = "git";
 /// The agent `mcp guard` runs as.
-const ME: &str = "herdr-pane-1";
+const ME: &str = "worker-1";
 /// A session id an agent hands its hooks.
 const SESSION: &str = "019a7c2e-5b1d-7f3a-9e4c-6b73f9b0d2a1";
 /// The name an agent handed [`SESSION`] is known by.

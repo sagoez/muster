@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire::WireForm;
 
+/// Why a pane whose server socket is not an absolute path is refused.
+const RELATIVE_SERVER: &str = "the server socket is not an absolute path";
+
 /// What a [`MailArrival`] travels as: the agent and the pane its session
 /// runs in, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,9 +58,8 @@ impl WireForm for MailArrival {
         let address = wire
             .pane
             .map(|pane| {
-                WorkspacePaneId::try_new(pane.id)
-                    .map(|id| PaneAddress::builder().pane(id).server(pane.server).build())
-                    .map_err(|error| error.to_string())
+                let id = WorkspacePaneId::try_new(pane.id).map_err(|error| error.to_string())?;
+                PaneAddress::at(id, pane.server).ok_or_else(|| RELATIVE_SERVER.to_string())
             })
             .transpose()?;
         Ok(Self::builder()
@@ -92,5 +94,15 @@ mod tests {
             pane: None,
         };
         assert!(MailArrival::from_wire(bad).is_err());
+        for server in ["rel/herdr.sock", ""] {
+            let relative = MailArrivalWire {
+                recipient: "reviewer".to_string(),
+                pane: Some(PaneWire {
+                    id: "w1:p2".to_string(),
+                    server: PathBuf::from(server),
+                }),
+            };
+            assert!(MailArrival::from_wire(relative).is_err(), "{server}");
+        }
     }
 }

@@ -27,7 +27,7 @@ impl MailRoom<'_> {
     /// turn's end, which read whatever the flag says. A send that claimed
     /// the recipient's wake, which the mailbox grants one send per batch of
     /// unread mail, has `waker` make the mail known; a wake that reached no
-    /// one, as for an agent mid-turn, gives the claim up for the next send.
+    /// one, or found the agent mid-turn, gives the claim up for the next send.
     /// The flags of agents the send's pruning forgot are lowered, so their
     /// files go with them.
     ///
@@ -237,6 +237,23 @@ mod tests {
         let room = room(&mailbox, &flags);
         let waker = RecordingWaker::default();
         waker.reach(Woken::Nobody);
+
+        send_waking(&room, "first", &waker);
+        waker.reach(Woken::Agent);
+        send_waking(&room, "second", &waker);
+        send_waking(&room, "third", &waker);
+
+        assert_eq!(waker.woken(), [arrival(None), arrival(None)]);
+    }
+
+    /// A wake that found the agent mid-turn gives its claim up too, so the
+    /// next send tries again.
+    #[test]
+    fn a_wake_that_found_the_agent_busy_is_tried_again() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        let waker = RecordingWaker::default();
+        waker.reach(Woken::Busy);
 
         send_waking(&room, "first", &waker);
         waker.reach(Woken::Agent);

@@ -4,10 +4,10 @@ use getset::CopyGetters;
 use typed_builder::TypedBuilder;
 
 /// How often a mid-turn agent's wake is tried again.
-pub const WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a wake is tried again before the mail is left to the agent's
 /// hooks.
-pub const WAKE_RETRY_WINDOW: Duration = Duration::from_secs(600);
+const WAKE_RETRY_WINDOW: Duration = Duration::from_secs(600);
 
 /// How a wake retry paces itself.
 #[derive(Clone, Copy, Debug, CopyGetters, TypedBuilder)]

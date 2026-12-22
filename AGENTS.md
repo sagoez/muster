@@ -199,7 +199,9 @@ What each part does:
   what changed. What it writes, through `RunHistory`, `RaisedEdits` and
   `PendingIdleStops` from a thread of its own, is how each process last
   ended, which agent edits it raised and when each project's last shell
-  left; through `ShellRegistry` it deletes the record and notes of each
+  left; through `Mailbox` and `MailWaker`, the `WakeRetrier` thread reads
+  whether mail still waits and tries the wake of an agent that was mid-turn
+  again; through `ShellRegistry` it deletes the record and notes of each
   shell that has ended. Shell occupancy lives in the loop (`Occupancy`, in
   `muster-domain/src/occupancy`); a `ShellSweeper` thread checks that
   reported shells are alive, deletes the files of the ended ones and posts
@@ -266,11 +268,11 @@ muster-domain/src/
   lib.rs, constants.rs   # the domain's modules; crate-wide named constants (app identity, ...)
   process/             # Process, ProcessState, ProcessIcon; policy/ (restart, stop), ready_check/ (readiness checks, log patterns)
   config/              # definition/ (Stack, ProcessSpec), edit/ (ProcessDraft, ProcessChange, StackEdit), import/, ports/, settings/ (setting keys), stored/
-  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags, RecordingWaker)
+  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags, RecordingWaker, RecordingRetry)
   occupancy/           # which shell is in which project: Occupancy; shells/ (ShellRecord), projects/
   pty/                 # SpawnRequest, PtySize, process output and exit outcomes
   terminal_workspace/  # SplitDirection, PaneFocus, PaneCommand, PaneRequest, OpenedPane, PaneLeft, WorkspaceProbe, WorkspaceError, ...: what a pane beside the caller needs
-  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker)
+  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker, WakeRetry)
   text/                # ValueList, ListForm, Mark: values listed in a sentence, never joined by hand
   value/               # validated newtypes: naming/ (ProcessName, ...), definition/ (EnvName, ...), terminal/, log/, time/, ids/ (ProjectRoot, Pid, ...)
   project.rs, settings.rs, color_scheme.rs, notification.rs
@@ -679,7 +681,9 @@ pub use state::*;
   other thread (socket acceptor, client readers, PTY reader, timers, the
   view's pollers and connections) only sends events to that loop over a
   `crossbeam-channel`, an ask with a reply channel of its own; none of them
-  touches the state. The one thing the view's pollers read from the hub is
+  touches the state. The one exception is the service's `WakeRetrier`, a
+  thread with a pending list of its own, fed arrivals over a channel, that
+  asks the mailbox and the waker directly and answers no event. The one thing the view's pollers read from the hub is
   its `watched` flag, an `AtomicBool` the hub alone sets as the first page
   connects and the last one goes, which the parking pollers wait on.
 - Nothing blocking runs on a loop. A socket read, a holder round trip or a

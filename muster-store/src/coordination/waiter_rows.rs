@@ -332,7 +332,7 @@ mod tests {
 
     use crate::{
         SqliteStore,
-        coordination::todo_fixtures::{add, author, project, status},
+        coordination::todo_fixtures::{add, author, project, retitle, status},
         test_support::{database, fresh_store},
     };
 
@@ -885,6 +885,30 @@ mod tests {
         }
 
         assert_eq!(inbox(&store, &waiter()).len(), 2);
+        assert_eq!(waits(&scratch), 0);
+    }
+
+    /// A waiter that force-edits a todo another agent holds takes it, so
+    /// its own wait ends with the edit.
+    #[test]
+    fn force_editing_a_held_todo_takes_it_and_ends_the_own_wait() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let held = add(&store, &root, "held", &[]);
+        set(&store, &root, &held, TodoStatus::InProgress);
+        wait(&store, &root, &waiter(), &held);
+
+        let edited = store
+            .update_todo(&root, &waiter().author(), held.id(), &retitle("renamed"))
+            .unwrap();
+
+        let TodoUpdate::Updated(renamed) = edited.into_outcome() else {
+            panic!("a forced edit goes through");
+        };
+        assert_eq!(
+            renamed.claim().as_ref().unwrap().owner(),
+            &waiter().author()
+        );
         assert_eq!(waits(&scratch), 0);
     }
 

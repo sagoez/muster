@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, thread};
+use std::{path::PathBuf, sync::Arc};
 
 use getset::Getters;
 use muster_application::{MailRoom, StackEditor};
@@ -16,7 +16,7 @@ use typed_builder::TypedBuilder;
 use crate::{
     caller::{scope::Scope, served_agent::ServedAgent},
     result::tool_error::ToolError,
-    runtime::ToolName,
+    runtime::{ToolName, WakesInFlight},
 };
 
 /// What the MCP server works with: where it resolves projects from, the
@@ -58,6 +58,9 @@ pub struct McpDeps {
     /// Reads the muster binary a pane runs to attach, at each open, so one
     /// replaced since the server started is never handed to a pane.
     binary: Arc<dyn Fn() -> PathBuf + Send + Sync>,
+    /// The wakes still running, which the server waits out before it exits.
+    #[builder(default)]
+    wakes: WakesInFlight,
 }
 
 impl McpDeps {
@@ -80,7 +83,8 @@ impl McpDeps {
 
     /// Raises the flags of the notices a todo write stored, then wakes
     /// their recipients on a thread of its own, so the wakes, each bounded
-    /// on its own, never hold the call and outlive a dropped one.
+    /// on its own, never hold the call, outlive a dropped one and are
+    /// waited out before the server exits.
     pub fn announce(&self, notices: &[Notice]) {
         if notices.is_empty() {
             return;
@@ -89,7 +93,7 @@ impl McpDeps {
         let deps = self.clone();
         let notices = notices.to_vec();
         // A wake that cannot start leaves the raised flag for the next hook.
-        let _ = thread::Builder::new().spawn(move || {
+        self.wakes.spawn(move || {
             deps.mail_room()
                 .wake_all(&notices, deps.mail_waker.as_ref());
         });

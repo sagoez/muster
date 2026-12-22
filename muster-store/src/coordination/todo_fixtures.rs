@@ -36,6 +36,15 @@ pub fn status(status: TodoStatus, force: bool) -> TodoChange {
         .build()
 }
 
+/// A forced change that sets only the title, to `title`.
+pub fn retitle(title: &str) -> TodoChange {
+    TodoChange::builder()
+        .title(Some(NewTodoTitle::try_new(title).unwrap()))
+        .status(None)
+        .force(true)
+        .build()
+}
+
 /// `ids` as a todo's dependencies.
 pub fn deps(ids: &[TodoId]) -> TodoDeps {
     TodoDeps::try_new(ids.to_vec()).unwrap()

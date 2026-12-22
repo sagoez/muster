@@ -765,7 +765,7 @@ impl MusterMcp {
 
 #[cfg(test)]
 mod tests {
-    use std::{future, task::Poll};
+    use std::{future, task::Poll, time::Duration};
 
     use muster_client::{LISTED_VALUE_CHARS, MAX_LIST_LIMIT};
     use muster_domain::{
@@ -812,6 +812,8 @@ mod tests {
     const READY: &str = "ready";
     /// The agent that waits on todos.
     const WAITER: &str = "waiter";
+    /// How long a test waits for the wakes a server started.
+    const SETTLE: Duration = Duration::from_secs(10);
 
     /// A note read shows a bidi override and a zero-width space escaped,
     /// keeping its line breaks and every other character.
@@ -1179,6 +1181,25 @@ mod tests {
         assert_eq!(told.len(), 1);
         assert_eq!(*told[0].kind(), MessageKind::TodoReady);
         wait_until("the waiter woken", || fixture.waker().woken().len() == 1);
+    }
+
+    /// The wakes a todo update starts are among those a server waits out
+    /// before it exits.
+    #[test]
+    fn a_settled_server_has_woken_its_waiters() {
+        let fixture = fixture();
+        register(&fixture);
+        let waiter = server_as(&fixture, WAITER);
+
+        runtime().block_on(async {
+            let blocker = added(fixture.server(), "blocker", &[]).await;
+            let after = added(fixture.server(), "after", &[&blocker]).await;
+            waited(&waiter, &after).await;
+            finish(fixture.server(), &blocker).await;
+        });
+        fixture.server().deps.wakes().settle(SETTLE);
+
+        assert_eq!(fixture.waker().woken().len(), 1);
     }
 
     /// A todo update dropped once its write has started still wakes the

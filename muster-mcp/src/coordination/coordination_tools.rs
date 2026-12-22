@@ -44,6 +44,7 @@ use crate::{
             todo_update_arg::TodoUpdateArg,
         },
     },
+    ledger::ledger_form::LedgerForm,
     process::definition::process_fields::{invalid, too_long},
     result::{tool_error::ToolError, tool_result::ToolResult},
     runtime::{
@@ -336,14 +337,21 @@ impl MusterMcp {
     #[tool(
         description = "Take a todo so no other agent works on it. Without id, takes the oldest \
             claimable todo. Claiming one you hold renews its lease (lease_s, default \
-            <default-lease-s>, at most <max-lease-s>). Returns {claimed: true, todo}, or \
-            {claimed: false, owner, expires_in_s} when another agent holds it, or {claimed: \
-            false} when nothing is claimable."
+            <default-lease-s>, at most <max-lease-s>). Pass intent, what you will do and why, \
+            and a claim that takes or renews the todo records it in the ledger for the next agent, each time you pass it, so pass it once when you start. Returns \
+            {claimed: true, todo}, or {claimed: false, owner, expires_in_s} when another agent \
+            holds it, or {claimed: false} when nothing is claimable."
     )]
     pub(super) async fn todo_claim(&self, Parameters(arg): Parameters<TodoClaimArg>) -> ToolResult {
         let id = arg.id().as_deref().map(todo_id).transpose()?;
         let lease = todo_lease(arg.lease_s())?;
+        let intent = arg
+            .intent()
+            .as_deref()
+            .map(|text| LedgerForm::parse_detail(ArgField::Intent, text))
+            .transpose()?;
         let me = self.identity.author();
+        let agent = self.identity.agent_id();
         let claim = self
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
@@ -353,8 +361,11 @@ impl MusterMcp {
                         Some(id) => Err(unknown_todo(store, project.root(), id)),
                         None => Ok(Claim::NothingClaimable),
                     },
-                    claim @ (Claim::Claimed(_)
-                    | Claim::HeldBy { .. }
+                    Claim::Claimed(todo) => {
+                        deps.record_intent(project.root(), &agent, todo.id(), intent)?;
+                        Ok(Claim::Claimed(todo))
+                    },
+                    claim @ (Claim::HeldBy { .. }
                     | Claim::Unavailable(_)
                     | Claim::NothingClaimable) => Ok(claim),
                 }
@@ -1657,5 +1668,52 @@ mod tests {
             );
             assert_eq!(whole["value"], long);
         });
+    }
+
+    /// A claim that names its intent records it on the claimed todo, and a
+    /// blank intent is refused before anything is claimed.
+    #[test]
+    fn a_claim_with_an_intent_records_it() {
+        let fixture = fixture();
+        register(&fixture);
+        runtime().block_on(async {
+            fixture
+                .server()
+                .todo_add(Parameters(
+                    TodoAddArg::builder().title("schema".to_string()).build(),
+                ))
+                .await
+                .unwrap();
+            let blank = refusal(
+                fixture
+                    .server()
+                    .todo_claim(Parameters(
+                        TodoClaimArg::builder()
+                            .intent(Some("  ".to_string()))
+                            .build(),
+                    ))
+                    .await,
+            );
+            assert!(blank.contains("intent"), "{blank}");
+            content(
+                fixture
+                    .server()
+                    .todo_claim(Parameters(
+                        TodoClaimArg::builder()
+                            .intent(Some("port the store".to_string()))
+                            .build(),
+                    ))
+                    .await,
+            );
+        });
+
+        let read = content(runtime().block_on(fixture.server().ledger_read(Parameters(
+            crate::ledger::ledger_read_arg::LedgerReadArg::builder().build(),
+        ))));
+
+        assert_eq!(read["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(read["entries"][0]["kind"], "intent");
+        assert_eq!(read["entries"][0]["detail"], "port the store");
+        assert!(read["entries"][0]["todo"].is_string());
     }
 }

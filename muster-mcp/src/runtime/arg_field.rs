@@ -160,6 +160,9 @@ pub enum ArgField {
     /// What a ledger entry says.
     #[strum(serialize = "detail")]
     Detail,
+    /// Why a claimed todo is taken, recorded as its ledger intent.
+    #[strum(serialize = "intent")]
+    Intent,
 }
 
 impl ArgField {

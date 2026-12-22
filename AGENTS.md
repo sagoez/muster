@@ -87,7 +87,7 @@ client; `muster-workspace` uses all twelve.
 | `muster-mcp` | the MCP server | tokio, rmcp and schemars stay inside it. |
 | `muster-web` | `muster view`: the floor model, the live hub and its pollers, its HTTP server, gate and token, routes, the embedded page | httparse and the embedded front end stay inside it. |
 | `muster-herdr` | `HerdrWorkspace`, `HerdrMailWaker` | An outside system's adapter that knows only domain ports; stands alone. |
-| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, the mail notice, metrics, listening ports | It ships. |
+| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, the mail notice, metrics, listening ports, git worktrees | It ships. |
 
 **Crate or module?** Default to a module. A new crate needs one of: its
 dependencies must stay out of the rest; it stands alone; it runs or ships on
@@ -267,10 +267,11 @@ muster-domain/src/
   process/             # Process, ProcessState, ProcessIcon; policy/ (restart, stop), ready_check/ (readiness checks, log patterns)
   config/              # definition/ (Stack, ProcessSpec), edit/ (ProcessDraft, ProcessChange, StackEdit), import/, ports/, settings/ (setting keys), stored/
   coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), ledger/ (what agents recorded about their work: entries, kinds, details, queries), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags, RecordingWaker)
+  worktree/            # Worktree and WorktreeVerdict: a project's git worktrees and whether removing one loses work (`testing`: FakeWorktrees)
   occupancy/           # which shell is in which project: Occupancy; shells/ (ShellRecord), projects/
   pty/                 # SpawnRequest, PtySize, process output and exit outcomes
   terminal_workspace/  # SplitDirection, PaneFocus, PaneCommand, PaneRequest, OpenedPane, PaneLeft, WorkspaceProbe, WorkspaceError, ...: what a pane beside the caller needs
-  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker)
+  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker), worktrees (Worktrees)
   text/                # ValueList, ListForm, Mark: values listed in a sentence, never joined by hand
   value/               # validated newtypes: naming/ (ProcessName, ...), definition/ (EnvName, ...), terminal/, log/, time/, ids/ (ProjectRoot, Pid, ...)
   project.rs, settings.rs, color_scheme.rs, notification.rs
@@ -316,6 +317,7 @@ muster-workspace/
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
     agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail
     detect/            # stack detection for `muster init`
+    worktrees/         # `Worktrees` via the git binary (GitWorktrees)
     listening.rs, mail_notice.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs, sleeper.rs (cfg(test): the child every process test watches)
   tests/
     exec/              # one integration test crate running the built binary

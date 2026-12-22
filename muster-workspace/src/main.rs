@@ -11,13 +11,14 @@ use muster::{
     notifier::DesktopNotifier,
     port_occupants::OsPortOccupants,
     shell::ShellFiles,
+    worktrees::GitWorktrees,
 };
 use muster_client::{OpenedState, RunningServiceNotifier, ServiceAccess, UserService, this_binary};
 use muster_domain::{
     config::ConfigError,
     port::{
         AgentMarkers, LocalState, MailFlags, MailWaker, Notifier, PaneOccupant, PortOccupants,
-        SettingsReader, ShellRegistry, StateChangeNotifier, TerminalWorkspace,
+        SettingsReader, ShellRegistry, StateChangeNotifier, TerminalWorkspace, Worktrees,
     },
     value::{Pid, ProjectRoot},
 };
@@ -114,6 +115,10 @@ impl CliPorts for LocalPorts {
 
     fn pane_occupant(&self) -> Arc<dyn PaneOccupant> {
         Arc::new(HerdrPaneOccupant::from_env(|name| env::var_os(name)))
+    }
+
+    fn worktrees(&self) -> Arc<dyn Worktrees> {
+        Arc::new(GitWorktrees)
     }
 
     fn mail_flags(&self) -> Arc<dyn MailFlags> {

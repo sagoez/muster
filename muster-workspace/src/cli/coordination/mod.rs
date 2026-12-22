@@ -17,6 +17,8 @@ pub(crate) mod note_command;
 mod page_cursor;
 pub(crate) mod todo;
 pub(crate) mod todo_command;
+pub(crate) mod worktrees;
+mod worktrees_words;
 
 pub use kv_command::*;
 pub use lock_command::*;

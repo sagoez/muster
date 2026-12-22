@@ -68,7 +68,7 @@ use super::{
     },
     coordination::{
         kv::kv, ledger::LedgerRun, lock::lock, message::MessageRun, note::note, todo::todo,
-        worktrees::WorktreesRun,
+        worktrees::WorktreesRun, worktrees_mode::WorktreesMode,
     },
     diagnose::{
         doctor::{
@@ -446,9 +446,14 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
                 .build()
                 .run()
         }),
-        Some(Command::Worktrees { json }) => {
+        Some(Command::Worktrees { remove, json }) => {
+            let mode = if remove {
+                WorktreesMode::RemoveSafe
+            } else {
+                WorktreesMode::List
+            };
             with_root(invocation, json, CommandName::Worktrees, |_, root| {
-                WorktreesRun::new(invocation.ports().worktrees().as_ref(), root).run()
+                WorktreesRun::new(invocation.ports().worktrees().as_ref(), root, mode).run()
             })
         },
         Some(Command::Coordination { command, json }) => coordinate(invocation, command, json),

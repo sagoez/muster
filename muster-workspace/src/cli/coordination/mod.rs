@@ -18,6 +18,7 @@ mod page_cursor;
 pub(crate) mod todo;
 pub(crate) mod todo_command;
 pub(crate) mod worktrees;
+pub(crate) mod worktrees_mode;
 mod worktrees_words;
 
 pub use kv_command::*;

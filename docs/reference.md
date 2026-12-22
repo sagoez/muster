@@ -274,7 +274,7 @@ settings.
 | `muster message [--to AGENT]` | List the messages agents sent each other on this machine, oldest first, paged with `--limit` and `--cursor` (see [Mail](#mail)) |
 | `muster message send <agent> <body>` | Send an agent a message, which its hooks show it, credited to the muster CLI |
 | `muster message agents` | List the agents seen in the last 24 hours, the most recently seen first |
-| `muster worktrees` | List the project's git worktrees, each marked main, safe (clean, every commit on a remote), dirty or unpushed, so an orphaned one is removed only when it loses nothing |
+| `muster worktrees [--remove]` | List the project's git worktrees, each marked main, safe (clean, every commit on a remote), dirty or unpushed; `--remove` removes every safe one and never a dirty or unpushed one |
 | `muster ledger [--todo ID] [--agent A] [--kind K]` | List what agents recorded about their work in this project, oldest first, paged with `--limit` and `--cursor` |
 | `muster coordination export\|import` | Move the coordination state as YAML |
 | `muster mcp [--project P] [--as NAME] [--print-config]` | Serve muster to an agent over MCP |

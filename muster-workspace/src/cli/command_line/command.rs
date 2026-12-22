@@ -371,6 +371,9 @@ pub enum Command {
     /// safe (clean, every commit on a remote), dirty or unpushed, so a
     /// worktree an agent left behind is removed only when it loses nothing.
     Worktrees {
+        /// Also remove every worktree judged safe.
+        #[arg(long)]
+        remove: bool,
         /// Print the result as JSON.
         #[arg(long, global = true)]
         json: bool,

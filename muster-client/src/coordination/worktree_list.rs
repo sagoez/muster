@@ -24,11 +24,13 @@ pub struct WorktreeEntry {
 pub struct WorktreeList {
     /// Each worktree, the project's own checkout first.
     worktrees: Vec<WorktreeEntry>,
+    /// The worktrees this run removed.
+    removed: Vec<PathBuf>,
 }
 
 impl WorktreeList {
-    /// The list `worktrees` make.
-    pub fn of(worktrees: &[Worktree]) -> Self {
+    /// The list `worktrees` make, after `removed` were removed.
+    pub fn of(worktrees: &[Worktree], removed: Vec<PathBuf>) -> Self {
         Self::builder()
             .worktrees(
                 worktrees
@@ -42,6 +44,7 @@ impl WorktreeList {
                     })
                     .collect(),
             )
+            .removed(removed)
             .build()
     }
 }

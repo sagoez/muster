@@ -13,6 +13,9 @@ pub(super) enum GitCall {
     /// Counts commits no remote holds.
     #[strum(message = "rev-list --count HEAD --not --remotes")]
     Unpushed,
+    /// Removes a linked worktree, which git refuses when it is dirty.
+    #[strum(message = "worktree remove")]
+    Remove,
 }
 
 impl GitCall {

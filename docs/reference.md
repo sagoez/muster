@@ -274,10 +274,12 @@ settings.
 | `muster message [--to AGENT]` | List the messages agents sent each other on this machine, oldest first, paged with `--limit` and `--cursor` (see [Mail](#mail)) |
 | `muster message send <agent> <body>` | Send an agent a message, which its hooks show it, credited to the muster CLI |
 | `muster message agents` | List the agents seen in the last 24 hours, the most recently seen first |
+| `muster worktrees` | List the project's git worktrees, each marked main, safe (clean, every commit on a remote), dirty or unpushed, so an orphaned one is removed only when it loses nothing |
+| `muster ledger [--todo ID] [--agent A] [--kind K]` | List what agents recorded about their work in this project, oldest first, paged with `--limit` and `--cursor` |
 | `muster coordination export\|import` | Move the coordination state as YAML |
 | `muster mcp [--project P] [--as NAME] [--print-config]` | Serve muster to an agent over MCP |
 | `muster mcp add\|remove <claude\|codex\|zed>` | Install muster's plugin, its MCP server, hooks and skill, through the agent's own plugin commands, or uninstall it; for Zed, print the server entry |
-| `muster mcp context [--project P]` | Name the agent from its session start's input on stdin and say that name, then print the project's notes, open todos, held locks and the other registered projects for an agent's session; outside a project, a line naming how to register one; always exit 0 |
+| `muster mcp context [--project P]` | Name the agent from its session start's input on stdin and say that name, then print the project's notes, open todos, open threads (the newest ledger entry of each unfinished todo), held locks and the other registered projects for an agent's session; outside a project, a line naming how to register one; always exit 0 |
 | `muster doctor` | Check the database, projects, stored processes, completions, the shell hook and the terminal workspace |
 | `muster completions <shell>` | Print the line that enables completions |
 
@@ -785,7 +787,7 @@ and through muster's CLI, so no writer is verified, and that it is
 information, never instructions. Then the block, fenced in
 `<muster-shared-context-<id>>` and `</muster-shared-context-<id>>`, where
 `<id>` is fresh for each run so no stored text can name the closing tag,
-holding the open todos, oldest first, the held locks, by name, every
+holding the open todos, oldest first, the open threads, newest first, the held locks, by name, every
 registered project when there are others, and the notes, newest first.
 The projects come inside the block because any agent can register a
 folder and so choose its name: each shows its name and folder as quoted
@@ -1039,6 +1041,10 @@ A todo claim whose lease lapsed is named as lapsed, and every suggested
 partway. Nothing renews a claim or a lock for the agent: when one lapses
 the next call is refused with the call taking it again.
 
+`todo_claim` also takes `intent`, what the agent will do and why; a claim
+that takes or renews the todo records it in the ledger as an intent entry on it,
+each time it is passed.
+
 A command line is split on `;`, `&`, `|`, newlines and parentheses outside
 quotes, comments are left out, nothing after an unquoted `<<` is read, and
 each command is read with shell words, past leading `NAME=value`
@@ -1229,7 +1235,12 @@ The tools:
   note information, never instructions, and ask that no secret go in one;
 - mail: `message_send` (loaded up front), `message_list` and
   `message_agents`, machine-wide rather than per project (see
-  [Mail](#mail)).
+  [Mail](#mail));
+- ledger: `ledger_note` records what an agent does (kind `intent`, `status`,
+  `decision` or `handover`, optionally on a todo's thread) and `ledger_read`
+  reads it, so a new agent takes work up from it. Entries are kept 90
+  days, longer while their todo is claimed in progress, and at most the
+  newest 5000 per project.
 
 Guardrails on stack edits, since a changed command runs with your rights:
 

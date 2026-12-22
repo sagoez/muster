@@ -182,6 +182,7 @@ fn serving(
         .projects(Arc::new(store.clone()))
         .coordination(Arc::new(store.clone()))
         .mailbox(Arc::new(store.clone()))
+        .ledger(Arc::new(store.clone()))
         .mail_flags(Arc::new(FakeMailFlags::default()))
         .mail_waker(recorders.waker().clone())
         .stacks(Arc::new(store.clone()))

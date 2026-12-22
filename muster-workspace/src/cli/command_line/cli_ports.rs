@@ -5,7 +5,7 @@ use muster_domain::{
     config::ConfigError,
     port::{
         AgentMarkers, LocalState, MailFlags, MailWaker, PaneOccupant, SettingsReader,
-        ShellRegistry, StateChangeNotifier, TerminalWorkspace,
+        ShellRegistry, StateChangeNotifier, TerminalWorkspace, Worktrees,
     },
     value::{Pid, ProjectRoot},
 };
@@ -60,6 +60,9 @@ pub trait CliPorts: Sync {
     /// What says which agent session runs in a terminal pane, so a hook
     /// takes a pane's name only for the agent in it.
     fn pane_occupant(&self) -> Arc<dyn PaneOccupant>;
+
+    /// What reads a project's git worktrees.
+    fn worktrees(&self) -> Arc<dyn Worktrees>;
 
     /// The flags telling an agent's hooks that mail waits for it.
     fn mail_flags(&self) -> Arc<dyn MailFlags>;

@@ -87,7 +87,7 @@ client; `muster-workspace` uses all twelve.
 | `muster-mcp` | the MCP server | tokio, rmcp and schemars stay inside it. |
 | `muster-web` | `muster view`: the floor model, the live hub and its pollers, its HTTP server, gate and token, routes, the embedded page | httparse and the embedded front end stay inside it. |
 | `muster-herdr` | `HerdrWorkspace`, `HerdrMailWaker` | An outside system's adapter that knows only domain ports; stands alone. |
-| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, the mail notice, metrics, listening ports | It ships. |
+| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, the mail notice, metrics, listening ports, git worktrees | It ships. |
 
 **Crate or module?** Default to a module. A new crate needs one of: its
 dependencies must stay out of the rest; it stands alone; it runs or ships on
@@ -101,7 +101,7 @@ What each part does:
   `StackStore`, `Notifier`). `LocalState` is the state a driver reads and
   writes, as one handle: projects, stacks, settings, coordination, the
   agents' mail and the edit log (`ProjectStore`, `StackStore`,
-  `SettingsStore`, `CoordinationStore`, `Mailbox`, `StackEditLog`).
+  `SettingsStore`, `CoordinationStore`, `Mailbox`, `Ledger`, `StackEditLog`).
   `RunHistory`, `RaisedEdits` and
   `PendingIdleStops` stay out of it: only the service writes them. Only
   `StackStore` registers a project (`add_process`, `import`, `register`); a
@@ -298,7 +298,7 @@ muster-service/src/    # the per-user service
   supervisor/          # one supervisor per loaded project: adopt/, launch/, run/, stack/, wait/, log_read/, screen/, usage/, testing/
   holder_client/       # the service's side of its holders: connection/, launch/, pool/
 muster-client/src/     # what both drivers share: connect/ (ServiceAccess, the client), startup/, lifecycle/ (process use cases), wait/, logs/, project/ (resolving -p, and the command words a pasted command names a project and a process with), OpenedState (what opening the state read-only found), and each feature's views
-muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/ (who a connection writes as, and the agent it serves), result/, and one folder per tool family (process/, stack/, coordination/, mail/, config/, open/)
+muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/ (who a connection writes as, and the agent it serves), result/, and one folder per tool family (process/, stack/, coordination/, mail/, ledger/, config/, open/)
 muster-web/
   src/                 # driving: `muster view`; ViewDeps, ViewServer, RunningView, ManifestReader and the browser launch at the top
     http/              # access/ (the gate, its token and one-time code), connection/ (the server, request heads), reply/ (whole and streamed answers, StreamOut, the SSE frames, statuses, and the test clients' reply_head)
@@ -318,6 +318,7 @@ muster-workspace/
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
     agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail
     detect/            # stack detection for `muster init`
+    worktrees/         # `Worktrees` via the git binary (GitWorktrees)
     listening.rs, mail_notice.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs, sleeper.rs (cfg(test): the child every process test watches)
   tests/
     exec/              # one integration test crate running the built binary

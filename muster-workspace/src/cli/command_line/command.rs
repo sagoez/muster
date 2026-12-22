@@ -340,6 +340,16 @@ pub enum Command {
         #[arg(long, global = true)]
         json: bool,
     },
+    /// List the project's git worktrees and whether each can be removed.
+    ///
+    /// Marks every worktree of the project's repository: its own checkout,
+    /// safe (clean, every commit on a remote), dirty or unpushed, so a
+    /// worktree an agent left behind is removed only when it loses nothing.
+    Worktrees {
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Show what agents recorded about their work.
     ///
     /// Lists the current project's ledger, oldest first: the intent, status,

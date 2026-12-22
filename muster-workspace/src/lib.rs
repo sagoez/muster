@@ -22,3 +22,4 @@ pub mod process_tree;
 pub mod shell;
 #[cfg(test)]
 pub(crate) mod sleeper;
+pub mod worktrees;

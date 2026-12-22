@@ -12,6 +12,7 @@ mod note_entry;
 mod page_size;
 mod todo_page;
 mod todo_view;
+mod worktree_list;
 
 pub use agent_entry::*;
 pub use ledger_entry_view::*;
@@ -25,3 +26,4 @@ pub use note_entry::*;
 pub use page_size::*;
 pub use todo_page::*;
 pub use todo_view::*;
+pub use worktree_list::*;

@@ -68,6 +68,7 @@ use super::{
     },
     coordination::{
         kv::kv, ledger::LedgerRun, lock::lock, message::MessageRun, note::note, todo::todo,
+        worktrees::WorktreesRun,
     },
     diagnose::{
         doctor::{
@@ -445,6 +446,11 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
                 .build()
                 .run()
         }),
+        Some(Command::Worktrees { json }) => {
+            with_root(invocation, json, CommandName::Worktrees, |_, root| {
+                WorktreesRun::new(invocation.ports().worktrees().as_ref(), root).run()
+            })
+        },
         Some(Command::Coordination { command, json }) => coordinate(invocation, command, json),
         Some(Command::Mcp {
             command: Some(McpCommand::Context),

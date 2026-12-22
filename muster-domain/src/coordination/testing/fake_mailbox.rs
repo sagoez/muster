@@ -241,7 +241,7 @@ impl Mailbox for FakeMailbox {
         let delivered = lock(&self.delivered).clone();
         let rows = lock(&self.messages)
             .iter()
-            .filter(|message| message.sender() == sender)
+            .filter(|message| message.sender() == sender && !message.kind().is_notice())
             .filter(|message| after.is_none_or(|after| *message.id() > after))
             .take(limit.saturating_add(1))
             .map(|message| {

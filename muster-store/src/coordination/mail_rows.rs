@@ -142,9 +142,9 @@ AND m.id > :after AND (:recipient IS NULL OR m.recipient = :recipient) \
 ORDER BY m.id LIMIT :limit"))]
     Page,
     /// The messages after `:after` that `:sender` sent, oldest first, at
-    /// most `:limit`.
+    /// most `:limit`; mail only, never the notices muster wrote in its name.
     #[strum(props(clause = "\
-AND m.id > :after AND m.sender = :sender ORDER BY m.id LIMIT :limit"))]
+AND m.id > :after AND m.sender = :sender AND m.kind = :kind ORDER BY m.id LIMIT :limit"))]
     SentBy,
     /// The newest messages to anyone, newest first, at most `:limit`.
     #[strum(props(clause = "ORDER BY m.id DESC LIMIT :limit"))]
@@ -651,6 +651,7 @@ impl Mailbox for SqliteStore {
                     ":kept_since": kept_since(epoch_now()),
                     ":after": after.map_or(PAGE_START, EntryPosition::into_inner),
                     ":sender": bare_sender(sender).label(),
+                    ":kind": MessageKind::Mail.to_string(),
                     ":limit": count_param(limit.saturating_add(1)),
                 },
                 |row| {
@@ -907,6 +908,36 @@ mod tests {
             .collect();
         assert_eq!(listed, [("one", true), ("two", false)]);
         assert!(store.sent_by(&me, None, 1).unwrap().next().is_some());
+    }
+
+    /// A notice muster wrote in an agent's name is not a message the agent
+    /// sent, so its sent list never shows it, and pages follow the cursor.
+    #[test]
+    fn a_sent_list_holds_mail_only_and_pages() {
+        let (store, scratch) = fresh_store();
+        let me = agent(SENDER).author();
+        send(&store, "one");
+        Connection::open(database(&scratch))
+            .unwrap()
+            .execute(
+                "INSERT INTO messages (sender, recipient, body, kind, sent_at) \
+                 VALUES (?1, ?2, 'ready', ?3, ?4)",
+                params![
+                    me.label(),
+                    RECIPIENT,
+                    MessageKind::TodoReady.to_string(),
+                    epoch_param(epoch_now())
+                ],
+            )
+            .unwrap();
+        send(&store, "two");
+
+        let first = store.sent_by(&me, None, 1).unwrap();
+        let rest = store.sent_by(&me, *first.next(), 1).unwrap();
+
+        assert_eq!(first.entries()[0].message().body().as_str(), "one");
+        assert_eq!(rest.entries()[0].message().body().as_str(), "two");
+        assert!(rest.next().is_none());
     }
 
     /// The latest messages are the newest to anyone, newest first, at most

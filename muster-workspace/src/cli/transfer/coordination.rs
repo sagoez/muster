@@ -1,12 +1,16 @@
 use std::path::Path;
 
+use getset::CopyGetters;
+use muster_application::MailRoom;
 use muster_domain::{
-    port::CoordinationStore,
+    coordination::{Author, ImportedEntries},
+    port::{CoordinationStore, LocalState, MailFlags, MailWaker},
     text::{ListForm, ValueList},
     value::ProjectRoot,
 };
 use muster_os::bounded_read::read_bounded;
 use serde_json::json;
+use typed_builder::TypedBuilder;
 
 use crate::{
     cli::{
@@ -46,20 +50,67 @@ const VALUE: &str = "value";
 /// Several values, counted.
 const VALUES_COUNTED: &str = "values";
 
-/// Runs a `muster coordination` action against `store` for `project`, returning
-/// what to print.
-///
-/// # Errors
-/// Returns [`CliError`] when the file cannot be read or written, the snapshot is
-/// not valid YAML, its version is unsupported, or the store fails.
-pub fn coordination(
+/// One `muster coordination` run: the action, the state it reads and
+/// writes in its project, and the flags it raises and the waker it wakes
+/// for the agents an import tells.
+#[derive(CopyGetters, TypedBuilder)]
+pub struct CoordinationRun<'a> {
+    /// The action.
+    #[getset(skip)]
     command: CoordinationCommand,
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-) -> Result<Answer, CliError> {
-    match command {
-        CoordinationCommand::Export { file } => export(store, project, &file),
-        CoordinationCommand::Import { file } => import(store, project, &file),
+    /// The state the entries and messages are kept in.
+    #[getset(get_copy = "pub")]
+    state: &'a dyn LocalState,
+    /// The project the entries belong to.
+    #[getset(get_copy = "pub")]
+    project: &'a ProjectRoot,
+    /// The flags a notice raises.
+    #[getset(get_copy = "pub")]
+    flags: &'a dyn MailFlags,
+    /// What wakes the agent a notice is for.
+    #[getset(get_copy = "pub")]
+    waker: &'a dyn MailWaker,
+}
+
+impl CoordinationRun<'_> {
+    /// Runs the action, returning what to print.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when the file cannot be read or written, the
+    /// snapshot is not valid YAML, its version is unsupported, or the store
+    /// fails.
+    pub fn run(&self) -> Result<Answer, CliError> {
+        match &self.command {
+            CoordinationCommand::Export { file } => export(self.state(), self.project(), file),
+            CoordinationCommand::Import { file } => self.import(file),
+        }
+    }
+
+    /// Restores entries from `file` into this project, preserving ids,
+    /// authors, and timestamps, and tells the agents waiting on a todo the
+    /// import finished or made claimable. Entries merge: one sharing a key or
+    /// id replaces what is there, and entries absent from the file are left
+    /// alone.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when the file cannot be read or is not a valid
+    /// snapshot of this version, or the store cannot be written.
+    fn import(&self, file: &Path) -> Result<Answer, CliError> {
+        let snapshot = read_snapshot(file)?;
+        let entries = ImportedEntries::builder()
+            .scratchpads(snapshot.scratchpads().clone())
+            .todos(snapshot.todos().clone())
+            .values(snapshot.values().clone())
+            .build();
+        let written =
+            CoordinationStore::import(self.state(), self.project(), &Author::human(), &entries)?;
+        MailRoom::builder()
+            .mailbox(self.state())
+            .flags(self.flags())
+            .build()
+            .announce(written.notices(), self.waker());
+        let summary = format!("{IMPORTED} {} from {}", counted(&snapshot), file.display());
+        moved(&snapshot, file, summary)
     }
 }
 
@@ -111,20 +162,14 @@ fn export(
     moved(&snapshot, file, summary)
 }
 
-/// Restores entries from `file` into this project, preserving ids, authors, and
-/// timestamps. Entries merge: one sharing a key or id replaces what is there,
-/// and entries absent from the file are left alone. Only a regular file of at
-/// most [`MAX_SNAPSHOT_BYTES`] is read.
+/// The snapshot in `file`. Only a regular file of at most
+/// [`MAX_SNAPSHOT_BYTES`] is read.
 ///
 /// # Errors
 /// Returns [`CliError`] when the file cannot be read, is not a regular file
-/// or is too large, is not a valid snapshot,
-/// carries an unsupported version, or the store cannot be written.
-fn import(
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    file: &Path,
-) -> Result<Answer, CliError> {
+/// or is too large, is not a valid snapshot, or carries an unsupported
+/// version.
+fn read_snapshot(file: &Path) -> Result<CoordinationSnapshot, CliError> {
     let raw = read_bounded(file, MAX_SNAPSHOT_BYTES).map_err(|source| CliError::ReadFile {
         path: file.to_path_buf(),
         source,
@@ -141,14 +186,7 @@ fn import(
             snapshot.version()
         )));
     }
-    store.import(
-        project,
-        snapshot.scratchpads(),
-        snapshot.todos(),
-        snapshot.values(),
-    )?;
-    let summary = format!("{IMPORTED} {} from {}", counted(&snapshot), file.display());
-    moved(&snapshot, file, summary)
+    Ok(snapshot)
 }
 
 /// How many notes, todos and values `snapshot` holds, each counted with its
@@ -174,8 +212,12 @@ mod tests {
     };
 
     use muster_domain::{
-        coordination::{Author, KvKey, KvValue, NewTodoTitle, TodoDeps},
-        port::StackStore,
+        coordination::{
+            AgentId, Author, KvKey, KvValue, MessageKind, NewTodoTitle, Todo, TodoChange, TodoDeps,
+            TodoStatus, WaitAction,
+            testing::{FakeMailFlags, RecordingWaker},
+        },
+        port::{Mailbox, StackStore},
     };
     use muster_os::test_fifo::make_fifo;
     use muster_store::{
@@ -192,6 +234,27 @@ mod tests {
     const OWNER_ONLY: u32 = 0o600;
     /// A mode anyone may read.
     const WORLD_READABLE: u32 = 0o644;
+
+    /// How many messages a test reads back at most.
+    const READ: usize = 10;
+
+    /// What running `command` against `store` for `root` answers, with flags
+    /// and a waker no test reads.
+    fn run(
+        command: CoordinationCommand,
+        store: &SqliteStore,
+        root: &ProjectRoot,
+    ) -> Result<Answer, CliError> {
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        CoordinationRun::builder()
+            .command(command)
+            .state(store)
+            .project(root)
+            .flags(&flags)
+            .waker(&waker)
+            .build()
+            .run()
+    }
 
     /// A store with the project `shop` registered in `scratch`, and its root.
     fn project() -> (SqliteStore, TempDir, ProjectRoot) {
@@ -219,7 +282,7 @@ mod tests {
             .unwrap();
 
         for file in [fifo, huge] {
-            let refused = coordination(
+            let refused = run(
                 CoordinationCommand::Import { file: file.clone() },
                 &store,
                 &root,
@@ -241,7 +304,7 @@ mod tests {
         fs::write(&file, "old").unwrap();
         fs::set_permissions(&file, Permissions::from_mode(WORLD_READABLE)).unwrap();
 
-        coordination(
+        run(
             CoordinationCommand::Export { file: file.clone() },
             &store,
             &root,
@@ -250,7 +313,7 @@ mod tests {
 
         let mode = fs::metadata(&file).unwrap().permissions().mode() & PERMISSION_BITS;
         assert_eq!(mode, OWNER_ONLY);
-        coordination(CoordinationCommand::Import { file }, &store, &root).unwrap();
+        run(CoordinationCommand::Import { file }, &store, &root).unwrap();
     }
 
     /// Both directions count notes, todos and values by the names their
@@ -279,7 +342,7 @@ mod tests {
         }
         let file = scratch.path().join("snapshot.yml");
 
-        let exported = coordination(
+        let exported = run(
             CoordinationCommand::Export { file: file.clone() },
             &store,
             &root,
@@ -289,7 +352,7 @@ mod tests {
             exported.rows()[0].detail(),
             &format!("exported 0 notes, 1 todo, 2 values to {}", file.display())
         );
-        let imported = coordination(
+        let imported = run(
             CoordinationCommand::Import { file: file.clone() },
             &store,
             &root,
@@ -299,5 +362,76 @@ mod tests {
             imported.rows()[0].detail(),
             &format!("imported 0 notes, 1 todo, 2 values from {}", file.display())
         );
+    }
+
+    /// An import that finishes a waited todo's last blocker tells the
+    /// waiter, as the human, raising its flag and waking it.
+    #[test]
+    fn an_import_tells_and_wakes_a_waiter() {
+        let (store, scratch, root) = project();
+        let human = Author::human();
+        let waiter = AgentId::parse("waiter").unwrap();
+        let blocker = store
+            .add_todo(
+                &root,
+                &human,
+                &NewTodoTitle::try_new("blocker").unwrap(),
+                &TodoDeps::try_new(Vec::new()).unwrap(),
+            )
+            .unwrap();
+        let blocked = store
+            .add_todo(
+                &root,
+                &human,
+                &NewTodoTitle::try_new("blocked").unwrap(),
+                &TodoDeps::try_new(vec![blocker.id().clone()]).unwrap(),
+            )
+            .unwrap();
+        let file = scratch.path().join("snapshot.yml");
+        set_status(&store, &root, &blocker, TodoStatus::Done);
+        run(
+            CoordinationCommand::Export { file: file.clone() },
+            &store,
+            &root,
+        )
+        .unwrap();
+        set_status(&store, &root, &blocker, TodoStatus::Pending);
+        store
+            .wait_for_todo(&root, &waiter, blocked.id(), WaitAction::Register)
+            .unwrap();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+
+        CoordinationRun::builder()
+            .command(CoordinationCommand::Import { file })
+            .state(&store)
+            .project(&root)
+            .flags(&flags)
+            .waker(&waker)
+            .build()
+            .run()
+            .unwrap();
+
+        let told = store.messages(Some(&waiter), None, READ).unwrap();
+        assert_eq!(told.entries().len(), 1);
+        assert_eq!(*told.entries()[0].kind(), MessageKind::TodoReady);
+        assert!(told.entries()[0].sender().is_human());
+        assert!(flags.is_raised(&waiter));
+        assert_eq!(waker.woken().len(), 1);
+    }
+
+    /// Sets `todo` to `status` as the human.
+    fn set_status(store: &SqliteStore, root: &ProjectRoot, todo: &Todo, status: TodoStatus) {
+        store
+            .update_todo(
+                root,
+                &Author::human(),
+                todo.id(),
+                &TodoChange::builder()
+                    .title(None)
+                    .status(Some(status))
+                    .force(false)
+                    .build(),
+            )
+            .unwrap();
     }
 }

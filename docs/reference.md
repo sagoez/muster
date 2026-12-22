@@ -1156,8 +1156,8 @@ claims it with `todo_claim`, and another waiter may take it first.
   todo change, so a todo is either answered ready or told by the change
   that makes it so, never neither.
 - The notice is stored in the same transaction as the todo change, through
-  `todo_update`, `todo_delete`, `muster todo status` or `muster todo rm`,
-  inside a savepoint: if it cannot be stored, only it is undone, the change
+  `todo_update`, `todo_delete`, `muster todo status`, `muster todo rm` or
+  `muster coordination import`, inside a savepoint: if it cannot be stored, only it is undone, the change
   succeeds and the wait stands for the next todo change in the project,
   unless the change deleted the waited todo, whose waits go with it.
   The waiting agent's flag is raised and it is woken after the change, as
@@ -1194,8 +1194,10 @@ is gone waits out the retention like mail. A wait lasts the 7-day
 retention from when it was last asked, and asking again renews it, so
 an agent that ended leaves its waits behind for at most the retention: a
 new agent under its name is told them until then.
-A lease that runs out, or an import, is not a todo change, so a todo
-freed that way is told on the next todo change in its project. A todo is waited
+A lease that runs out is not a todo change, so a todo freed that way is
+told on the next todo change in its project. An import is one: it tells
+the agents waiting on the todos it finished or made claimable, as the
+human. A todo is waited
 on only through MCP: `todo_wait` names the agent waiting, and the CLI is
 no agent.
 

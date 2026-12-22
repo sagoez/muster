@@ -337,7 +337,7 @@ mod tests {
 
     use crate::{
         SqliteStore,
-        coordination::todo_fixtures::{add, author, project, retitle, status},
+        coordination::todo_fixtures::{add, author, finished, imported, project, retitle, status},
         test_support::{database, fresh_store},
     };
 
@@ -593,6 +593,38 @@ mod tests {
             .unwrap();
 
         assert_eq!(wait(&store, &root, &waiter(), &mine), TodoWait::Holding);
+        assert_eq!(waits(&scratch), 0);
+    }
+
+    /// An import that finishes a waited todo's last blocker tells its
+    /// waiter it can be claimed, and one that finishes the waited todo
+    /// tells it the todo is gone, each credited to the importer.
+    #[test]
+    fn an_import_tells_the_waiters_it_concerns() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let blocker = add(&store, &root, "blocker", &[]);
+        let blocked = add(&store, &root, "blocked", &[blocker.id().clone()]);
+        let held = add(&store, &root, "held", &[]);
+        set(&store, &root, &held, TodoStatus::InProgress);
+        wait(&store, &root, &waiter(), &blocked);
+        wait(&store, &root, &waiter(), &held);
+
+        let written = store
+            .import(
+                &root,
+                &Author::human(),
+                &imported(vec![finished(&blocker), finished(&held)]),
+            )
+            .unwrap();
+
+        assert_eq!(written.notices().len(), 2);
+        let kinds: Vec<MessageKind> = inbox(&store, &waiter())
+            .iter()
+            .map(|message| *message.kind())
+            .collect();
+        assert!(kinds.contains(&MessageKind::TodoReady), "{kinds:?}");
+        assert!(kinds.contains(&MessageKind::TodoGone), "{kinds:?}");
         assert_eq!(waits(&scratch), 0);
     }
 

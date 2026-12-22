@@ -3,10 +3,10 @@ use std::cell::RefCell;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Claim, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock,
-        LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody,
-        NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoDeps,
-        TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
+        AgentId, Author, Claim, EntryPage, EntryPosition, ImportedEntries, KeyValue, KvKey,
+        KvValue, Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl,
+        NewTodoTitle, NoteBody, NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId,
+        Todo, TodoChange, TodoDeps, TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
     },
     port::CoordinationStore,
     value::{EpochSeconds, ProjectRoot},
@@ -288,10 +288,9 @@ impl CoordinationStore for MemoryCoordination {
     fn import(
         &self,
         _project: &ProjectRoot,
-        _scratchpads: &[Scratchpad],
-        _todos: &[Todo],
-        _values: &[KeyValue],
-    ) -> Result<(), ConfigError> {
+        _me: &Author,
+        _entries: &ImportedEntries,
+    ) -> Result<Written<()>, ConfigError> {
         unreachable!("note and kv commands never import")
     }
 }

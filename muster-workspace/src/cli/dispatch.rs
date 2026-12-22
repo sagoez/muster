@@ -154,7 +154,7 @@ use super::{
         reason_read::{failure_reasons, reason_width},
     },
     transfer::{
-        coordination::coordination,
+        coordination::CoordinationRun,
         coordination_command::CoordinationCommand,
         export::{Exported, export, export_rows},
         import::{apply, dry_run_view, import_mode, import_rows, plan, read},
@@ -1706,12 +1706,19 @@ fn coordinate(invocation: &Invocation<'_>, command: CoordinationCommand, json: b
             file: in_cwd_or_fail(invocation, &file, json),
         },
     };
-    with_root(
-        invocation,
-        json,
-        CommandName::Coordination,
-        |store, root| coordination(command, store, root),
-    );
+    let result = invocation.store().and_then(|store| {
+        let project = invocation.project(store.as_ref())?;
+        let waker = invocation.ports().mail_waker(store.clone());
+        CoordinationRun::builder()
+            .command(command)
+            .state(store.as_ref())
+            .project(project.root())
+            .flags(invocation.ports().mail_flags().as_ref())
+            .waker(waker.as_ref())
+            .build()
+            .run()
+    });
+    print_answer(json, CommandName::Coordination, result);
 }
 
 /// `path` read against the current directory, or the command fails, as JSON

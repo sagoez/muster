@@ -21,8 +21,8 @@ messages the registered agents, and only those.
 
 - No broadcast to every agent in a project: it wakes unrelated agents.
 - No CLI command to register; the human is not a mailbox agent.
-- Lease lapses and imports are not todo writes: their waiters are told at
-  the next `todo_update` or `todo_delete` in the project.
+- Lease lapses are not todo writes: their waiters are told at the next
+  todo change in the project. An import is one, and tells its waiters.
 - Not fixing `todo_claim` by id ignoring dependencies (pre-existing).
 
 ## Approaches

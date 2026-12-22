@@ -218,19 +218,25 @@ mod tests {
         assert_eq!(wakes_after_quiet(&waker), 0);
     }
 
-    /// Tries stop once the window ends, however busy the agent stays.
+    /// An arrival past its window is dropped without a try, however busy
+    /// the agent stays.
     #[test]
-    fn tries_stop_when_the_window_ends() {
+    fn an_arrival_past_its_window_is_dropped_untried() {
         let waker = Arc::new(RecordingWaker::default());
         waker.reach(Woken::Busy);
-        let retrier = retrier(&waker, &mailbox(true), TICK * 3);
+        let deps = WakeDeps::builder()
+            .waker(waker.clone())
+            .mailbox(mailbox(true))
+            .build();
+        let mut pending = vec![Pending {
+            arrival: arrival(),
+            until: Instant::now() - TICK,
+        }];
 
-        retrier.retry(arrival());
-        wait_until("a try", || !waker.woken().is_empty());
-        thread::sleep(TICK * 6);
-        let settled = waker.woken().len();
+        WakeRetrier::try_all(&mut pending, &deps);
 
-        assert_eq!(wakes_after_quiet(&waker), settled);
+        assert!(pending.is_empty());
+        assert!(waker.woken().is_empty());
     }
 
     /// Asking twice for one agent keeps one try per interval, not two.

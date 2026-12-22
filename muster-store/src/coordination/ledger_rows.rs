@@ -511,7 +511,7 @@ mod tests {
         let open = store.open_threads(&root, 10).unwrap();
         Connection::open(database(&scratch))
             .unwrap()
-            .execute("UPDATE todos SET status = 'done', owner = NULL", [])
+            .execute("UPDATE todos SET status = 'done', owner = NULL, claimed_until = NULL", [])
             .unwrap();
         let closed = store.open_threads(&root, 10).unwrap();
 

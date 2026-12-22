@@ -340,6 +340,41 @@ pub enum Command {
         #[arg(long, global = true)]
         json: bool,
     },
+    /// Show what agents recorded about their work.
+    ///
+    /// Lists the current project's ledger, oldest first: the intent, status,
+    /// decisions and handovers agents wrote, so work can be taken up where
+    /// another left it.
+    Ledger {
+        /// List only the entries of this todo, its thread.
+        #[arg(long)]
+        todo: Option<String>,
+        /// List only the entries this agent wrote.
+        #[arg(long)]
+        agent: Option<String>,
+        /// List only entries of this kind: intent, status, decision or handover.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Entries one page lists.
+        #[arg(long, default_value_t)]
+        limit: PageSize,
+        /// List from after this cursor, the one an earlier page printed.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List git worktrees and whether each can be removed.
+    ///
+    /// Marks every worktree of the project's repository: its own checkout,
+    /// safe (clean, every commit on a remote), dirty or unpushed, so a
+    /// worktree an agent left behind is removed only when it loses nothing.
+    Worktrees {
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Export or restore the shared coordination state.
     ///
     /// Moves this project's notes, todos and key-value entries as portable

@@ -11,6 +11,10 @@ use muster::{
     notifier::DesktopNotifier,
     port_occupants::OsPortOccupants,
     shell::ShellFiles,
+    worktrees::GitWorktrees,
+};
+use muster_client::{
+    OpenedState, RunningServiceNotifier, ServiceAccess, ServiceWakeRetry, UserService, this_binary,
 };
 use muster_client::{
     OpenedState, RunningServiceNotifier, ServiceAccess, ServiceWakeRetry, UserService, this_binary,
@@ -119,6 +123,10 @@ impl CliPorts for LocalPorts {
         Arc::new(HerdrPaneOccupant::from_env(|name| env::var_os(name)))
     }
 
+    fn worktrees(&self) -> Arc<dyn Worktrees> {
+        Arc::new(GitWorktrees)
+    }
+
     fn mail_flags(&self) -> Arc<dyn MailFlags> {
         mail_flags()
     }
@@ -200,6 +208,7 @@ fn serve_mcp(launch: McpLaunch) -> Result<(), MusterError> {
         .projects(Arc::new(store.clone()))
         .coordination(Arc::new(store.clone()))
         .mailbox(Arc::new(store.clone()))
+        .ledger(Arc::new(store.clone()))
         .mail_flags(mail_flags())
         .mail_waker(Arc::new(mail_waker(
             Arc::new(store.clone()),

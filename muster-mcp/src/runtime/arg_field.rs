@@ -148,6 +148,21 @@ pub enum ArgField {
     /// The way a pane splits.
     #[strum(serialize = "direction")]
     Direction,
+    /// A ledger entry's thread.
+    #[strum(serialize = "todo")]
+    Todo,
+    /// The agent whose ledger entries are read.
+    #[strum(serialize = "agent")]
+    Agent,
+    /// What a ledger entry records.
+    #[strum(serialize = "kind")]
+    Kind,
+    /// What a ledger entry says.
+    #[strum(serialize = "detail")]
+    Detail,
+    /// Why a claimed todo is taken, recorded as its ledger intent.
+    #[strum(serialize = "intent")]
+    Intent,
 }
 
 impl ArgField {

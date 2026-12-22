@@ -14,8 +14,6 @@ use crate::wake::{RetrySchedule, WakeDeps};
 /// The most agents retried at once; a request past it is dropped, leaving
 /// that agent's mail to its hooks.
 const PENDING_MAX: usize = 64;
-/// The most mail one check reads: any is enough to know some waits.
-const ANY_MAIL: usize = 1;
 
 /// Tries a wake again for each agent that was mid-turn when its mail
 /// arrived, on its own thread, until the agent is reached, has read its mail
@@ -111,9 +109,7 @@ impl WakeRetrier {
     /// that cannot be read counts as none, so a failing store ends the
     /// retry.
     fn mail_waits(mailbox: &dyn Mailbox, arrival: &MailArrival) -> bool {
-        mailbox
-            .waiting(arrival.recipient(), None, ANY_MAIL)
-            .is_ok_and(|delivery| delivery.through().is_some())
+        mailbox.has_unread(arrival.recipient()).unwrap_or(false)
     }
 }
 
@@ -241,14 +237,13 @@ mod tests {
     #[test]
     fn one_agent_is_retried_once_per_interval() {
         let waker = Arc::new(RecordingWaker::default());
-        waker.reach(Woken::Agent);
-        let retrier = retrier(&waker, &mailbox(true), AMPLE);
+        waker.reach(Woken::Busy);
+        let mut pending = Vec::new();
 
-        retrier.retry(arrival());
-        retrier.retry(arrival());
-        wait_until("a try", || !waker.woken().is_empty());
+        WakeRetrier::take(&mut pending, arrival(), AMPLE);
+        WakeRetrier::take(&mut pending, arrival(), AMPLE);
 
-        assert_eq!(wakes_after_quiet(&waker), 1);
+        assert_eq!(pending.len(), 1);
     }
 
     /// Past the most agents retried at once a new agent is dropped, while

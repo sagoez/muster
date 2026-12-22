@@ -1134,7 +1134,7 @@ herdr instance is reached too:
 | an idle agent with text at its prompt, or no prompt muster knows | a desktop notification: a nudge would send your draft with it |
 | an idle agent in the focused pane | a desktop notification: you may be typing there |
 | a working agent | nothing yet: its next hook shows the mail, and the service tries the nudge again once it idles |
-| a blocked agent | nothing: a typed line never answers a permission prompt |
+| a blocked agent | nothing yet: a typed line never answers a permission prompt, so the service nudges only once it idles |
 | no agent it knows, or no answer in time | a desktop notification: a line typed into a shell would run |
 | no such pane or server | nothing: the agent left with its pane |
 
@@ -1145,7 +1145,7 @@ once: the send that reaches the agent or you claims the wake, so the sends
 after it stay quiet until the agent is shown its mail, or for a minute at
 most, while a wake that reached no one, as for an agent that left its pane or
 with notifications off, leaves the next send to try again, and one that
-found the agent working is also tried again by the service. A notification names
+found the agent working keeps its claim, as the service tries it again. A notification names
 the agent, never the sender, and shows only while `desktop-notifications`
 is on; a send waits at most a second for it. The nudge names no sender
 either, as no sender is verified, and holds nothing a shell acts on.

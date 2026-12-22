@@ -527,6 +527,22 @@ impl Mailbox for SqliteStore {
         })
     }
 
+    fn has_unread(&self, recipient: &AgentId) -> Result<bool, ConfigError> {
+        self.read(|conn| {
+            let unread = collect(
+                conn,
+                &MessageRead::Undelivered.sql(),
+                named_params! {
+                    ":kept_since": kept_since(epoch_now()),
+                    ":recipient": recipient.as_ref(),
+                    ":limit": count_param(1),
+                },
+                message_from_row,
+            )?;
+            Ok(!unread.is_empty())
+        })
+    }
+
     fn waiting(
         &self,
         recipient: &AgentId,
@@ -714,6 +730,21 @@ mod tests {
             .add_process(&root, &spec("web", "true"), &Author::human())
             .unwrap();
         root
+    }
+
+    /// Whether unread mail waits is read without seeing the recipient, and
+    /// ends once the mail is acknowledged.
+    #[test]
+    fn unread_mail_is_checked_without_seeing_the_agent() {
+        let (store, _scratch) = fresh_store();
+        send(&store, "first");
+
+        assert!(store.has_unread(&agent(RECIPIENT)).unwrap());
+        assert!(!send(&store, "second").recipient_seen());
+
+        let waiting = delivered(&store, 4);
+        assert!(!store.has_unread(&agent(RECIPIENT)).unwrap());
+        assert_eq!(bodies(waiting.messages()), ["first", "second"]);
     }
 
     /// A message reaches its recipient once, mail sent before the recipient

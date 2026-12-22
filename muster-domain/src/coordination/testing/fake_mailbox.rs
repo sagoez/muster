@@ -186,6 +186,11 @@ impl Mailbox for FakeMailbox {
             .build())
     }
 
+    fn has_unread(&self, recipient: &AgentId) -> Result<bool, ConfigError> {
+        self.refusal()?;
+        Ok(!self.undelivered(recipient).is_empty())
+    }
+
     fn acknowledge(
         &self,
         recipient: &AgentId,

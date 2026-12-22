@@ -683,9 +683,10 @@ pub use state::*;
   `crossbeam-channel`, an ask with a reply channel of its own; none of them
   touches the state. The one exception is the service's `WakeRetrier`, a
   thread with a pending list of its own, fed arrivals over a channel, that
-  asks the mailbox and the waker directly and answers no event. The one thing the view's pollers read from the hub is
-  its `watched` flag, an `AtomicBool` the hub alone sets as the first page
-  connects and the last one goes, which the parking pollers wait on.
+  asks the mailbox and the waker directly and answers no event. The one
+  thing the view's pollers read from the hub is its `watched` flag, an
+  `AtomicBool` the hub alone sets as the first page connects and the last
+  one goes, which the parking pollers wait on.
 - Nothing blocking runs on a loop. A socket read, a holder round trip or a
   bounded wait goes to a helper thread whose result comes back as an event.
 - The only async runtime is the one `rmcp` needs inside `muster mcp`. It is

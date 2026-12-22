@@ -2,8 +2,8 @@
 -- takes it up by reading it. The id orders every entry and is never reused
 -- once one is pruned, so a read resumes after one. The todo is the thread
 -- the entry belongs to; it is no key, as an entry outlives its todo. The
--- entries of a thread whose todo is in progress are kept; the rest are
--- pruned past their retention on the next write.
+-- entries are pruned on the next write past their retention, unless their
+-- todo is in progress under a live claim, and past the per-project cap.
 CREATE TABLE ledger (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

@@ -5,10 +5,11 @@ use crate::{
 
 /// Driven port: what agents recorded about their work in a project, so
 /// another agent takes the work up by reading it. A thread's entries are
-/// kept while its todo is in progress; the rest age out.
+/// kept past their age while its todo is in progress under a live claim,
+/// and all entries are capped per project.
 pub trait Ledger {
     /// Stores `entry`, stamping the time, and drops what is past its
-    /// retention, closed threads only. Answers its position.
+    /// retention or the per-project cap. Answers its position.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the project is not registered or the

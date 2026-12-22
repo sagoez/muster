@@ -7,7 +7,7 @@ use muster_domain::{
         LedgerEntry, LedgerKind, LedgerQuery, NewLedgerEntry, TodoId,
     },
     port::Ledger,
-    value::{EpochSeconds, ProjectRoot},
+    value::ProjectRoot,
 };
 use muster_os::clock::epoch_now;
 use rusqlite::{Row, named_params};
@@ -65,43 +65,42 @@ const ENTRY_DETAIL: &str = "ledger entry detail";
 /// What a stored write time is called in a refusal.
 const WRITE_TIME: &str = "ledger write time";
 
-/// Reads a [`SELECT_ENTRIES`] row.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if a column does not read or holds a value out
-/// of form.
-fn entry_from_row(row: &Row) -> Result<LedgerEntry, ConfigError> {
-    let id: i64 = row.get("id").map_err(db_error)?;
-    let agent: String = row.get("agent").map_err(db_error)?;
-    let root: String = row.get("project").map_err(db_error)?;
-    let todo: Option<String> = row.get("todo_id").map_err(db_error)?;
-    let kind: String = row.get("kind").map_err(db_error)?;
-    let detail: String = row.get("detail").map_err(db_error)?;
-    let at: i64 = row.get("at").map_err(db_error)?;
-    Ok(LedgerEntry::builder()
-        .position(EntryPosition::try_new(id).map_err(|error| refused(ENTRY_ID, &error))?)
-        .at(epoch_from_secs(WRITE_TIME, at)?)
-        .agent(AgentId::exactly(&agent).ok_or_else(|| corrupt(AGENT_NAME, NOT_AN_AGENT_ID))?)
-        .project(
-            ProjectRoot::try_new(PathBuf::from(root))
-                .map_err(|_| corrupt(PROJECT_ROOT, FOLDER_NOT_ABSOLUTE))?,
-        )
-        .todo(
-            todo.map(|todo| TodoId::try_new(todo).map_err(|error| refused(TODO_ID, &error)))
-                .transpose()?,
-        )
-        .kind(
-            kind.parse::<LedgerKind>()
-                .map_err(|error| corrupt(ENTRY_KIND, error))?,
-        )
-        .detail(LedgerDetail::try_new(detail).map_err(|error| refused(ENTRY_DETAIL, &error))?)
-        .build())
-}
+/// Reads [`SELECT_ENTRIES`] rows.
+struct EntryRow;
 
-/// The earliest write time an entry outside a live thread is kept from at `now`,
-/// as a seconds column holds it.
-fn kept_since(now: EpochSeconds) -> i64 {
-    epoch_param(now.before(LEDGER_RETENTION))
+impl EntryRow {
+    /// Reads one row.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if a column does not read or holds a value out
+    /// of form.
+    fn read(row: &Row) -> Result<LedgerEntry, ConfigError> {
+        let id: i64 = row.get("id").map_err(db_error)?;
+        let agent: String = row.get("agent").map_err(db_error)?;
+        let root: String = row.get("project").map_err(db_error)?;
+        let todo: Option<String> = row.get("todo_id").map_err(db_error)?;
+        let kind: String = row.get("kind").map_err(db_error)?;
+        let detail: String = row.get("detail").map_err(db_error)?;
+        let at: i64 = row.get("at").map_err(db_error)?;
+        Ok(LedgerEntry::builder()
+            .position(EntryPosition::try_new(id).map_err(|error| refused(ENTRY_ID, &error))?)
+            .at(epoch_from_secs(WRITE_TIME, at)?)
+            .agent(AgentId::exactly(&agent).ok_or_else(|| corrupt(AGENT_NAME, NOT_AN_AGENT_ID))?)
+            .project(
+                ProjectRoot::try_new(PathBuf::from(root))
+                    .map_err(|_| corrupt(PROJECT_ROOT, FOLDER_NOT_ABSOLUTE))?,
+            )
+            .todo(
+                todo.map(|todo| TodoId::try_new(todo).map_err(|error| refused(TODO_ID, &error)))
+                    .transpose()?,
+            )
+            .kind(
+                kind.parse::<LedgerKind>()
+                    .map_err(|error| corrupt(ENTRY_KIND, error))?,
+            )
+            .detail(LedgerDetail::try_new(detail).map_err(|error| refused(ENTRY_DETAIL, &error))?)
+            .build())
+    }
 }
 
 impl Ledger for SqliteStore {
@@ -111,7 +110,7 @@ impl Ledger for SqliteStore {
             let project = require_project(conn, entry.project())?.0;
             conn.execute(DELETE_AGED, named_params! {
                 ":project": project,
-                ":cut": kept_since(now),
+                ":cut": epoch_param(now.before(LEDGER_RETENTION)),
                 ":now": epoch_param(now),
             })
             .map_err(db_error)?;
@@ -157,7 +156,7 @@ impl Ledger for SqliteStore {
                     ":kind": query.kind().map(|kind| kind.to_string()),
                     ":limit": count_param(limit.saturating_add(1)),
                 },
-                |row| entry_from_row(row).map(|entry| (*entry.position(), entry)),
+                |row| EntryRow::read(row).map(|entry| (*entry.position(), entry)),
             )?;
             Ok(EntryPage::of(rows, limit))
         })

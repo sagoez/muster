@@ -1,68 +1,41 @@
 //! The ledger tools: an agent records what it does and reads what others
 //! recorded, so a new agent takes the work up from the ledger.
 
-use std::str::FromStr;
-
 use muster_client::LedgerPage;
-use muster_domain::coordination::{
-    AgentId, LedgerDetail, LedgerDetailError, LedgerKind, LedgerQuery, NewLedgerEntry, TodoId,
+use muster_domain::{
+    coordination::{LedgerQuery, NewLedgerEntry, TodoId},
+    value::ProjectRoot,
 };
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 
 use crate::{
-    coordination::todo_id_in,
+    coordination::unknown_todo,
     ledger::{
         ledger_form::LedgerForm, ledger_note_arg::LedgerNoteArg, ledger_read_arg::LedgerReadArg,
         recorded_view::RecordedView,
     },
-    process::definition::process_fields::invalid,
     result::{tool_error::ToolError, tool_result::ToolResult},
     runtime::{
-        arg_field::ArgField,
         bounds::{entry_cursor, page_size},
+        mcp_deps::McpDeps,
         server::{MusterMcp, structured},
     },
 };
 
-/// The kind an agent typed as `kind`.
-///
-/// # Errors
-/// Returns the caller's mistake for a kind no entry has.
-fn ledger_kind(kind: &str) -> Result<LedgerKind, ToolError> {
-    LedgerKind::from_str(kind.trim())
-        .map_err(|_| invalid(ArgField::Kind, &LedgerForm::kind_form(), kind))
-}
-
-/// The detail an agent typed as `detail`.
-///
-/// # Errors
-/// Returns the caller's mistake for a blank detail or one past
-/// [`LEDGER_DETAIL_MAX_BYTES`](muster_domain::coordination::LEDGER_DETAIL_MAX_BYTES).
-fn ledger_detail(detail: &str) -> Result<LedgerDetail, ToolError> {
-    LedgerDetail::try_new(detail).map_err(|error| {
-        let found = match error {
-            LedgerDetailError::Blank => LedgerForm::Blank.to_string(),
-            LedgerDetailError::TooLong => LedgerForm::bytes(detail.trim().len()),
-        };
-        invalid(ArgField::Detail, &LedgerForm::detail_form(), &found)
-    })
-}
-
-/// The agent an agent typed as `name`, exactly as typed.
-///
-/// # Errors
-/// Returns the caller's mistake for a name no agent could have.
-fn ledger_author(name: &str) -> Result<AgentId, ToolError> {
-    AgentId::exactly(name)
-        .ok_or_else(|| invalid(ArgField::Agent, &LedgerForm::Agent.to_string(), name))
-}
-
-/// The thread an agent typed as `todo`, when it typed one.
-///
-/// # Errors
-/// Returns the caller's mistake for a blank or overlong id.
-fn ledger_thread(todo: Option<&str>) -> Result<Option<TodoId>, ToolError> {
-    todo.map(|id| todo_id_in(ArgField::Todo, id)).transpose()
+impl McpDeps {
+    /// Refuses a thread no todo of `root` has, naming the todos that exist.
+    ///
+    /// # Errors
+    /// Returns the caller's mistake for an unknown todo, or the store's
+    /// failure.
+    fn require_todo(&self, root: &ProjectRoot, id: &TodoId) -> Result<(), ToolError> {
+        let store = self.coordination().as_ref();
+        if store.todos(root)?.iter().any(|todo| todo.id() == id) {
+            Ok(())
+        } else {
+            Err(unknown_todo(store, root, id))
+        }
+    }
 }
 
 #[tool_router(router = ledger_router, vis = "pub(crate)")]
@@ -83,13 +56,16 @@ impl MusterMcp {
         &self,
         Parameters(arg): Parameters<LedgerNoteArg>,
     ) -> ToolResult {
-        let kind = ledger_kind(arg.kind())?;
-        let detail = ledger_detail(arg.detail())?;
-        let todo = ledger_thread(arg.todo().as_deref())?;
+        let kind = LedgerForm::parse_kind(arg.kind())?;
+        let detail = LedgerForm::parse_detail(arg.detail())?;
+        let todo = LedgerForm::parse_thread(arg.todo().as_deref())?;
         let agent = self.identity.agent_id();
         let id = self
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
+                if let Some(thread) = &todo {
+                    deps.require_todo(project.root(), thread)?;
+                }
                 let entry = NewLedgerEntry::builder()
                     .agent(agent)
                     .project(project.root().clone())
@@ -117,9 +93,17 @@ impl MusterMcp {
     ) -> ToolResult {
         let after = arg.cursor().as_deref().map(entry_cursor).transpose()?;
         let limit = page_size(arg.limit())?;
-        let todo = ledger_thread(arg.todo().as_deref())?;
-        let agent = arg.agent().as_deref().map(ledger_author).transpose()?;
-        let kind = arg.kind().as_deref().map(ledger_kind).transpose()?;
+        let todo = LedgerForm::parse_thread(arg.todo().as_deref())?;
+        let agent = arg
+            .agent()
+            .as_deref()
+            .map(LedgerForm::parse_agent)
+            .transpose()?;
+        let kind = arg
+            .kind()
+            .as_deref()
+            .map(LedgerForm::parse_kind)
+            .transpose()?;
         let page = self
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
@@ -177,5 +161,27 @@ mod tests {
         assert_eq!(read["more"], false);
         assert!(refusal(note(fixture.server(), "plan", "x")).contains("kind"));
         assert!(refusal(note(fixture.server(), "intent", "  ")).contains("detail"));
+    }
+
+    /// A note on a todo the project does not have is refused, naming the
+    /// todos it has.
+    #[test]
+    fn a_note_on_an_unknown_todo_is_refused() {
+        let fixture = fixture();
+        register(&fixture);
+
+        let refused = refusal(
+            runtime().block_on(
+                fixture.server().ledger_note(Parameters(
+                    LedgerNoteArg::builder()
+                        .todo(Some("no-such-todo".to_string()))
+                        .kind("status".to_string())
+                        .detail("x".to_string())
+                        .build(),
+                )),
+            ),
+        );
+
+        assert!(refused.contains("no-such-todo"), "{refused}");
     }
 }

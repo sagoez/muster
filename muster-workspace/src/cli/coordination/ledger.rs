@@ -47,15 +47,15 @@ impl LedgerRun<'_> {
     pub fn run(self) -> Result<Answer, CliError> {
         let query = LedgerQuery::builder()
             .project(self.project.clone())
-            .todo(self.todo.map(todo).transpose()?)
-            .agent(self.agent.map(agent).transpose()?)
-            .kind(self.kind.map(kind).transpose()?)
+            .todo(self.todo.map(Self::parse_todo).transpose()?)
+            .agent(self.agent.map(Self::parse_agent).transpose()?)
+            .kind(self.kind.map(Self::parse_kind).transpose()?)
             .build();
         let after = self.cursor.map(parse_cursor).transpose()?;
         let page = self
             .ledger
             .entries(&query, after, self.limit.into_inner())?;
-        let mut rows: Vec<Row> = page.entries().iter().flat_map(entry_rows).collect();
+        let mut rows: Vec<Row> = page.entries().iter().flat_map(Self::entry_rows).collect();
         if page.entries().is_empty() && after.is_none() {
             rows.push(Row::unlabeled(
                 RowKind::Hint,
@@ -69,6 +69,60 @@ impl LedgerRun<'_> {
             ));
         }
         Answer::of(rows, &LedgerPage::of(&page))
+    }
+
+    /// The thread typed as `raw`.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Usage`] for a blank or overlong id.
+    fn parse_todo(raw: &str) -> Result<TodoId, CliError> {
+        TodoId::try_new(raw.to_string()).map_err(|error| CliError::Usage(error.to_string()))
+    }
+
+    /// The agent typed as `raw`, exactly as typed.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Usage`] for a name no agent could have.
+    fn parse_agent(raw: &str) -> Result<AgentId, CliError> {
+        AgentId::exactly(raw)
+            .ok_or_else(|| CliError::Usage(format!("{} {raw}", LedgerWords::NotAnAgent)))
+    }
+
+    /// The kind typed as `raw`.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Usage`] for a kind no entry has, naming the kinds.
+    fn parse_kind(raw: &str) -> Result<LedgerKind, CliError> {
+        raw.trim().parse().map_err(|_| {
+            let kinds: Vec<String> = LedgerKind::iter().map(|kind| kind.to_string()).collect();
+            CliError::Usage(format!(
+                "{} {raw} ({})",
+                LedgerWords::NotAKind,
+                kinds.join("|")
+            ))
+        })
+    }
+
+    /// The rows of one entry: its writer, kind, thread and time over its detail.
+    fn entry_rows(entry: &LedgerEntry) -> Vec<Row> {
+        let thread = entry
+            .todo()
+            .as_ref()
+            .map(|todo| format!(" [{todo}]"))
+            .unwrap_or_default();
+        let head = Row::labeled(
+            RowKind::Plain,
+            format!("{} {}{thread}", entry.agent(), entry.kind()),
+            entry.at().to_wire(),
+        );
+        iter::once(head)
+            .chain(
+                entry
+                    .detail()
+                    .lines()
+                    .map(|line| Row::unlabeled(RowKind::Plain, line.to_string())),
+            )
+            .collect()
     }
 
     /// The hint that reads on from `next`, keeping the listing's filters and
@@ -87,60 +141,6 @@ impl LedgerRun<'_> {
             .collect();
         format!("{}{given}`", LedgerWords::MoreFollow)
     }
-}
-
-/// The thread typed as `raw`.
-///
-/// # Errors
-/// Returns [`CliError::Usage`] for a blank or overlong id.
-fn todo(raw: &str) -> Result<TodoId, CliError> {
-    TodoId::try_new(raw.to_string()).map_err(|error| CliError::Usage(error.to_string()))
-}
-
-/// The agent typed as `raw`, exactly as typed.
-///
-/// # Errors
-/// Returns [`CliError::Usage`] for a name no agent could have.
-fn agent(raw: &str) -> Result<AgentId, CliError> {
-    AgentId::exactly(raw)
-        .ok_or_else(|| CliError::Usage(format!("{} {raw}", LedgerWords::NotAnAgent)))
-}
-
-/// The kind typed as `raw`.
-///
-/// # Errors
-/// Returns [`CliError::Usage`] for a kind no entry has, naming the kinds.
-fn kind(raw: &str) -> Result<LedgerKind, CliError> {
-    raw.trim().parse().map_err(|_| {
-        let kinds: Vec<String> = LedgerKind::iter().map(|kind| kind.to_string()).collect();
-        CliError::Usage(format!(
-            "{} {raw} ({})",
-            LedgerWords::NotAKind,
-            kinds.join("|")
-        ))
-    })
-}
-
-/// The rows of one entry: its writer, kind, thread and time over its detail.
-fn entry_rows(entry: &LedgerEntry) -> Vec<Row> {
-    let thread = entry
-        .todo()
-        .as_ref()
-        .map(|todo| format!(" [{todo}]"))
-        .unwrap_or_default();
-    let head = Row::labeled(
-        RowKind::Plain,
-        format!("{} {}{thread}", entry.agent(), entry.kind()),
-        entry.at().to_wire(),
-    );
-    iter::once(head)
-        .chain(
-            entry
-                .detail()
-                .lines()
-                .map(|line| Row::unlabeled(RowKind::Plain, line.to_string())),
-        )
-        .collect()
 }
 
 #[cfg(test)]

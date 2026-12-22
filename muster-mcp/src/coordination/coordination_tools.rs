@@ -241,7 +241,11 @@ fn lock_ttl(seconds: Option<u64>) -> Result<LockTtl, ToolError> {
 }
 
 /// The refusal of the unknown todo `id`, listing the project's ids.
-fn unknown_todo(store: &dyn CoordinationStore, root: &ProjectRoot, id: &TodoId) -> ToolError {
+pub(crate) fn unknown_todo(
+    store: &dyn CoordinationStore,
+    root: &ProjectRoot,
+    id: &TodoId,
+) -> ToolError {
     ToolError::UnknownTodo {
         id: id.to_string(),
         valid: store

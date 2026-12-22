@@ -14,6 +14,7 @@ mod outgoing;
 mod reach;
 mod seen_agent;
 mod sent;
+mod sent_message;
 mod woken;
 
 pub use delivery::*;
@@ -30,4 +31,5 @@ pub use outgoing::*;
 pub use reach::*;
 pub use seen_agent::*;
 pub use sent::*;
+pub use sent_message::*;
 pub use woken::*;

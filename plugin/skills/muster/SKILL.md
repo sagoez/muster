@@ -88,6 +88,9 @@ Notes are for what should outlast the moment.
 - `message_send` tells one agent on this machine something now, in any
   project. Address it by the name `message_agents` lists. What others
   should keep goes in a note instead.
+- `message_sent` lists what you sent, each message marked `read` once its
+  recipient was shown it; one still unread after a while may need another
+  way to reach its agent.
 - Send one when:
   - you finish work another agent is waiting on, so it can go on;
   - something is owned or in progress elsewhere (a checkout, a process, a

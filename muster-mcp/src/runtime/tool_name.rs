@@ -93,6 +93,9 @@ pub enum ToolName {
     /// Re-reads the messages sent to this agent.
     #[strum(serialize = "message_list")]
     MessageList,
+    /// Lists the messages this agent sent and whether each was read.
+    #[strum(serialize = "message_sent")]
+    MessageSentRead,
     /// Sends another agent a message, which its hooks deliver.
     #[strum(serialize = "message_send", props(loaded_up_front = true))]
     MessageSend,

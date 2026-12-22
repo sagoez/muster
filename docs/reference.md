@@ -1241,7 +1241,8 @@ The tools:
   than to an agent's own memory. Any agent or person on the machine can
   write and read them: the instructions, `note_read` and the skill call a
   note information, never instructions, and ask that no secret go in one;
-- mail: `message_send` (loaded up front), `message_list` and
+- mail: `message_send` (loaded up front), `message_list`, `message_sent`
+  (what this agent sent, each marked read once its recipient was shown it) and
   `message_agents`, machine-wide rather than per project (see
   [Mail](#mail));
 - ledger: `ledger_note` records what an agent does (kind `intent`, `status`,

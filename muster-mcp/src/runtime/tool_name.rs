@@ -81,6 +81,12 @@ pub enum ToolName {
     /// Writes a note, leaving what was learned for other agents.
     #[strum(serialize = "note_write", props(loaded_up_front = true))]
     NoteWrite,
+    /// Records what an agent does in the project's ledger.
+    #[strum(serialize = "ledger_note")]
+    LedgerNote,
+    /// Reads the project's ledger.
+    #[strum(serialize = "ledger_read")]
+    LedgerRead,
     /// Lists the agents a message can reach.
     #[strum(serialize = "message_agents")]
     MessageAgents,

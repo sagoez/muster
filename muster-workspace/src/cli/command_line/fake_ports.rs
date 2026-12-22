@@ -13,9 +13,10 @@ use muster_domain::{
     coordination::testing::{FakeMailFlags, FakePaneOccupant, RecordingWaker},
     port::{
         AgentMarkers, LocalState, MailFlags, MailWaker, PaneOccupant, SettingsReader,
-        ShellRegistry, StateChangeNotifier, TerminalWorkspace,
+        ShellRegistry, StateChangeNotifier, TerminalWorkspace, Worktrees,
     },
     value::{Pid, ProjectRoot},
+    worktree::FakeWorktrees,
 };
 use muster_os::{no_state_dir::NoStateDir, private_dir::claimed_by};
 use muster_store::SqliteStore;
@@ -55,6 +56,8 @@ pub(crate) struct FakePorts {
     mail_flags: Arc<FakeMailFlags>,
     /// What every mail waker these ports hand out records its wakes in.
     waker: Arc<RecordingWaker>,
+    /// The worktrees these ports list, none unless a test sets them.
+    worktrees: Arc<FakeWorktrees>,
     /// What says which session runs in a pane.
     occupant: Arc<FakePaneOccupant>,
     /// The effective user the ports run as.
@@ -86,6 +89,7 @@ impl FakePorts {
             markers: ScratchMarkers::new(),
             mail_flags: Arc::new(FakeMailFlags::default()),
             waker: Arc::new(RecordingWaker::default()),
+            worktrees: Arc::new(FakeWorktrees::default()),
             occupant: Arc::new(FakePaneOccupant::default()),
             user: geteuid().as_raw(),
             workspace: None,
@@ -180,6 +184,10 @@ impl CliPorts for FakePorts {
 
     fn pane_occupant(&self) -> Arc<dyn PaneOccupant> {
         self.occupant.clone()
+    }
+
+    fn worktrees(&self) -> Arc<dyn Worktrees> {
+        self.worktrees.clone()
     }
 
     fn mail_flags(&self) -> Arc<dyn MailFlags> {

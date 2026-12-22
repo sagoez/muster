@@ -1,6 +1,7 @@
 //! Ports for the stored state a driver reads and writes.
 
 mod coordination_store;
+mod ledger;
 mod local_state;
 mod mailbox;
 mod project_store;
@@ -12,6 +13,7 @@ mod stack_store;
 mod state_change_notifier;
 
 pub use coordination_store::*;
+pub use ledger::*;
 pub use local_state::*;
 pub use mailbox::*;
 pub use project_store::*;

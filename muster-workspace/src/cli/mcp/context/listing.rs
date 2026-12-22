@@ -2,7 +2,7 @@ use strum::{EnumIter, EnumProperty};
 
 use crate::cli::mcp::context::bounds::{
     CONTEXT_MAX_BYTES, LOCKS_MAX_BYTES, MIN_ENTRY_BYTES, MIN_NOTE_BYTES, PROJECTS_MAX_BYTES,
-    TODOS_MAX_BYTES,
+    THREADS_MAX_BYTES, TODOS_MAX_BYTES,
 };
 
 /// The property holding the line that heads a listing.
@@ -26,6 +26,14 @@ pub enum Listing {
         many = "open todos"
     ))]
     Todos,
+    /// Where each unfinished todo stands: its newest ledger entry.
+    #[strum(props(
+        heading = "Open threads, newest first:",
+        more = "left out for room; ledger_read has them]",
+        one = "thread",
+        many = "threads"
+    ))]
+    Threads,
     /// The held locks, by name.
     #[strum(props(
         heading = "Held locks, by name:",
@@ -65,6 +73,7 @@ impl Listing {
     pub fn max_bytes(self) -> usize {
         match self {
             Self::Todos => TODOS_MAX_BYTES,
+            Self::Threads => THREADS_MAX_BYTES,
             Self::Locks => LOCKS_MAX_BYTES,
             Self::Projects => PROJECTS_MAX_BYTES,
             Self::Notes => CONTEXT_MAX_BYTES,
@@ -75,7 +84,7 @@ impl Listing {
     fn min_entry_bytes(self) -> usize {
         match self {
             Self::Notes => MIN_NOTE_BYTES,
-            Self::Todos | Self::Locks | Self::Projects => MIN_ENTRY_BYTES,
+            Self::Todos | Self::Threads | Self::Locks | Self::Projects => MIN_ENTRY_BYTES,
         }
     }
 

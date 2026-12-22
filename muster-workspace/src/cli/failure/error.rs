@@ -14,6 +14,7 @@ use muster_domain::{
         COMMAND_MAX_CHARS, CommandLineError, DESCRIPTION_MAX_CHARS, DescriptionError, NameProblem,
         ProcessName, ProcessNameError, ProjectName, ProjectRoot, printable, refused_name,
     },
+    worktree::WorktreeError,
 };
 use muster_protocol::{
     holder::{HolderError, PatternError},
@@ -219,6 +220,9 @@ pub enum CliError {
     /// Talking to the service failed.
     #[error("{}", client_message(.0))]
     Client(#[from] ClientError),
+    /// A project's git worktrees could not be read.
+    #[error(transparent)]
+    Worktrees(#[from] WorktreeError),
     /// A process of the project already has the name being added.
     #[error(
         "a process named {} already exists in {project}{hint}",
@@ -444,6 +448,7 @@ impl CliError {
             Self::UnknownProject(_) | Self::NotAProject { .. } => FailureKind::UnknownProject,
             Self::Config(error) => FailureKind::from(error),
             Self::Client(error) => error.kind(),
+            Self::Worktrees(_) => FailureKind::Io,
             Self::NothingRunning(_) => FailureKind::NotRunning,
             Self::OlderState(_)
             | Self::HeldByOther { .. }
@@ -510,6 +515,7 @@ impl CliError {
             Self::Client(error) => error.candidates(),
             Self::Config(ConfigError::UnknownProcess { valid, .. }) => valid,
             Self::Config(_)
+            | Self::Worktrees(_)
             | Self::UnknownProject(_)
             | Self::OlderState(_)
             | Self::NotAProject { .. }

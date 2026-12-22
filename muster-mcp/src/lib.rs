@@ -6,6 +6,7 @@
 mod caller;
 mod config;
 mod coordination;
+mod ledger;
 mod mail;
 mod open;
 mod process;

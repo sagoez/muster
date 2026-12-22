@@ -41,6 +41,7 @@ Agents and coordination:
   lock          List agents' locks, or release one
   message       List the messages agents sent each other, or send one
   ledger        Show what agents recorded about their work
+  wakes         Show how recent wakes of agents' mail went
   worktrees     List git worktrees and whether each can be removed
   coordination  Export or restore the shared coordination state
   notices       Show agents' stack edits and recent failures
@@ -855,6 +856,18 @@ Options:
       --kind <KIND>        List only entries of this kind: intent, status, decision or handover
       --limit <LIMIT>      Entries one page lists [default: 50]
       --cursor <CURSOR>    List from after this cursor, the one an earlier page printed
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster wakes -h
+Show how recent wakes of agents' mail went
+
+Usage: muster wakes [OPTIONS]
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --limit <LIMIT>      Wakes one listing shows, newest first [default: 50]
       --json               Print the result as JSON
   -h, --help               Print help (see more with '--help')
 

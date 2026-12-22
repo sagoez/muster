@@ -1,6 +1,8 @@
 use muster_domain::{
     config::ConfigError,
-    coordination::{AgentId, Delivery, Dispatched, MailArrival, Outgoing, Reach, Sent, Woken},
+    coordination::{
+        AgentId, Delivery, Dispatched, MailArrival, Outgoing, Reach, Sent, WakeAttempt, Woken,
+    },
     port::{MailFlags, MailWaker, Mailbox},
     terminal_workspace::PaneAddress,
     value::ProjectRoot,
@@ -64,6 +66,9 @@ impl MailRoom<'_> {
             .address(sent.recipient_address().clone())
             .build();
         let woken = waker.wake(&arrival);
+        let _ = self
+            .mailbox
+            .record_wake(recipient, Reach::of(Some(woken)), WakeAttempt::Send);
         if woken == Woken::Nobody {
             let _ = self.mailbox.release_wake(recipient, sent.id());
         }
@@ -269,6 +274,25 @@ mod tests {
         send_waking(&room, "second", &waker);
 
         assert_eq!(waker.woken(), [arrival(None)]);
+    }
+
+    /// Each wake a send makes is logged with how far it got; a send whose
+    /// wake the batch already made logs nothing.
+    #[test]
+    fn a_wake_is_logged_with_how_far_it_got() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        let waker = RecordingWaker::default();
+        waker.reach(Woken::Busy);
+
+        send_waking(&room, "first", &waker);
+        send_waking(&room, "second", &waker);
+
+        let wakes = mailbox.recent_wakes(10).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].reach(), Reach::MidTurn);
+        assert_eq!(wakes[0].attempt(), WakeAttempt::Send);
+        assert_eq!(wakes[0].recipient(), &recipient());
     }
 
     /// A send says how far it got: prompted, told to the user with the

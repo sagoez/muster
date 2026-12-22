@@ -365,6 +365,18 @@ pub enum Command {
         #[arg(long, global = true)]
         json: bool,
     },
+    /// Show how recent wakes of agents' mail went.
+    ///
+    /// Lists the newest wakes, each with how far it got: the agent
+    /// prompted, mid-turn, or the user told, and why.
+    Wakes {
+        /// Wakes one listing shows, newest first.
+        #[arg(long, default_value_t)]
+        limit: PageSize,
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// List git worktrees and whether each can be removed.
     ///
     /// Marks every worktree of the project's repository: its own checkout,

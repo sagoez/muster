@@ -62,6 +62,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0015_mail_wake.sql"),
     include_str!("migrations/0016_todo_waiters.sql"),
     include_str!("migrations/0017_ledger.sql"),
+    include_str!("migrations/0018_wake_log.sql"),
 ];
 
 /// The one SQLite database holding projects, processes, settings and

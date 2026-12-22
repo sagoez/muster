@@ -9,3 +9,4 @@ mod notice_reason;
 #[cfg(test)]
 mod todo_fixtures;
 mod waiter_rows;
+mod wake_rows;

@@ -1,8 +1,9 @@
-use strum::{EnumIter, EnumMessage};
+use strum::{Display, EnumIter, EnumMessage, EnumString};
 
 /// Why mail could not be made known to its agent by a prompt, so the user
 /// is told instead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, EnumMessage)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display, EnumIter, EnumMessage, EnumString)]
+#[strum(serialize_all = "kebab-case")]
 pub enum NoticeReason {
     /// No usable herdr pane is on record for the agent.
     #[strum(message = "no herdr pane is on record for it")]

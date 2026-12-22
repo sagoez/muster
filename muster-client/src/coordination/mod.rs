@@ -14,6 +14,7 @@ mod sent_message_entry;
 mod sent_message_page;
 mod todo_page;
 mod todo_view;
+mod wake_log;
 mod worktree_list;
 
 pub use agent_entry::*;
@@ -30,4 +31,5 @@ pub use sent_message_entry::*;
 pub use sent_message_page::*;
 pub use todo_page::*;
 pub use todo_view::*;
+pub use wake_log::*;
 pub use worktree_list::*;

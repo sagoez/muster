@@ -98,7 +98,7 @@ fn note_key(key: &str) -> Result<ScratchpadKey, ToolError> {
 /// # Errors
 /// Returns the caller's mistake for a blank id or one past
 /// [`TODO_ID_MAX_CHARS`].
-fn todo_id_in(field: ArgField, id: &str) -> Result<TodoId, ToolError> {
+pub(crate) fn todo_id_in(field: ArgField, id: &str) -> Result<TodoId, ToolError> {
     TodoId::try_new(id.to_string()).map_err(|error| match error {
         TodoIdError::NotEmptyViolated => ToolError::InvalidTodoId(id.to_string()),
         TodoIdError::LenCharMaxViolated => too_long(field, TODO_ID_MAX_CHARS, id.trim()),
@@ -241,7 +241,11 @@ fn lock_ttl(seconds: Option<u64>) -> Result<LockTtl, ToolError> {
 }
 
 /// The refusal of the unknown todo `id`, listing the project's ids.
-fn unknown_todo(store: &dyn CoordinationStore, root: &ProjectRoot, id: &TodoId) -> ToolError {
+pub(crate) fn unknown_todo(
+    store: &dyn CoordinationStore,
+    root: &ProjectRoot,
+    id: &TodoId,
+) -> ToolError {
     ToolError::UnknownTodo {
         id: id.to_string(),
         valid: store

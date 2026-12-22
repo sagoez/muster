@@ -66,7 +66,9 @@ use super::{
         wait::{condition, wait_rows, wait_through},
         wait_args::WaitArgs,
     },
-    coordination::{kv::kv, lock::lock, message::MessageRun, note::note, todo::todo},
+    coordination::{
+        kv::kv, ledger::LedgerRun, lock::lock, message::MessageRun, note::note, todo::todo,
+    },
     diagnose::{
         doctor::{
             any_failed, completions_probe, database_probe, doctor_report, error_chain,
@@ -424,6 +426,25 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
                     .run()
             }),
         ),
+        Some(Command::Ledger {
+            todo,
+            agent,
+            kind,
+            limit,
+            cursor,
+            json,
+        }) => with_root(invocation, json, CommandName::Ledger, |store, root| {
+            LedgerRun::builder()
+                .todo(todo.as_deref())
+                .agent(agent.as_deref())
+                .kind(kind.as_deref())
+                .limit(limit)
+                .cursor(cursor.as_deref())
+                .ledger(store)
+                .project(root)
+                .build()
+                .run()
+        }),
         Some(Command::Coordination { command, json }) => coordinate(invocation, command, json),
         Some(Command::Mcp {
             command: Some(McpCommand::Context),

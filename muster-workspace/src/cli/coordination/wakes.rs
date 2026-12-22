@@ -52,8 +52,8 @@ impl<'a> WakesRun<'a> {
             .map(|reason| format!("{}{}", WakesWords::Because, reason.text()))
             .unwrap_or_default();
         let retry = match wake.attempt() {
-            WakeAttempt::Send => "",
-            WakeAttempt::Retry => " (retry)",
+            WakeAttempt::Send => String::new(),
+            WakeAttempt::Retry => WakesWords::Retry.to_string(),
         };
         Row::labeled(
             RowKind::Plain,

@@ -105,15 +105,19 @@ impl WakeRetrier {
             && Self::retried(held, deps) == Woken::Busy
     }
 
-    /// Wakes `held`'s agent again and logs how far it got; a log that
-    /// cannot be written leaves the wake as it was.
+    /// Wakes `held`'s agent again and logs how far it got unless it is still
+    /// mid-turn, which the send already logged, so a long wait fills the log
+    /// with nothing new; a log that cannot be written leaves the wake as it
+    /// was.
     fn retried(held: &Pending, deps: &WakeDeps) -> Woken {
         let woken = deps.waker.wake(&held.arrival);
-        let _ = deps.mailbox.record_wake(
-            held.arrival.recipient(),
-            Reach::of(Some(woken)),
-            WakeAttempt::Retry,
-        );
+        if woken != Woken::Busy {
+            let _ = deps.mailbox.record_wake(
+                held.arrival.recipient(),
+                Reach::of(Some(woken)),
+                WakeAttempt::Retry,
+            );
+        }
         woken
     }
 
@@ -218,10 +222,10 @@ mod tests {
         assert!(waker.woken().iter().all(|woken| *woken == arrival()));
     }
 
-    /// Each retry is logged with how far it got, so a user can see why mail
-    /// was not read.
+    /// A retry that still finds the agent mid-turn logs nothing; the one that
+    /// ends the wait is logged with how it ended.
     #[test]
-    fn every_retry_is_logged() {
+    fn only_the_retry_that_ends_the_wait_is_logged() {
         let waker = Arc::new(RecordingWaker::default());
         waker.reach(Woken::Busy);
         let mailbox = mailbox(true);
@@ -239,13 +243,8 @@ mod tests {
         });
 
         let wakes = mailbox.recent_wakes(usize::MAX).unwrap();
-        assert!(wakes.len() >= 3);
-        assert!(
-            wakes
-                .iter()
-                .all(|wake| wake.attempt() == WakeAttempt::Retry)
-        );
-        assert_eq!(wakes.last().unwrap().reach(), Reach::MidTurn);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].attempt(), WakeAttempt::Retry);
     }
 
     /// An agent that read its mail while busy is never woken for nothing.

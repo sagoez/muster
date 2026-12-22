@@ -24,15 +24,15 @@ const PRUNE_WAKES: &str = "\
 /// The newest wakes first.
 const RECENT_WAKES: &str = "\
     SELECT at, recipient, outcome, reason, attempt FROM wake_log ORDER BY id DESC LIMIT :limit";
-/// Names the columns in a corrupt-row error.
+/// Names a wake's outcome in a corrupt-row error.
 const WAKE_OUTCOME: &str = "wake outcome";
-/// Names the columns in a corrupt-row error.
+/// Names a wake's reason in a corrupt-row error.
 const WAKE_REASON: &str = "wake reason";
-/// Names the columns in a corrupt-row error.
+/// Names a wake's attempt in a corrupt-row error.
 const WAKE_ATTEMPT: &str = "wake attempt";
-/// Names the columns in a corrupt-row error.
+/// Names a wake's recipient in a corrupt-row error.
 const WAKE_RECIPIENT: &str = "wake recipient";
-/// Names the columns in a corrupt-row error.
+/// Names a wake's time in a corrupt-row error.
 const WAKE_TIME: &str = "wake time";
 /// Why a recipient does not read.
 const NOT_AN_AGENT_ID: &str = "it does not read as an agent id";

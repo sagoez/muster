@@ -1176,6 +1176,10 @@ wake again every 5 seconds for 10 minutes, nudging the agent once it idles
 while mail still waits; with no service running, the mail waits for the
 agent's next prompt or the next send to it.
 
+`muster wakes` lists the newest 500 wakes: each send's wake and the retry that
+ended a wait, with how far it got. Retries that still find the agent working
+are not logged.
+
 A reply wakes its recipient like any other message, so two agents can keep
 each other going. muster does not cap that: the letter tells each agent to
 reply only when it has something to say, never just to acknowledge or

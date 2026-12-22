@@ -9,4 +9,7 @@ pub(crate) enum WakesWords {
     /// Joins how far a wake got to why the user was told instead.
     #[strum(serialize = " because ")]
     Because,
+    /// Marks a wake the service retried.
+    #[strum(serialize = " (retry)")]
+    Retry,
 }

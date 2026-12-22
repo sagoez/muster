@@ -94,6 +94,13 @@ impl AgentId {
         herdr_pane_id(env).map(Self)
     }
 
+    /// Whether muster made this id up for the agent, from its session or at
+    /// random, instead of the agent or its pane naming it.
+    #[must_use]
+    pub fn is_inferred(&self) -> bool {
+        self.0.starts_with(AGENT_SESSION_PREFIX) || self.0.starts_with(SESSION_PREFIX)
+    }
+
     /// The id an agent's hooks derive from `session`, the session id the
     /// agent hands each hook, so it survives a resume: `agent-` and the
     /// last [`AGENT_SESSION_CHARS`] letters and digits, lowercased. None
@@ -382,5 +389,19 @@ mod tests {
         assert_eq!(AgentId::declared(None, &both).unwrap().as_ref(), "designer");
         assert_eq!(AgentId::of_pane(&herdr).unwrap().as_ref(), "herdr-pane-3");
         assert_eq!(AgentId::of_pane(&env_of(&[])), None);
+    }
+
+    /// An id made up from a session or at random reads as inferred; one an
+    /// agent or its pane gave does not.
+    #[test]
+    fn only_made_up_ids_are_inferred() {
+        assert!(
+            AgentId::of_session("019a7c2e-5b1d-7f3a-9e4c-6b73f9b0d2a1")
+                .unwrap()
+                .is_inferred()
+        );
+        assert!(AgentId::random().is_inferred());
+        assert!(!AgentId::parse("designer").unwrap().is_inferred());
+        assert!(!AgentId::parse("herdr-pane-3").unwrap().is_inferred());
     }
 }

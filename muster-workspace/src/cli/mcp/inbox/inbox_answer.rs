@@ -73,7 +73,7 @@ impl InboxAnswer<'_> {
             .flags(flags.as_ref())
             .build();
         if input.changes_the_conversation() {
-            let _ = room.start_session(&me, project.as_ref(), agent.pane_address().as_ref());
+            let _ = room.start_session(&me, project.as_ref(), agent.pane_address(&me).as_ref());
         }
         let delivery = room
             .collect(&me, project.as_ref(), DELIVERY_MAX, check)

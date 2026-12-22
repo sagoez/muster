@@ -10,8 +10,8 @@ use super::guarded::lock;
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Delivery, EntryPage, EntryPosition, Message, MessageKind, Outgoing, SeenAgent,
-        Sent, WAKE_CLAIM_LIFETIME,
+        AgentId, Author, Delivery, EntryPage, EntryPosition, Message, MessageKind, Outgoing,
+        SeenAgent, Sent, SentMessage, WAKE_CLAIM_LIFETIME,
     },
     port::Mailbox,
     terminal_workspace::PaneAddress,
@@ -227,6 +227,33 @@ impl Mailbox for FakeMailbox {
             .filter(|message| after.is_none_or(|after| *message.id() > after))
             .take(limit.saturating_add(1))
             .map(|message| (*message.id(), message.clone()))
+            .collect();
+        Ok(EntryPage::of(rows, limit))
+    }
+
+    fn sent_by(
+        &self,
+        sender: &Author,
+        after: Option<EntryPosition>,
+        limit: usize,
+    ) -> Result<EntryPage<SentMessage>, ConfigError> {
+        self.refusal()?;
+        let delivered = lock(&self.delivered).clone();
+        let rows = lock(&self.messages)
+            .iter()
+            .filter(|message| message.sender() == sender)
+            .filter(|message| after.is_none_or(|after| *message.id() > after))
+            .take(limit.saturating_add(1))
+            .map(|message| {
+                let read = delivered
+                    .get(message.recipient())
+                    .is_some_and(|mark| message.id() <= mark);
+                let sent = SentMessage::builder()
+                    .message(message.clone())
+                    .read(read)
+                    .build();
+                (*message.id(), sent)
+            })
             .collect();
         Ok(EntryPage::of(rows, limit))
     }

@@ -5,7 +5,7 @@ use muster_domain::{
     coordination::{
         AgentId, Author, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX, MESSAGE_RETENTION,
         MESSAGES_KEPT_MAX, Message, MessageBody, MessageKind, Outgoing, SeenAgent, Sent,
-        WAKE_CLAIM_LIFETIME,
+        SentMessage, WAKE_CLAIM_LIFETIME,
     },
     port::Mailbox,
     terminal_workspace::PaneAddress,
@@ -29,7 +29,8 @@ use crate::{
 /// or after `:kept_since`, so mail past the retention never shows even
 /// when no send has pruned it yet.
 const SELECT_MESSAGE: &str = "\
-SELECT m.id, m.sender, m.recipient, p.root AS project, m.body, m.kind, m.sent_at \
+SELECT m.id, m.sender, m.recipient, p.root AS project, m.body, m.kind, m.sent_at, \
+m.id <= coalesce((SELECT a.delivered_up_to FROM agents a WHERE a.name = m.recipient), 0) AS read \
 FROM messages m LEFT JOIN projects p ON p.id = m.project_id \
 WHERE m.sent_at >= :kept_since";
 /// The property holding what a [`MessageRead`] adds to [`SELECT_MESSAGE`].
@@ -140,6 +141,11 @@ enum MessageRead {
 AND m.id > :after AND (:recipient IS NULL OR m.recipient = :recipient) \
 ORDER BY m.id LIMIT :limit"))]
     Page,
+    /// The messages after `:after` that `:sender` sent, oldest first, at
+    /// most `:limit`.
+    #[strum(props(clause = "\
+AND m.id > :after AND m.sender = :sender ORDER BY m.id LIMIT :limit"))]
+    SentBy,
     /// The newest messages to anyone, newest first, at most `:limit`.
     #[strum(props(clause = "ORDER BY m.id DESC LIMIT :limit"))]
     Latest,
@@ -631,6 +637,35 @@ impl Mailbox for SqliteStore {
         })
     }
 
+    fn sent_by(
+        &self,
+        sender: &Author,
+        after: Option<EntryPosition>,
+        limit: usize,
+    ) -> Result<EntryPage<SentMessage>, ConfigError> {
+        self.read(|conn| {
+            let rows = collect(
+                conn,
+                &MessageRead::SentBy.sql(),
+                named_params! {
+                    ":kept_since": kept_since(epoch_now()),
+                    ":after": after.map_or(PAGE_START, EntryPosition::into_inner),
+                    ":sender": bare_sender(sender).label(),
+                    ":limit": count_param(limit.saturating_add(1)),
+                },
+                |row| {
+                    let message = message_from_row(row)?;
+                    let read: bool = row.get("read").map_err(db_error)?;
+                    Ok((
+                        *message.id(),
+                        SentMessage::builder().message(message).read(read).build(),
+                    ))
+                },
+            )?;
+            Ok(EntryPage::of(rows, limit))
+        })
+    }
+
     fn latest_messages(&self, limit: usize) -> Result<Vec<Message>, ConfigError> {
         self.read(|conn| {
             collect(
@@ -844,6 +879,34 @@ mod tests {
         assert_eq!(bodies(mine.entries()), ["one", "two"]);
         let theirs = store.messages(Some(&agent("reviewer")), None, 4).unwrap();
         assert_eq!(theirs.entries()[0].sender(), &Author::human());
+    }
+
+    /// A sender lists only its own messages, each marked read once its
+    /// recipient's delivered mark passed it.
+    #[test]
+    fn a_sender_lists_its_messages_with_their_read_state() {
+        let (store, _scratch) = fresh_store();
+        let me = agent(SENDER).author();
+        send(&store, "one");
+        send(&store, "two");
+        store
+            .send(&letter(Author::human(), RECIPIENT, None, "not mine"))
+            .unwrap();
+        store.waiting(&agent(RECIPIENT), None, 1).unwrap();
+        let first = store.waiting(&agent(RECIPIENT), None, 1).unwrap();
+        store
+            .acknowledge(&agent(RECIPIENT), first.through())
+            .unwrap();
+
+        let page = store.sent_by(&me, None, 4).unwrap();
+
+        let listed: Vec<(&str, bool)> = page
+            .entries()
+            .iter()
+            .map(|sent| (sent.message().body().as_str(), sent.read()))
+            .collect();
+        assert_eq!(listed, [("one", true), ("two", false)]);
+        assert!(store.sent_by(&me, None, 1).unwrap().next().is_some());
     }
 
     /// The latest messages are the newest to anyone, newest first, at most

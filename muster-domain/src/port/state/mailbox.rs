@@ -1,7 +1,8 @@
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Delivery, EntryPage, EntryPosition, Message, Outgoing, SeenAgent, Sent,
+        AgentId, Author, Delivery, EntryPage, EntryPosition, Message, Outgoing, SeenAgent, Sent,
+        SentMessage,
     },
     terminal_workspace::PaneAddress,
     value::{EpochSeconds, ProjectRoot},
@@ -93,6 +94,19 @@ pub trait Mailbox {
         after: Option<EntryPosition>,
         limit: usize,
     ) -> Result<EntryPage<Message>, ConfigError>;
+
+    /// At most `limit` of the messages still kept that `sender` sent, oldest
+    /// first, after the position `after`, each with whether its recipient
+    /// has been shown it.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read or parsed.
+    fn sent_by(
+        &self,
+        sender: &Author,
+        after: Option<EntryPosition>,
+        limit: usize,
+    ) -> Result<EntryPage<SentMessage>, ConfigError>;
 
     /// The newest `limit` messages still kept, to anyone, newest first: what
     /// a view of the mail between agents shows.

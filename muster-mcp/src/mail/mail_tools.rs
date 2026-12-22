@@ -1,7 +1,7 @@
 //! The mail tools: a message to another agent, which its hooks deliver, a
 //! re-read of what this agent was sent, and the agents a message can reach.
 
-use muster_client::{AgentEntry, MessagePage, MessageSent};
+use muster_client::{AgentEntry, MessagePage, MessageSent, SentMessagePage};
 use muster_domain::{
     coordination::{AGENT_AROUND_WINDOW, AgentId, MessageBody, MessageBodyError, Outgoing},
     value::ProjectRoot,
@@ -125,6 +125,27 @@ impl MusterMcp {
             })
             .await?;
         structured(&MessagePage::of(&page), false)
+    }
+
+    /// Lists the messages this agent sent and whether each was read.
+    #[tool(
+        description = "The messages this agent sent and that are still kept, oldest first: \
+            {messages: [{id, from, to, project, body, sent_at, read}], more} (limit, default \
+            <default-list-limit>, at most <max-list-limit>). read is true once the recipient was \
+            shown the message; a message still unread after a while may need a different way to \
+            reach its agent. When more is true, pass cursor for the next page."
+    )]
+    pub(super) async fn message_sent(
+        &self,
+        Parameters(arg): Parameters<MessageListArg>,
+    ) -> ToolResult {
+        let after = arg.cursor().as_deref().map(entry_cursor).transpose()?;
+        let limit = page_size(arg.limit())?;
+        let me = self.identity.author();
+        let page = self
+            .blocking(move |deps| Ok(deps.mailbox().sent_by(&me, after, limit.into_inner())?))
+            .await?;
+        structured(&SentMessagePage::of(&page), false)
     }
 
     /// Lists the agents a message can reach.

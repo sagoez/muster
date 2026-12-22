@@ -865,9 +865,9 @@ List git worktrees and whether each can be removed
 Usage: muster worktrees [OPTIONS]
 
 Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
       --remove             Also remove every worktree judged safe
       --json               Print the result as JSON
-  -p, --project <PROJECT>  The project to act on, by name or folder
   -h, --help               Print help (see more with '--help')
 
 

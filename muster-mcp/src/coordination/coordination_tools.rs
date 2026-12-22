@@ -421,7 +421,7 @@ impl MusterMcp {
             does not claim the todo, so claim it with todo_claim, as another waiter may take it \
             first. A todo finished or deleted while you wait is told too. A wait lasts <message-retention-days> days; \
             asking again renews it. At most <todo-waits-max> waits per agent; a done todo, \
-            and an unknown id waited on or cancelled, are refused."
+            one you hold, and an unknown id waited on or cancelled, are refused."
     )]
     pub(super) async fn todo_wait(&self, Parameters(arg): Parameters<TodoWaitArg>) -> ToolResult {
         let id = todo_id(arg.id())?;
@@ -439,6 +439,10 @@ impl MusterMcp {
                 match store.wait_for_todo(project.root(), &me, &id, action)? {
                     TodoWait::Missing => Err(unknown_todo(store, project.root(), &id)),
                     TodoWait::Done => Err(ToolError::TodoDone(id.to_string())),
+                    TodoWait::Holding => Err(ToolError::HoldingTodo {
+                        id: id.to_string(),
+                        tool: ToolName::TodoUpdate,
+                    }),
                     TodoWait::Full => Err(ToolError::TooManyWaits {
                         most: TODO_WAITS_MAX,
                         tool: ToolName::TodoWait,
@@ -1280,6 +1284,34 @@ mod tests {
                     .await,
             );
             assert!(refused.contains("done"), "{refused}");
+        });
+    }
+
+    /// Waiting on a todo the caller holds is refused, naming the tool that
+    /// finishes or releases it.
+    #[test]
+    fn todo_wait_refuses_a_todo_the_caller_holds() {
+        let fixture = fixture();
+        register(&fixture);
+
+        runtime().block_on(async {
+            let mine = added(fixture.server(), "mine", &[]).await;
+            content(
+                fixture
+                    .server()
+                    .todo_claim(Parameters(
+                        TodoClaimArg::builder().id(Some(mine.clone())).build(),
+                    ))
+                    .await,
+            );
+            let refused = refusal(
+                fixture
+                    .server()
+                    .todo_wait(Parameters(TodoWaitArg::builder().id(mine).build()))
+                    .await,
+            );
+            assert!(refused.contains("yourself"), "{refused}");
+            assert!(refused.contains(ToolName::TodoUpdate.as_ref()), "{refused}");
         });
     }
 

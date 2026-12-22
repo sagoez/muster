@@ -50,7 +50,7 @@ messages the registered agents, and only those.
   stored. A done todo is refused. A missing todo is refused as
   `todo_update` refuses one.
 - `cancel=true` removes the registration. An unknown id, waited on or
-  cancelled, is refused.
+  cancelled, is refused, and so is a wait on a todo the caller holds.
 - Registering records the agent as seen (the `agents` row the waiter
   references).
 

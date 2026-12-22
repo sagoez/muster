@@ -7,8 +7,8 @@ use getset::CopyGetters;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Notice, NoticeReason, TODO_WAITS_MAX, Todo, TodoId, TodoStatus, TodoWait,
-        notices_due, ready_among,
+        AgentId, Author, ClaimState, Notice, NoticeReason, TODO_WAITS_MAX, Todo, TodoId,
+        TodoStatus, TodoWait, notices_due, ready_among,
     },
     value::EpochSeconds,
 };
@@ -253,8 +253,8 @@ pub(super) fn register(
 }
 
 /// What a wait on `todo` is answered at once at `now`, with nothing left
-/// to wait for: done, or claimable already. None while it is blocked or
-/// held.
+/// to wait for: done, held by the waiter itself, or claimable already.
+/// None while it is blocked or held by another.
 ///
 /// # Errors
 /// Returns a [`ConfigError`] if the project's todos cannot be read.
@@ -266,6 +266,11 @@ fn answered_now(
 ) -> Result<Option<TodoWait>, ConfigError> {
     if *todo.status() == TodoStatus::Done {
         return Ok(Some(TodoWait::Done));
+    }
+    if let ClaimState::Held { owner, .. } = todo.claim_state(now)
+        && wait.agent().is(owner)
+    {
+        return Ok(Some(TodoWait::Holding));
     }
     let only = HashSet::from([wait.todo().clone()]);
     let todos = project_todos(conn, wait.project_id())?;
@@ -569,6 +574,26 @@ mod tests {
         });
         set(&store, &root, &blocker, TodoStatus::Done);
         assert!(inbox(&store, &waiter()).is_empty());
+    }
+
+    /// An agent holding a todo is refused a wait on it, so it is never told
+    /// about its own release.
+    #[test]
+    fn a_wait_on_an_own_held_todo_is_refused() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let mine = add(&store, &root, "mine", &[]);
+        store
+            .update_todo(
+                &root,
+                &waiter().author(),
+                mine.id(),
+                &status(TodoStatus::InProgress, false),
+            )
+            .unwrap();
+
+        assert_eq!(wait(&store, &root, &waiter(), &mine), TodoWait::Holding);
+        assert_eq!(waits(&scratch), 0);
     }
 
     #[test]

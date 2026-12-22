@@ -113,6 +113,7 @@ pub fn agent_message(error: &ToolError) -> String {
         | ToolError::InvalidTodoId(_)
         | ToolError::HeldByOther { .. }
         | ToolError::TodoDone(_)
+        | ToolError::HoldingTodo { .. }
         | ToolError::TooManyWaits { .. }
         | ToolError::InvalidKvKey(_)
         | ToolError::StackEditsReadOnly(_)

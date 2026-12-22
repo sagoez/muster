@@ -9,6 +9,8 @@ pub enum TodoWait {
     Ready(Todo),
     /// The todo is already done, so there is nothing to wait for.
     Done,
+    /// The caller holds the todo itself, so there is nothing to wait for.
+    Holding,
     /// A cancel ran; whether the caller was waiting on the todo.
     Cancelled {
         /// Whether a registration was removed.

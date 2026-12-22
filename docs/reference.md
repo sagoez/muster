@@ -1166,10 +1166,11 @@ claims it with `todo_claim`, and another waiter may take it first.
   exits; a wake cut off then still leaves the flag, so the agent's next
   hook shows it.
 - Each wait tells once, then is gone. Waiting twice on one todo is one
-  wait; `cancel=true` stops it, a wait answered ready or refused as done
-  ends any it had, and claiming, taking or finishing the todo ends the
-  agent's own wait on it. A wait or a cancel on an id no todo has is
-  refused, naming the project's todo ids.
+  wait; `cancel=true` stops it, a wait answered ready or refused ends any
+  it had, and claiming, taking or finishing the todo ends the agent's own
+  wait on it. A wait on a todo the agent holds itself is refused, as is a
+  wait or a cancel on an id no todo has, which names the project's todo
+  ids.
 - An agent waits on at most 32 todos at once, across every project; a
   33rd is refused until it cancels one or one is told.
 

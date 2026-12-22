@@ -1226,8 +1226,9 @@ The tools:
   [Mail](#mail));
 - ledger: `ledger_note` records what an agent does (kind `intent`, `status`,
   `decision` or `handover`, optionally on a todo's thread) and `ledger_read`
-  reads it, so a new agent takes work up from it. Entries of a todo in
-  progress are kept; the rest for 90 days or the newest 5000 per project.
+  reads it, so a new agent takes work up from it. Entries are kept 90
+  days, longer while their todo is claimed in progress, and at most the
+  newest 5000 per project.
 
 Guardrails on stack edits, since a changed command runs with your rights:
 

@@ -35,11 +35,17 @@ ORDER BY l.id LIMIT :limit";
 const INSERT_ENTRY: &str = "\
 INSERT INTO ledger (project_id, agent, todo_id, kind, detail, at) \
 VALUES (:project, :agent, :todo, :kind, :detail, :now) RETURNING id";
-/// Whether the ledger row `l` belongs to a thread whose todo is in
-/// progress, which no pruning touches.
-const OPEN_THREAD: &str = "\
-l.todo_id IS NOT NULL AND EXISTS (SELECT 1 FROM todos t \
-    WHERE t.project_id = l.project_id AND t.id = l.todo_id AND t.status = 'in-progress')";
+/// Drops the entries of `:project` written before `:cut`, but those of a
+/// thread whose todo is in progress under a claim still live at `:now`.
+const DELETE_AGED: &str = "\
+DELETE FROM ledger WHERE project_id = :project AND at < :cut AND NOT (todo_id IS NOT NULL \
+    AND EXISTS (SELECT 1 FROM todos t WHERE t.project_id = ledger.project_id \
+        AND t.id = ledger.todo_id AND t.status = 'in-progress' AND t.claimed_until >= :now))";
+/// Drops all but the newest `:keep` entries of `:project`, open threads
+/// included, so no agent grows the database.
+const DELETE_SURPLUS: &str = "\
+DELETE FROM ledger WHERE project_id = :project AND id NOT IN (\
+    SELECT id FROM ledger WHERE project_id = :project ORDER BY id DESC LIMIT :keep)";
 /// The position a read starts after when none is given: before every entry.
 const PAGE_START: i64 = 0;
 /// What a stored agent name is called in a refusal.
@@ -58,32 +64,6 @@ const ENTRY_KIND: &str = "ledger entry kind";
 const ENTRY_DETAIL: &str = "ledger entry detail";
 /// What a stored write time is called in a refusal.
 const WRITE_TIME: &str = "ledger write time";
-
-/// The statement that drops what a project's ledger keeps past its
-/// retention, by one cause each.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pruning {
-    /// Entries written before `:cut`.
-    Aged,
-    /// Entries but the newest `:keep` of the project.
-    Surplus,
-}
-
-impl Pruning {
-    /// The whole statement: the closed threads' entries the cause names.
-    fn sql(self) -> String {
-        let cause = match self {
-            Self::Aged => "l.at < :cut".to_owned(),
-            Self::Surplus => "l.id NOT IN (SELECT id FROM ledger \
-                WHERE project_id = :project ORDER BY id DESC LIMIT :keep)"
-                .to_owned(),
-        };
-        format!(
-            "DELETE FROM ledger WHERE id IN (SELECT l.id FROM ledger l \
-             WHERE l.project_id = :project AND {cause} AND NOT ({OPEN_THREAD}))"
-        )
-    }
-}
 
 /// Reads a [`SELECT_ENTRIES`] row.
 ///
@@ -118,7 +98,7 @@ fn entry_from_row(row: &Row) -> Result<LedgerEntry, ConfigError> {
         .build())
 }
 
-/// The earliest write time a closed thread's entry is kept from at `now`,
+/// The earliest write time an entry outside a live thread is kept from at `now`,
 /// as a seconds column holds it.
 fn kept_since(now: EpochSeconds) -> i64 {
     epoch_param(now.before(LEDGER_RETENTION))
@@ -129,12 +109,13 @@ impl Ledger for SqliteStore {
         self.write(|conn| {
             let now = epoch_now();
             let project = require_project(conn, entry.project())?.0;
-            conn.execute(
-                &Pruning::Aged.sql(),
-                named_params! { ":project": project, ":cut": kept_since(now) },
-            )
+            conn.execute(DELETE_AGED, named_params! {
+                ":project": project,
+                ":cut": kept_since(now),
+                ":now": epoch_param(now),
+            })
             .map_err(db_error)?;
-            conn.execute(&Pruning::Surplus.sql(), named_params! {
+            conn.execute(DELETE_SURPLUS, named_params! {
                 ":project": project,
                 ":keep": count_param(LEDGER_KEPT_MAX.saturating_sub(1)),
             })
@@ -185,7 +166,7 @@ impl Ledger for SqliteStore {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, path::Path};
 
     use muster_domain::{
         coordination::{Author, NewTodoTitle, TodoDeps, TodoLease},
@@ -255,7 +236,7 @@ mod tests {
     }
 
     /// Ages every entry of the database at `path` past the retention.
-    fn age_all(path: &std::path::Path) {
+    fn age_all(path: &Path) {
         let aged = epoch_param(epoch_now().before(LEDGER_RETENTION + ONE_DAY));
         Connection::open(path)
             .unwrap()
@@ -389,28 +370,19 @@ mod tests {
         assert_eq!(details(&page), ["open", "fresh"]);
     }
 
-    /// Past the most closed entries kept per project the oldest go, and
-    /// every open thread's stay.
+    /// Past the most entries kept per project the oldest go, an open
+    /// thread's included, so no agent grows the database.
     #[test]
     fn the_newest_entries_are_kept_past_the_cap() {
         let (store, scratch) = fresh_store();
         let root = project(&store, &scratch);
         let thread = open_thread(&store, &root);
-        store
-            .record(&entry(
-                &root,
-                AGENT,
-                Some(&thread),
-                LedgerKind::Intent,
-                "open",
-            ))
-            .unwrap();
         for index in 0..LEDGER_KEPT_MAX + 2 {
             store
                 .record(&entry(
                     &root,
                     AGENT,
-                    None,
+                    Some(&thread),
                     LedgerKind::Status,
                     &format!("n{index}"),
                 ))
@@ -425,8 +397,59 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(page.entries().len(), LEDGER_KEPT_MAX + 1);
-        assert_eq!(details(&page)[0], "open");
-        assert_eq!(details(&page)[1], "n2");
+        assert_eq!(page.entries().len(), LEDGER_KEPT_MAX);
+        assert_eq!(details(&page)[0], "n3");
+    }
+
+    /// A thread whose claim lapsed is no longer open: its aged entries go.
+    #[test]
+    fn a_lapsed_claim_keeps_no_entries() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch);
+        let thread = open_thread(&store, &root);
+        store
+            .record(&entry(
+                &root,
+                AGENT,
+                Some(&thread),
+                LedgerKind::Intent,
+                "old",
+            ))
+            .unwrap();
+        age_all(&database(&scratch));
+        Connection::open(database(&scratch))
+            .unwrap()
+            .execute("UPDATE todos SET claimed_until = 1", [])
+            .unwrap();
+
+        store
+            .record(&entry(&root, AGENT, None, LedgerKind::Status, "fresh"))
+            .unwrap();
+        let page = store
+            .entries(&LedgerQuery::builder().project(root).build(), None, 10)
+            .unwrap();
+
+        assert_eq!(details(&page), ["fresh"]);
+    }
+
+    /// Removing a project removes its ledger.
+    #[test]
+    fn a_removed_project_takes_its_ledger() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch);
+        store
+            .record(&entry(&root, AGENT, None, LedgerKind::Status, "x"))
+            .unwrap();
+        Connection::open(database(&scratch))
+            .unwrap()
+            .execute("DELETE FROM projects", [])
+            .unwrap();
+
+        let count: i64 = Connection::open(database(&scratch))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM ledger", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(count, 0);
     }
 }

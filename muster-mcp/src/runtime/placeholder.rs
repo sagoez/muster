@@ -7,10 +7,10 @@ use muster_domain::{
     config::{DECLARED_PORTS_MAX, ENV_VARS_MAX, PROCESSES_MAX, START_AFTER_MAX},
     coordination::{
         AGENT_AROUND_WINDOW, KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS, LEDGER_DETAIL_MAX_BYTES,
-        LOCK_NAME_MAX_CHARS, LOCK_TTL_DEFAULT, LOCK_TTL_MAX, LOCKS_PER_SESSION_MAX, LedgerKind,
-        MAIL_WAITING_MAX, MESSAGE_BODY_MAX_BYTES, MESSAGE_RETENTION, NOTE_BODY_MAX_CHARS,
-        NOTE_KEY_MAX_CHARS, TODO_DEPS_MAX, TODO_LEASE_DEFAULT, TODO_LEASE_MAX,
-        TODO_TITLE_MAX_CHARS, TodoStatus,
+        LEDGER_KEPT_MAX, LEDGER_RETENTION, LOCK_NAME_MAX_CHARS, LOCK_TTL_DEFAULT, LOCK_TTL_MAX,
+        LOCKS_PER_SESSION_MAX, LedgerKind, MAIL_WAITING_MAX, MESSAGE_BODY_MAX_BYTES,
+        MESSAGE_RETENTION, NOTE_BODY_MAX_CHARS, NOTE_KEY_MAX_CHARS, TODO_DEPS_MAX,
+        TODO_LEASE_DEFAULT, TODO_LEASE_MAX, TODO_TITLE_MAX_CHARS, TodoStatus,
     },
     process::{ProcessIcon, RestartPolicy, StopSignal},
     terminal_workspace::{MIN_HALF_COLS, SplitDirection},
@@ -150,6 +150,10 @@ pub(super) enum Placeholder {
     LedgerKinds,
     /// The longest ledger entry, in bytes.
     LedgerDetailMaxBytes,
+    /// How long a ledger entry is kept, in days.
+    LedgerRetentionDays,
+    /// The most entries a project's ledger keeps.
+    LedgerKeptMax,
 }
 
 impl Placeholder {
@@ -213,6 +217,8 @@ impl Placeholder {
             Self::AgentAroundHours => whole(AGENT_AROUND_WINDOW, ONE_HOUR).to_string(),
             Self::LedgerKinds => ValueList::of::<LedgerKind>().written(ListForm::Either),
             Self::LedgerDetailMaxBytes => LEDGER_DETAIL_MAX_BYTES.to_string(),
+            Self::LedgerRetentionDays => whole(LEDGER_RETENTION, ONE_DAY).to_string(),
+            Self::LedgerKeptMax => LEDGER_KEPT_MAX.to_string(),
         }
     }
 }

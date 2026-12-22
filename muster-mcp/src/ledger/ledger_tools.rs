@@ -48,6 +48,15 @@ fn ledger_detail(detail: &str) -> Result<LedgerDetail, ToolError> {
     })
 }
 
+/// The agent an agent typed as `name`, exactly as typed.
+///
+/// # Errors
+/// Returns the caller's mistake for a name no agent could have.
+fn ledger_author(name: &str) -> Result<AgentId, ToolError> {
+    AgentId::exactly(name)
+        .ok_or_else(|| invalid(ArgField::Agent, &LedgerForm::Agent.to_string(), name))
+}
+
 /// The thread an agent typed as `todo`, when it typed one.
 ///
 /// # Errors
@@ -65,8 +74,9 @@ impl MusterMcp {
             <ledger-kinds>: intent when you start (what and why), status for progress others \
             need, decision for a choice and its reason, handover for what is left when you \
             stop. todo is the id of the todo the entry belongs to; leave it out for work no \
-            todo covers. detail is at most <ledger-detail-max-bytes> bytes. Entries of a todo \
-            in progress are kept, the rest for 90 days or the latest 5000 of the project. \
+            todo covers. detail is at most <ledger-detail-max-bytes> bytes. Entries are kept \
+            for <ledger-retention-days> days, longer while their todo is claimed in progress, and at most the \
+            latest <ledger-kept-max> of the project. \
             Returns {recorded: id}."
     )]
     pub(super) async fn ledger_note(
@@ -108,14 +118,7 @@ impl MusterMcp {
         let after = arg.cursor().as_deref().map(entry_cursor).transpose()?;
         let limit = page_size(arg.limit())?;
         let todo = ledger_thread(arg.todo().as_deref())?;
-        let agent = arg
-            .agent()
-            .as_deref()
-            .map(|name| {
-                AgentId::exactly(name)
-                    .ok_or_else(|| invalid(ArgField::Agent, &LedgerForm::Agent.to_string(), name))
-            })
-            .transpose()?;
+        let agent = arg.agent().as_deref().map(ledger_author).transpose()?;
         let kind = arg.kind().as_deref().map(ledger_kind).transpose()?;
         let page = self
             .blocking(move |deps| {

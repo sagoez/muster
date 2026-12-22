@@ -1,9 +1,11 @@
+use getset::Getters;
 use muster_domain::coordination::EntryPosition;
 use serde::Serialize;
 use typed_builder::TypedBuilder;
 
 /// What `ledger_note` answers: the id the entry was recorded under.
-#[derive(Debug, Serialize, TypedBuilder)]
+#[derive(Debug, Serialize, Getters, TypedBuilder)]
+#[getset(get = "pub")]
 pub struct RecordedView {
     /// Where the entry stands among every entry written.
     recorded: String,

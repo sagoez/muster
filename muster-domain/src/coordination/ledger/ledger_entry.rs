@@ -8,11 +8,12 @@ use crate::{
     value::{EpochSeconds, ONE_DAY, ProjectRoot},
 };
 
-/// How long a ledger entry is kept unless its thread is still open: past
+/// How long a ledger entry is kept unless its todo is in progress under a
+/// live claim: past
 /// any pause between sessions of one piece of work.
 pub const LEDGER_RETENTION: Duration = Duration::from_secs(90 * ONE_DAY.as_secs());
-/// The most entries of closed threads kept per project, the oldest dropped
-/// past it, so an agent writing in a loop cannot grow the database.
+/// The most entries kept per project, open threads included, the oldest
+/// dropped past it, so an agent writing in a loop cannot grow the database.
 pub const LEDGER_KEPT_MAX: usize = 5_000;
 
 /// One thing an agent recorded about its work, as kept until it ages out.

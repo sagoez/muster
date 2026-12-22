@@ -1145,8 +1145,11 @@ once: the send that reaches the agent or you claims the wake, so the sends
 after it stay quiet until the agent is shown its mail, or for a minute at
 most, while a wake that reached no one, as for an agent that left its pane or
 with notifications off, leaves the next send to try again, and one that
-found the agent working keeps its claim, as the service tries it again. A notification names
-the agent, never the sender, and shows only while `desktop-notifications`
+found the agent working keeps its claim, as the service tries it again.
+A notification names the agent, never the sender, and says why the agent
+was not prompted (no herdr pane on record, its pane focused, a draft at its
+prompt, herdr not reporting it waiting, herdr's answer unreadable, or herdr
+unreachable or refusing the prompt). It shows only while `desktop-notifications`
 is on; a send waits at most a second for it. The nudge names no sender
 either, as no sender is verified, and holds nothing a shell acts on.
 

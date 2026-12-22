@@ -1,3 +1,5 @@
+use muster_domain::coordination::NoticeReason;
+
 use crate::reply::{AgentStatus, PaneReply};
 
 /// How mail is made known to the agent in a herdr pane, from what herdr says
@@ -9,7 +11,7 @@ pub(crate) enum PaneWake {
     Nudge,
     /// Tell the user instead: the user may be typing there, or herdr knows
     /// no agent in it, and a line typed into a shell would run.
-    Notify,
+    Notify(NoticeReason),
     /// Nothing yet: a working agent's hooks show the mail on its next step,
     /// and a blocked one waits on a prompt no typed line may answer; either
     /// may idle later, so the wake is tried again.
@@ -24,8 +26,11 @@ impl PaneWake {
         let pane = reply.result().pane();
         match (pane.agent_status(), pane.focused()) {
             (Some(AgentStatus::Idle | AgentStatus::Done), Some(false)) => Self::Nudge,
+            (Some(AgentStatus::Idle | AgentStatus::Done), Some(true)) => {
+                Self::Notify(NoticeReason::Focused)
+            },
             (Some(AgentStatus::Working | AgentStatus::Blocked), _) => Self::Busy,
-            _ => Self::Notify,
+            _ => Self::Notify(NoticeReason::NotWaiting),
         }
     }
 }
@@ -49,9 +54,18 @@ mod tests {
         let cases = [
             (r#","agent_status":"idle","focused":false"#, PaneWake::Nudge),
             (r#","agent_status":"done","focused":false"#, PaneWake::Nudge),
-            (r#","agent_status":"done","focused":true"#, PaneWake::Notify),
-            (r#","agent_status":"idle","focused":true"#, PaneWake::Notify),
-            (r#","agent_status":"idle""#, PaneWake::Notify),
+            (
+                r#","agent_status":"done","focused":true"#,
+                PaneWake::Notify(NoticeReason::Focused),
+            ),
+            (
+                r#","agent_status":"idle","focused":true"#,
+                PaneWake::Notify(NoticeReason::Focused),
+            ),
+            (
+                r#","agent_status":"idle""#,
+                PaneWake::Notify(NoticeReason::NotWaiting),
+            ),
             (
                 r#","agent_status":"working","focused":false"#,
                 PaneWake::Busy,
@@ -62,13 +76,16 @@ mod tests {
             ),
             (
                 r#","agent_status":"unknown","focused":false"#,
-                PaneWake::Notify,
+                PaneWake::Notify(NoticeReason::NotWaiting),
             ),
             (
                 r#","agent_status":"dreaming","focused":false"#,
-                PaneWake::Notify,
+                PaneWake::Notify(NoticeReason::NotWaiting),
             ),
-            (r#","focused":false"#, PaneWake::Notify),
+            (
+                r#","focused":false"#,
+                PaneWake::Notify(NoticeReason::NotWaiting),
+            ),
         ];
         for (fields, expected) in cases {
             assert_eq!(wake(fields), expected, "{fields}");

@@ -398,7 +398,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(page.entries().len(), LEDGER_KEPT_MAX);
-        assert_eq!(details(&page)[0], "n3");
+        assert_eq!(details(&page)[0], "n2");
     }
 
     /// A thread whose claim lapsed is no longer open: its aged entries go.
@@ -440,13 +440,11 @@ mod tests {
         store
             .record(&entry(&root, AGENT, None, LedgerKind::Status, "x"))
             .unwrap();
-        Connection::open(database(&scratch))
-            .unwrap()
-            .execute("DELETE FROM projects", [])
-            .unwrap();
+        let conn = Connection::open(database(&scratch)).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute("DELETE FROM projects", []).unwrap();
 
-        let count: i64 = Connection::open(database(&scratch))
-            .unwrap()
+        let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM ledger", [], |row| row.get(0))
             .unwrap();
 

@@ -9,8 +9,7 @@ use crate::{
 };
 
 /// How long a ledger entry is kept unless its todo is in progress under a
-/// live claim: past
-/// any pause between sessions of one piece of work.
+/// live claim; longer than any pause between sessions of one piece of work.
 pub const LEDGER_RETENTION: Duration = Duration::from_secs(90 * ONE_DAY.as_secs());
 /// The most entries kept per project, open threads included, the oldest
 /// dropped past it, so an agent writing in a loop cannot grow the database.

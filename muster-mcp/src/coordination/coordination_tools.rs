@@ -391,7 +391,7 @@ impl MusterMcp {
             .build();
         let me = self.identity.author();
         let written = self
-            .blocking(move |deps| {
+            .noticing(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let store = deps.coordination().as_ref();
                 let written = store.update_todo(project.root(), &me, &id, &change)?;
@@ -464,7 +464,7 @@ impl MusterMcp {
         let me = self.identity.author();
         let written = {
             let id = id.clone();
-            self.blocking(move |deps| {
+            self.noticing(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let written = deps.coordination().delete_todo(project.root(), &me, &id)?;
                 deps.announce(written.notices());
@@ -765,7 +765,7 @@ impl MusterMcp {
 
 #[cfg(test)]
 mod tests {
-    use std::{future, task::Poll, time::Duration};
+    use std::{future, task::Poll, thread, time::Duration};
 
     use muster_client::{LISTED_VALUE_CHARS, MAX_LIST_LIMIT};
     use muster_domain::{
@@ -814,6 +814,8 @@ mod tests {
     const WAITER: &str = "waiter";
     /// How long a test waits for the wakes a server started.
     const SETTLE: Duration = Duration::from_secs(10);
+    /// How long a test holds the database's write lock against a write.
+    const HELD: Duration = Duration::from_millis(300);
 
     /// A note read shows a bidi override and a zero-width space escaped,
     /// keeping its line breaks and every other character.
@@ -1196,6 +1198,35 @@ mod tests {
             let after = added(fixture.server(), "after", &[&blocker]).await;
             waited(&waiter, &after).await;
             finish(fixture.server(), &blocker).await;
+        });
+        fixture.server().deps.wakes().settle(SETTLE);
+
+        assert_eq!(fixture.waker().woken().len(), 1);
+    }
+
+    /// A server settling waits out a todo update still blocked on its
+    /// write, and the wake that write starts.
+    #[test]
+    fn settling_waits_out_an_update_still_writing() {
+        let fixture = fixture();
+        register(&fixture);
+        let waiter = server_as(&fixture, WAITER);
+        let runtime = runtime();
+
+        let writes = runtime.block_on(async {
+            let blocker = added(fixture.server(), "blocker", &[]).await;
+            let after = added(fixture.server(), "after", &[&blocker]).await;
+            waited(&waiter, &after).await;
+
+            let writes = hold_writes(&fixture.database());
+            let mut call = Box::pin(fixture.server().todo_update(done(&blocker)));
+            let first = future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+            assert!(first.is_pending());
+            writes
+        });
+        thread::spawn(move || {
+            thread::sleep(HELD);
+            drop(writes);
         });
         fixture.server().deps.wakes().settle(SETTLE);
 

@@ -5,6 +5,7 @@ pub(crate) mod always_load;
 pub(crate) mod arg_field;
 pub(crate) mod bounds;
 mod described;
+mod in_flight;
 pub(crate) mod mcp_deps;
 mod mcp_error;
 mod placeholder;
@@ -19,6 +20,7 @@ mod tool_name;
 mod wakes_in_flight;
 
 pub use arg_field::ArgField;
+pub use in_flight::InFlight;
 pub use mcp_deps::*;
 pub use mcp_error::*;
 pub use server::{MusterMcp, connection_config};

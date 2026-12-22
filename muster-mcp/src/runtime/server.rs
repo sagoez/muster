@@ -174,6 +174,26 @@ impl MusterMcp {
             .map_err(ToolFailure::from)
     }
 
+    /// Runs a todo write as [`Self::blocking`] does, counted among the
+    /// server's notice work from before it starts until it ends, so a
+    /// server whose client leaves waits out a write that may still announce
+    /// notices.
+    ///
+    /// # Errors
+    /// Returns what `work` returns, as [`Self::blocking`] does.
+    pub(crate) async fn noticing<T, Work>(&self, work: Work) -> Result<T, ToolFailure>
+    where
+        T: Send + 'static,
+        Work: FnOnce(&McpDeps) -> Result<T, ToolError> + Send + 'static,
+    {
+        let in_flight = self.deps.wakes().begin();
+        self.blocking(move |deps| {
+            let _in_flight = in_flight;
+            work(deps)
+        })
+        .await
+    }
+
     /// Runs `query` against the project `project` names through the service,
     /// starting or replacing the service as the CLI does, and reads the
     /// alerts this connection has not heard yet.

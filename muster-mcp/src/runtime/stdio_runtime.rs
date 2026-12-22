@@ -6,13 +6,14 @@ use tokio::runtime::Builder;
 
 use super::{mcp_deps::McpDeps, mcp_error::McpError, server::serve_stdio};
 
-/// How long a server whose client left waits for the wakes it started.
+/// How long a server whose client left waits for its notice work.
 const WAKES_SETTLE_MAX: Duration = Duration::from_secs(5);
 
 /// Serves `deps` over stdio until the client disconnects. A tool call still
 /// running on a blocking thread then is left behind rather than waited out,
-/// so the server never outlives its client by a call's bound; the wakes
-/// already started are waited out for at most [`WAKES_SETTLE_MAX`].
+/// so the server never outlives its client by a call's bound; todo writes
+/// still running and the wakes they started are waited out for at most
+/// [`WAKES_SETTLE_MAX`].
 ///
 /// # Errors
 /// Returns [`McpError`] when the runtime cannot be built or the server fails.

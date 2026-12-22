@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use muster_domain::{
     config::ConfigError,
-    coordination::{Author, ClaimState, Lock, NotePreview, Todo},
+    coordination::{Author, ClaimState, LedgerEntry, Lock, NotePreview, Todo},
     port::LocalState,
     project::Project,
     value::EpochSeconds,
@@ -38,6 +38,8 @@ pub const NOT_A_PROJECT: &str = "This folder is not a muster project, so no shar
 const NOTE_MAX_BYTES: usize = 800;
 /// The most bytes one todo takes as shown.
 const TODO_MAX_BYTES: usize = 400;
+/// The most bytes one open thread's entry takes.
+const THREAD_MAX_BYTES: usize = 300;
 /// The most bytes a lock's name takes as shown: past the longest name.
 const LOCK_NAME_MAX_BYTES: usize = 120;
 /// The most bytes a note's key takes as shown.
@@ -170,6 +172,15 @@ pub fn session_context(
         &todos,
         |todo, left| todo_line(todo, now, left),
     );
+    let threads = store.open_threads(root, Listing::Threads.limit() + PAST_LIMIT)?;
+    let used = used
+        + listed(
+            &mut lines,
+            Listing::Threads,
+            room.saturating_sub(used).min(Listing::Threads.max_bytes()),
+            &threads,
+            thread_line,
+        );
     let locks: Vec<Result<Lock, ConfigError>> = store
         .locks(root)?
         .into_iter()
@@ -384,6 +395,31 @@ fn todo_line(todo: &Todo, now: EpochSeconds, room: usize) -> Option<String> {
     Some(format!("{lead}{title}"))
 }
 
+/// One open thread as a line, bounded by [`THREAD_MAX_BYTES`]: who wrote
+/// its newest entry, its todo's id and the entry's kind, then the entry's
+/// detail quoted; none when that line would not fit in `room`.
+fn thread_line(entry: &LedgerEntry, room: usize) -> Option<String> {
+    let todo = entry.todo().as_ref().map(AsRef::<str>::as_ref)?;
+    let lead = format!(
+        "{ITEM}{} {} {STATUS_OPEN}{}{STATUS_CLOSE} ",
+        byline(&entry.agent().author()),
+        bounded(todo, ID_MAX_BYTES),
+        entry.kind(),
+    );
+    let cap = THREAD_MAX_BYTES.saturating_sub(lead.len());
+    let left = room.checked_sub(lead.len())?;
+    let detail = if left >= cap {
+        bounded(entry.detail().as_ref(), cap)
+    } else {
+        let (detail, cut) = Rendering::Quoted.fitted(entry.detail().as_ref(), left, 0);
+        if cut > 0 {
+            return None;
+        }
+        detail
+    };
+    Some(format!("{lead}{detail}"))
+}
+
 /// One held lock as a line: who holds it, its name quoted, and what it has
 /// left at `now`; none when that line would not fit in `room`.
 fn lock_line(lock: &Lock, now: EpochSeconds, room: usize) -> Option<String> {
@@ -446,10 +482,11 @@ mod tests {
     use muster_domain::{
         config::ImportMode,
         coordination::{
-            LOCKS_PER_SESSION_MAX, LockHolder, LockName, LockTtl, NewTodoTitle, NoteBody,
-            ScratchpadKey, TODO_TITLE_MAX_CHARS, TodoChange, TodoDeps, TodoLease, TodoStatus,
+            AgentId, LOCKS_PER_SESSION_MAX, LedgerDetail, LedgerKind, LockHolder, LockName,
+            LockTtl, NewLedgerEntry, NewTodoTitle, NoteBody, ScratchpadKey, TODO_TITLE_MAX_CHARS,
+            TodoChange, TodoDeps, TodoLease, TodoStatus,
         },
-        port::{CoordinationStore, ProjectStore, StackStore},
+        port::{CoordinationStore, Ledger, ProjectStore, StackStore},
         value::ProjectRoot,
     };
     use muster_mcp::ToolName;
@@ -672,6 +709,52 @@ mod tests {
                 .unwrap_or_else(|| panic!("{context}")),
         );
         assert!(heading < shop_at && shop_at < aaa_at, "{context}");
+    }
+
+    /// A todo that is not done shows its newest ledger entry as an open
+    /// thread, the detail quoted so it cannot pass for muster's text, and a
+    /// done todo shows none.
+    #[test]
+    fn open_threads_show_where_each_unfinished_todo_stands() {
+        let (store, project, _scratch) = shop();
+        let open = todo(&store, &project, &Author::human(), "port the store");
+        let finished = todo(&store, &project, &Author::human(), "ship the logo");
+        for (thread, detail) in [
+            (&open, "first\nsecond \u{1b}[2J left off"),
+            (&finished, "all shipped"),
+        ] {
+            store
+                .record(
+                    &NewLedgerEntry::builder()
+                        .agent(AgentId::exactly("alice").unwrap())
+                        .project(project.root().clone())
+                        .todo(Some(thread.id().clone()))
+                        .kind(LedgerKind::Handover)
+                        .detail(LedgerDetail::try_new(detail).unwrap())
+                        .build(),
+                )
+                .unwrap();
+        }
+        store
+            .update_todo(
+                project.root(),
+                &Author::human(),
+                finished.id(),
+                &TodoChange::builder()
+                    .title(None)
+                    .status(Some(TodoStatus::Done))
+                    .force(false)
+                    .build(),
+            )
+            .unwrap();
+
+        let context = session_context(&store, &project, epoch_now(), &Fence::fixed()).unwrap();
+
+        assert!(context.contains(Listing::Threads.heading()), "{context}");
+        assert!(context.contains("[handover] \"first"), "{context}");
+        assert!(!context.contains("all shipped"), "{context}");
+        assert!(!context.contains('\u{1b}'), "{context}");
+        assert!(context.len() <= CONTEXT_MAX_BYTES, "{}", context.len());
     }
 
     /// Every listing past its room at once, each with its line counting

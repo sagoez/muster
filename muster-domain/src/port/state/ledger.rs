@@ -1,6 +1,7 @@
 use crate::{
     config::ConfigError,
     coordination::{EntryPage, EntryPosition, LedgerEntry, LedgerQuery, NewLedgerEntry},
+    value::ProjectRoot,
 };
 
 /// Driven port: what agents recorded about their work in a project, so
@@ -27,4 +28,18 @@ pub trait Ledger {
         after: Option<EntryPosition>,
         limit: usize,
     ) -> Result<EntryPage<LedgerEntry>, ConfigError>;
+
+    /// The newest entry of each todo of `project` that is not done, newest
+    /// first and at most `limit`: where each open piece of work stands, for
+    /// an agent taking it up. A row that cannot be read is an error in its
+    /// place.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the project is not registered or the
+    /// store cannot be read.
+    fn open_threads(
+        &self,
+        project: &ProjectRoot,
+        limit: usize,
+    ) -> Result<Vec<Result<LedgerEntry, ConfigError>>, ConfigError>;
 }

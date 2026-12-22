@@ -9,7 +9,9 @@
 pub const CONTEXT_MAX_BYTES: usize = 3_700;
 /// The most bytes the open todos take, leaving the rest to the notes.
 pub const TODOS_MAX_BYTES: usize = 1_400;
-/// The most bytes the held locks take, after the todos.
+/// The most bytes the open threads take, after the todos.
+pub const THREADS_MAX_BYTES: usize = 700;
+/// The most bytes the held locks take, after the threads.
 pub const LOCKS_MAX_BYTES: usize = 600;
 /// The most bytes the registered projects take, after the locks.
 pub const PROJECTS_MAX_BYTES: usize = 700;

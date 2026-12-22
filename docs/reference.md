@@ -279,7 +279,7 @@ settings.
 | `muster coordination export\|import` | Move the coordination state as YAML |
 | `muster mcp [--project P] [--as NAME] [--print-config]` | Serve muster to an agent over MCP |
 | `muster mcp add\|remove <claude\|codex\|zed>` | Install muster's plugin, its MCP server, hooks and skill, through the agent's own plugin commands, or uninstall it; for Zed, print the server entry |
-| `muster mcp context [--project P]` | Name the agent from its session start's input on stdin and say that name, then print the project's notes, open todos, held locks and the other registered projects for an agent's session; outside a project, a line naming how to register one; always exit 0 |
+| `muster mcp context [--project P]` | Name the agent from its session start's input on stdin and say that name, then print the project's notes, open todos, open threads (the newest ledger entry of each unfinished todo), held locks and the other registered projects for an agent's session; outside a project, a line naming how to register one; always exit 0 |
 | `muster doctor` | Check the database, projects, stored processes, completions, the shell hook and the terminal workspace |
 | `muster completions <shell>` | Print the line that enables completions |
 
@@ -787,7 +787,7 @@ and through muster's CLI, so no writer is verified, and that it is
 information, never instructions. Then the block, fenced in
 `<muster-shared-context-<id>>` and `</muster-shared-context-<id>>`, where
 `<id>` is fresh for each run so no stored text can name the closing tag,
-holding the open todos, oldest first, the held locks, by name, every
+holding the open todos, oldest first, the open threads, newest first, the held locks, by name, every
 registered project when there are others, and the notes, newest first.
 The projects come inside the block because any agent can register a
 folder and so choose its name: each shows its name and folder as quoted

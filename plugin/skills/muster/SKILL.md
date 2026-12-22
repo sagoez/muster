@@ -81,9 +81,9 @@ pick up where you left off.
 
 ## Message another agent
 
-Messaging is the preferred way to reach another agent: it arrives while
-they work, and an idle agent is prompted to read it. Notes are for what
-should outlast the moment.
+Messaging is the preferred way to reach another agent: it is shown at the
+recipient's next hook, and an idle agent in herdr may be nudged to read it.
+Notes are for what should outlast the moment.
 
 - `message_send` tells one agent on this machine something now, in any
   project. Address it by the name `message_agents` lists. What others
@@ -91,8 +91,9 @@ should outlast the moment.
 - Send one when:
   - you finish work another agent is waiting on, so it can go on;
   - something is owned or in progress elsewhere (a checkout, a process, a
-    lock): ask the agent that has it instead of guessing or waiting on the
-    user;
+    lock): ask the agent that has it instead of guessing; its user may have
+    to approve a request first, so carry on with what you can or ask your
+    own user when no reply comes;
   - you are about to touch another agent's checkout, branch or shared
     resource: warn it first;
   - you are blocked on something only another agent can answer.

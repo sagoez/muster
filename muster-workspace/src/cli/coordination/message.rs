@@ -6,7 +6,7 @@ use muster_client::{AgentEntry, MessagePage, MessageSent, PageSize};
 use muster_domain::{
     coordination::{
         AGENT_AROUND_WINDOW, AgentId, Author, Dispatched, MESSAGE_RETENTION, Message, MessageBody,
-        Outgoing,
+        Outgoing, Reach,
     },
     port::{LocalState, MailFlags, MailWaker},
     value::{ONE_DAY, whole},
@@ -174,7 +174,7 @@ impl MessageRun<'_> {
         Answer::of(rows, &MessageSent::of(&recipient, &dispatched))
     }
 
-    /// The hint row saying how far `dispatched` got, and why the user was
+    /// The row saying how far `dispatched` got, and why the user was
     /// told instead of the agent when that is so.
     fn reach_row(dispatched: &Dispatched) -> Row {
         let reach = dispatched.reach();
@@ -187,7 +187,11 @@ impl MessageRun<'_> {
             ),
             None => format!("{} {reach}", MessageWords::Reached),
         };
-        Row::unlabeled(RowKind::Hint, text)
+        let kind = match reach {
+            Reach::NotifiedUser(_) | Reach::Unreachable => RowKind::Hint,
+            Reach::Queued | Reach::Prompted | Reach::MidTurn => RowKind::Ok,
+        };
+        Row::unlabeled(kind, text)
     }
 
     /// Lists at most `limit` agents seen within [`AGENT_AROUND_WINDOW`], the

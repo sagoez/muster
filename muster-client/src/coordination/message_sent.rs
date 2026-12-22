@@ -41,3 +41,34 @@ impl MessageSent {
             .build()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use muster_domain::coordination::{EntryPosition, NoticeReason, Reach, Sent};
+
+    use super::*;
+
+    /// The answer to a send that told the user names how far it got and why.
+    #[test]
+    fn a_notice_names_its_reason() {
+        let sent = Sent::builder()
+            .id(EntryPosition::try_new(1).unwrap())
+            .recipient_seen(true)
+            .recipient_address(None)
+            .claims_wake(true)
+            .forgotten(Vec::new())
+            .build();
+        let dispatched = Dispatched::builder()
+            .sent(sent)
+            .reach(Reach::NotifiedUser(NoticeReason::Focused))
+            .build();
+
+        let answer = MessageSent::of(&AgentId::exactly("reviewer").unwrap(), &dispatched);
+
+        assert_eq!(answer.reached(), "notified-user");
+        assert_eq!(
+            answer.reason().as_deref(),
+            Some(NoticeReason::Focused.text())
+        );
+    }
+}

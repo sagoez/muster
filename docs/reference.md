@@ -858,8 +858,9 @@ Every coordination write and lock carries the agent's name, prefixed with
 the client's name (`claude-code@agent-6b73f9b0d2a1`). The name is the first of:
 
 1. `--as NAME`;
-2. `MUSTER_AGENT`, neither of them a name starting `herdr-pane-`, which
-   only a pane gives;
+2. `MUSTER_AGENT`, neither of them a name starting `herdr-pane-` or shaped
+   as muster's own (`agent-` or `session-` and exactly 12 lowercase letters
+   and digits), which muster alone gives; any other name is yours;
 3. `herdr-pane-<HERDR_PANE_ID>`, only when herdr says the pane runs this
    agent's session: the first hook of a session asks `herdr pane get` which
    session the pane holds, since `HERDR_PANE_ID` only shows where an

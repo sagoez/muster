@@ -94,13 +94,26 @@ impl AgentId {
             .map(Self)
     }
 
-    /// Whether `name` is in a namespace muster gives names from: a herdr
-    /// pane's, a session's or a random one's. A declared name there could
-    /// deny the agent muster would give it, or merge two agents.
+    /// Whether `name` is one muster gives: a herdr pane's, or the exact shape
+    /// of a session's or a random one's. A declared name there could deny
+    /// the agent muster would give it, or merge two agents; one that merely
+    /// starts like them is the user's.
     fn is_reserved(name: &str) -> bool {
-        [HERDR_PANE_PREFIX, AGENT_SESSION_PREFIX, SESSION_PREFIX]
+        name.starts_with(HERDR_PANE_PREFIX) || Self::is_made_up(name)
+    }
+
+    /// Whether `name` is `agent-` or `session-` and exactly the characters
+    /// muster makes up after it.
+    fn is_made_up(name: &str) -> bool {
+        [AGENT_SESSION_PREFIX, SESSION_PREFIX]
             .iter()
-            .any(|prefix| name.starts_with(prefix))
+            .filter_map(|prefix| name.strip_prefix(prefix))
+            .any(|tail| {
+                tail.len() == AGENT_SESSION_CHARS
+                    && tail
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+            })
     }
 
     /// `herdr-pane-<HERDR_PANE_ID>`, as `env` names the pane. The variable
@@ -115,7 +128,7 @@ impl AgentId {
     /// random, instead of the agent or its pane naming it.
     #[must_use]
     pub fn is_inferred(&self) -> bool {
-        self.0.starts_with(AGENT_SESSION_PREFIX) || self.0.starts_with(SESSION_PREFIX)
+        Self::is_made_up(&self.0)
     }
 
     /// The id an agent's hooks derive from `session`, the session id the
@@ -429,6 +442,7 @@ mod tests {
         );
         assert!(AgentId::random().is_inferred());
         assert!(!AgentId::parse("designer").unwrap().is_inferred());
+        assert!(!AgentId::parse("agent-reviewer").unwrap().is_inferred());
         assert!(!AgentId::parse("herdr-pane-3").unwrap().is_inferred());
     }
 }

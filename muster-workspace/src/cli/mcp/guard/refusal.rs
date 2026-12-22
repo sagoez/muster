@@ -307,7 +307,7 @@ mod tests {
     use crate::cli::mcp::guard::checkout_scope::checkout_lock;
 
     /// The id of the agent calling in these tests.
-    const ME: &str = "herdr-pane-1";
+    const ME: &str = "worker-1";
     /// The label another agent writes under.
     const OTHER: &str = "claude-code@herdr-pane-2";
     /// The session's project folder.

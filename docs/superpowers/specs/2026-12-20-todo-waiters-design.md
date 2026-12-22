@@ -49,7 +49,8 @@ messages the registered agents, and only those.
   already claimable is answered `{ready: true, todo}` and nothing is
   stored. A done todo is refused. A missing todo is refused as
   `todo_update` refuses one.
-- `cancel=true` removes the registration.
+- `cancel=true` removes the registration. An unknown id, waited on or
+  cancelled, is refused.
 - Registering records the agent as seen (the `agents` row the waiter
   references).
 

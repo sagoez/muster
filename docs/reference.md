@@ -1161,8 +1161,9 @@ claims it with `todo_claim`, and another waiter may take it first.
   succeeds and the wait stands for the next todo change in the project,
   unless the change deleted the waited todo, whose waits go with it.
   The waiting agent's flag is raised and it is woken after the change, as
-  for any message; an MCP server whose agent leaves right after the change
-  still finishes the wake, waiting at most 5 seconds before it exits.
+  for any message. An MCP server whose agent leaves right after the change
+  waits up to 5 seconds for wakes it started before it exits; a wake cut
+  off then still leaves the flag, so the agent's next hook shows it.
 - Each wait tells once, then is gone. Waiting twice on one todo is one
   wait; `cancel=true` stops it, a wait answered ready or refused as done
   ends any it had, and claiming, taking or finishing the todo ends the

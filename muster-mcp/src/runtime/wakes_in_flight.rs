@@ -58,6 +58,7 @@ impl WakesInFlight {
 struct Ending(WakesInFlight);
 
 impl Drop for Ending {
+    /// Uncounts the wake and signals any server settling.
     fn drop(&mut self) {
         *self.0.count() -= 1;
         self.0.running.1.notify_all();

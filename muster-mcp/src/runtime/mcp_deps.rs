@@ -84,7 +84,7 @@ impl McpDeps {
     /// Raises the flags of the notices a todo write stored, then wakes
     /// their recipients on a thread of its own, so the wakes, each bounded
     /// on its own, never hold the call, outlive a dropped one and are
-    /// waited out before the server exits.
+    /// waited for, for a bounded time, before the server exits.
     pub fn announce(&self, notices: &[Notice]) {
         if notices.is_empty() {
             return;

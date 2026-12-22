@@ -16,18 +16,12 @@ use muster::{
 use muster_client::{
     OpenedState, RunningServiceNotifier, ServiceAccess, ServiceWakeRetry, UserService, this_binary,
 };
-use muster_client::{
-    OpenedState, RunningServiceNotifier, ServiceAccess, ServiceWakeRetry, UserService, this_binary,
-};
-use muster_client::{
-    OpenedState, RunningServiceNotifier, ServiceAccess, ServiceWakeRetry, UserService, this_binary,
-};
 use muster_domain::{
     config::ConfigError,
     port::{
         AgentMarkers, LocalState, MailFlags, MailWaker, NoWakeRetry, Notifier, PaneOccupant,
         PortOccupants, SettingsReader, ShellRegistry, StateChangeNotifier, TerminalWorkspace,
-        WakeRetry,
+        WakeRetry, Worktrees,
     },
     value::{Pid, ProjectRoot},
 };

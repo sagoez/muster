@@ -23,10 +23,24 @@ impl GitWorktrees {
     /// # Errors
     /// Returns a [`WorktreeError`] when git cannot run or exits with failure.
     fn run(folder: &Path, call: GitCall) -> Result<String, WorktreeError> {
+        Self::run_with(folder, call, None)
+    }
+
+    /// What `call` prints when run in `folder`, with `target` as its last
+    /// argument.
+    ///
+    /// # Errors
+    /// Returns a [`WorktreeError`] when git cannot run or exits with failure.
+    fn run_with(
+        folder: &Path,
+        call: GitCall,
+        target: Option<&Path>,
+    ) -> Result<String, WorktreeError> {
         let output = Command::new(GIT)
             .arg(FOLDER_OPTION)
             .arg(folder)
             .args(call.args())
+            .args(target)
             .output()
             .map_err(|error| WorktreeError::Git(error.to_string()))?;
         if output.status.success() {
@@ -58,6 +72,10 @@ impl GitWorktrees {
 }
 
 impl Worktrees for GitWorktrees {
+    fn remove(&self, root: &ProjectRoot, path: &Path) -> Result<(), WorktreeError> {
+        Self::run_with(root.as_ref(), GitCall::Remove, Some(path)).map(drop)
+    }
+
     fn list(&self, root: &ProjectRoot) -> Result<Vec<Worktree>, WorktreeError> {
         let mut listed =
             ListedWorktree::parse_all(&Self::run(root.as_ref(), GitCall::List)?).into_iter();

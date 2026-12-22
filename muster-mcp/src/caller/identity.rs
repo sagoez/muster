@@ -352,14 +352,18 @@ mod tests {
         assert_eq!(identity.author().label(), "herdr-pane-3");
     }
 
+    /// The pane's environment with `MUSTER_AGENT` set to `designer`.
+    fn declaring_designer(key: &str) -> Option<String> {
+        match key {
+            MUSTER_AGENT_ENV => Some("designer".to_owned()),
+            other => in_herdr(other),
+        }
+    }
+
     /// The name `MUSTER_AGENT` declares outranks the pane's.
     #[test]
     fn a_declared_name_outranks_the_pane() {
-        let declared = |key: &str| match key {
-            MUSTER_AGENT_ENV => Some("designer".to_owned()),
-            other => in_herdr(other),
-        };
-        let identity = Identity::new(None, &declared, None);
+        let identity = Identity::new(None, &declaring_designer, None);
 
         assert_eq!(identity.author().label(), "designer");
     }

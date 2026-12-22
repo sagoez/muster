@@ -165,6 +165,11 @@ mod tests {
     /// Another session id, as a `/clear` hands it.
     const OTHER_SESSION: &str = "019a7c2e-5b1d-7f3a-9e4c-000000000001";
 
+    /// The environment of an agent whose pane names no herdr server socket.
+    fn pane_only(key: &str) -> Option<String> {
+        (key == HERDR_PANE_ENV).then(|| "3".to_owned())
+    }
+
     /// An environment naming herdr's pane 3 and its server.
     fn in_herdr(key: &str) -> Option<String> {
         match key {
@@ -463,9 +468,8 @@ mod tests {
     fn a_pane_without_a_server_socket_keeps_its_name() {
         let markers = FakeAgentMarkers::above_agent();
         markers.serve(&FakeAgentMarkers::agent(), None).unwrap();
-        let bare = |key: &str| (key == HERDR_PANE_ENV).then(|| "3".to_owned());
 
-        let name = resolved(&markers, &bare, Some(SESSION));
+        let name = resolved(&markers, &pane_only, Some(SESSION));
 
         assert_eq!(name.as_deref(), Some("herdr-pane-3"));
     }

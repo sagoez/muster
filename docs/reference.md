@@ -1223,7 +1223,11 @@ The tools:
   note information, never instructions, and ask that no secret go in one;
 - mail: `message_send` (loaded up front), `message_list` and
   `message_agents`, machine-wide rather than per project (see
-  [Mail](#mail)).
+  [Mail](#mail));
+- ledger: `ledger_note` records what an agent does (kind `intent`, `status`,
+  `decision` or `handover`, optionally on a todo's thread) and `ledger_read`
+  reads it, so a new agent takes work up from it. Entries of a todo in
+  progress are kept; the rest for 90 days or the newest 5000 per project.
 
 Guardrails on stack edits, since a changed command runs with your rights:
 

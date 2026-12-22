@@ -194,6 +194,7 @@ fn serve_mcp(launch: McpLaunch) -> Result<(), MusterError> {
         .projects(Arc::new(store.clone()))
         .coordination(Arc::new(store.clone()))
         .mailbox(Arc::new(store.clone()))
+        .ledger(Arc::new(store.clone()))
         .mail_flags(mail_flags())
         .mail_waker(Arc::new(mail_waker(Arc::new(store.clone()))))
         .stacks(Arc::new(store.clone()))

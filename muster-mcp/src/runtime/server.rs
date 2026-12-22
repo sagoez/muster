@@ -150,6 +150,7 @@ impl MusterMcp {
                     + Self::open_router()
                     + Self::coordination_router()
                     + Self::mail_router()
+                    + Self::ledger_router()
                     + Self::config_router()
                     + Self::project_router(),
             )),

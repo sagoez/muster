@@ -311,7 +311,10 @@ mod tests {
         herdr.answer("read", DRAFT);
         let (waker, fallback) = waker(&herdr, AMPLE);
 
-        assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User);
+        assert_eq!(
+            waker.wake(&arrival(Some(PANE))),
+            Woken::User(NoticeReason::Draft)
+        );
 
         assert_eq!(herdr.calls(), up_to_the_screen());
         assert_eq!(fallback.noticed(), [arrival(Some(PANE))]);
@@ -327,7 +330,10 @@ mod tests {
         herdr.refuse("read", OTHER_REFUSAL, 1);
         let (waker, fallback) = waker(&herdr, AMPLE);
 
-        assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User);
+        assert_eq!(
+            waker.wake(&arrival(Some(PANE))),
+            Woken::User(NoticeReason::HerdrFailed)
+        );
 
         assert_eq!(fallback.reasons(), [NoticeReason::HerdrFailed]);
     }
@@ -341,7 +347,10 @@ mod tests {
         herdr.refuse_prompt(REFUSAL, 1);
         let (waker, fallback) = waker(&herdr, AMPLE);
 
-        assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User);
+        assert_eq!(
+            waker.wake(&arrival(Some(PANE))),
+            Woken::User(NoticeReason::HerdrFailed)
+        );
 
         assert_eq!(fallback.noticed(), [arrival(Some(PANE))]);
         assert_eq!(fallback.reasons(), [NoticeReason::HerdrFailed]);
@@ -366,7 +375,11 @@ mod tests {
             herdr.answer("get", &described(fields));
             let (waker, fallback) = waker(&herdr, AMPLE);
 
-            assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User, "{fields}");
+            assert_eq!(
+                waker.wake(&arrival(Some(PANE))),
+                Woken::User(reason),
+                "{fields}"
+            );
 
             assert_eq!(herdr.calls(), [argv(&["pane", "get", PANE])], "{fields}");
             assert_eq!(fallback.noticed(), [arrival(Some(PANE))], "{fields}");
@@ -382,7 +395,11 @@ mod tests {
                 herdr.refuse("get", refusal, 1);
             }
             let (waker, fallback) = waker(&herdr, AMPLE);
-            assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User, "{answer}");
+            assert_eq!(
+                waker.wake(&arrival(Some(PANE))),
+                Woken::User(reason),
+                "{answer}"
+            );
             assert_eq!(fallback.noticed(), [arrival(Some(PANE))], "{answer}");
             assert_eq!(fallback.reasons(), [reason], "{answer}");
         }
@@ -430,7 +447,10 @@ mod tests {
         herdr.hang("get");
         let (waker, fallback) = waker(&herdr, SHORT);
 
-        assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User);
+        assert_eq!(
+            waker.wake(&arrival(Some(PANE))),
+            Woken::User(NoticeReason::HerdrFailed)
+        );
 
         assert_eq!(fallback.noticed(), [arrival(Some(PANE))]);
     }
@@ -442,8 +462,14 @@ mod tests {
         let herdr = FakeHerdr::new();
         let (waker, fallback) = waker(&herdr, AMPLE);
 
-        assert_eq!(waker.wake(&arrival(None)), Woken::User);
-        assert_eq!(waker.wake(&arrival(Some("--help"))), Woken::User);
+        assert_eq!(
+            waker.wake(&arrival(None)),
+            Woken::User(NoticeReason::NoPane)
+        );
+        assert_eq!(
+            waker.wake(&arrival(Some("--help"))),
+            Woken::User(NoticeReason::NoPane)
+        );
 
         assert!(herdr.calls().is_empty());
         assert_eq!(fallback.noticed(), [arrival(None), arrival(Some("--help"))]);

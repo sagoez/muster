@@ -76,7 +76,7 @@ impl MailNotice for DesktopMailNotice {
         });
         match done.recv_timeout(NOTICE_WAIT) {
             Ok(false) => Woken::Nobody,
-            Ok(true) | Err(_) => Woken::User,
+            Ok(true) | Err(_) => Woken::User(reason),
         }
     }
 }

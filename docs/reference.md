@@ -1153,6 +1153,14 @@ unreachable or refusing the prompt). It shows only while `desktop-notifications`
 is on; a send waits at most a second for it. The nudge names no sender
 either, as no sender is verified, and holds nothing a shell acts on.
 
+A send says how far it got, in `message_send`'s `reached` and `muster
+message send --json`: `prompted` (the agent was nudged), `notified-user`
+(it could not be prompted, so you were told, with the `reason`), `mid-turn`
+(its hooks show the mail on its next step and the service nudges it once it
+idles), `queued` (no wake was tried: the batch's wake was already made, or
+the agent was never seen) or `unreachable` (nothing could reach it, so the
+mail waits for its hooks).
+
 The checks are best effort. The pane is checked, then typed into, so you
 focusing it and typing in the second between can have the nudge land on
 your draft. Mail sent while herdr reports the agent working or blocked is

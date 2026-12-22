@@ -32,6 +32,6 @@ impl MailNotice for RecordingNotice {
     fn notify(&self, arrival: &MailArrival, reason: NoticeReason) -> Woken {
         lock(&self.noticed).push(arrival.clone());
         lock(&self.reasons).push(reason);
-        Woken::User
+        Woken::User(reason)
     }
 }

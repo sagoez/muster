@@ -1,6 +1,6 @@
 use muster_domain::{
     config::ConfigError,
-    coordination::{AgentId, Delivery, MailArrival, Outgoing, Sent, Woken},
+    coordination::{AgentId, Delivery, Dispatched, MailArrival, Outgoing, Reach, Sent, Woken},
     port::{MailFlags, MailWaker, Mailbox},
     terminal_workspace::PaneAddress,
     value::ProjectRoot,
@@ -34,7 +34,11 @@ impl MailRoom<'_> {
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the message cannot be stored.
-    pub fn send(&self, message: &Outgoing, waker: &dyn MailWaker) -> Result<Sent, ConfigError> {
+    pub fn send(
+        &self,
+        message: &Outgoing,
+        waker: &dyn MailWaker,
+    ) -> Result<Dispatched, ConfigError> {
         let sent = self.mailbox.send(message)?;
         for agent in sent.forgotten() {
             self.flags.lower(agent);
@@ -42,23 +46,28 @@ impl MailRoom<'_> {
         if sent.recipient_seen() {
             self.flags.raise(message.recipient());
         }
-        if sent.claims_wake() {
-            self.wake(message.recipient(), &sent, waker);
-        }
-        Ok(sent)
+        let woken = sent
+            .claims_wake()
+            .then(|| self.wake(message.recipient(), &sent, waker));
+        Ok(Dispatched::builder()
+            .sent(sent)
+            .reach(Reach::of(woken))
+            .build())
     }
 
     /// Has `waker` make the mail `sent` to `recipient` known, giving its
-    /// claim back when the wake reached no one. A release that fails leaves
-    /// the claim to lapse.
-    fn wake(&self, recipient: &AgentId, sent: &Sent, waker: &dyn MailWaker) {
+    /// claim back when the wake reached no one, and says who it reached. A
+    /// release that fails leaves the claim to lapse.
+    fn wake(&self, recipient: &AgentId, sent: &Sent, waker: &dyn MailWaker) -> Woken {
         let arrival = MailArrival::builder()
             .recipient(recipient.clone())
             .address(sent.recipient_address().clone())
             .build();
-        if waker.wake(&arrival) == Woken::Nobody {
+        let woken = waker.wake(&arrival);
+        if woken == Woken::Nobody {
             let _ = self.mailbox.release_wake(recipient, sent.id());
         }
+        woken
     }
 
     /// Records that a new session of `agent` started, seen in `project`, in
@@ -138,7 +147,7 @@ impl MailRoom<'_> {
 mod tests {
     use muster_domain::{
         coordination::{
-            Author, MessageBody, WAKE_CLAIM_LIFETIME,
+            Author, MessageBody, NoticeReason, WAKE_CLAIM_LIFETIME,
             testing::{FakeMailFlags, FakeMailbox, RecordingWaker},
         },
         value::{EpochSeconds, WorkspacePaneId},
@@ -260,6 +269,47 @@ mod tests {
         send_waking(&room, "second", &waker);
 
         assert_eq!(waker.woken(), [arrival(None)]);
+    }
+
+    /// A send says how far it got: prompted, told to the user with the
+    /// reason, mid-turn, unreachable, or queued when the batch's wake was
+    /// already made.
+    #[test]
+    fn a_send_says_how_far_it_got() {
+        let waker = RecordingWaker::default();
+        let outgoing = Outgoing::builder()
+            .sender(Author::human())
+            .recipient(recipient())
+            .project(None)
+            .body(MessageBody::try_new("hi").unwrap())
+            .build();
+        let notified = Woken::User(NoticeReason::Focused);
+        let cases = [
+            (Woken::Agent, Reach::Prompted),
+            (notified, Reach::NotifiedUser(NoticeReason::Focused)),
+            (Woken::Busy, Reach::MidTurn),
+            (Woken::Nobody, Reach::Unreachable),
+        ];
+        for (woken, reach) in cases {
+            let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+            waker.reach(woken);
+            assert_eq!(
+                room(&mailbox, &flags)
+                    .send(&outgoing, &waker)
+                    .unwrap()
+                    .reach(),
+                reach
+            );
+        }
+
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let batch = room(&mailbox, &flags);
+        waker.reach(Woken::Agent);
+        batch.send(&outgoing, &waker).unwrap();
+        assert_eq!(
+            batch.send(&outgoing, &waker).unwrap().reach(),
+            Reach::Queued
+        );
     }
 
     /// Mail shown ends its batch's wake though more remains unread, so a

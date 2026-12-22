@@ -1,11 +1,19 @@
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use muster_domain::coordination::{AgentId, Author, LockHolder, SessionId};
 
 use crate::caller::served_agent::ServedAgent;
+
+/// How long a server whose agent was started from a herdr pane waits for its
+/// hooks to name the agent before taking the pane's name itself: the hook
+/// asks herdr who runs in the pane, which a server cannot.
+const HOOK_NAMING_WAIT: Duration = Duration::from_millis(500);
 
 /// Who one MCP connection writes as, whether it told the agent yet, and
 /// the session its locks belong to. The id is the server's own name, from
@@ -125,9 +133,19 @@ impl Identity {
                 named.clone()
             },
             (None, Some(served)) => served
-                .name_or_adopt(self.unhooked(), &self.fallback)
+                .name_or_adopt(self.unhooked(), &self.fallback, self.hook_wait())
                 .unwrap_or_else(|| self.fallback.clone()),
             (None, None) => self.unhooked().clone(),
+        }
+    }
+
+    /// How long to wait for the hooks to name the agent: only an agent
+    /// started from a herdr pane has a name a hook may refuse it.
+    fn hook_wait(&self) -> Duration {
+        if self.pane.is_some() {
+            HOOK_NAMING_WAIT
+        } else {
+            Duration::ZERO
         }
     }
 
@@ -381,5 +399,24 @@ mod tests {
 
         assert_ne!(label, "herdr-pane-3");
         assert!(label.starts_with("session-"), "{label}");
+    }
+
+    /// A server whose agent was started from a herdr pane waits for its
+    /// hook to name the agent before taking the pane's name, so a hook that
+    /// found the pane another agent's is never overtaken.
+    #[test]
+    fn a_server_waits_for_the_hook_before_taking_the_pane() {
+        let markers = Arc::new(FakeAgentMarkers::default());
+        let identity = Identity::new(None, &in_herdr, Some(served(&markers, None)));
+        let hook = Arc::clone(&markers);
+        let naming = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            name_from_session(&hook, "agent-6b73f9b0d2a1");
+        });
+
+        let label = identity.author().label().to_string();
+        naming.join().unwrap();
+
+        assert_eq!(label, "agent-6b73f9b0d2a1");
     }
 }

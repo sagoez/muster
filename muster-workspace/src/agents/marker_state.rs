@@ -1,6 +1,6 @@
 use std::io::{self, ErrorKind};
 
-use muster_domain::coordination::AgentId;
+use muster_domain::{coordination::AgentId, terminal_workspace::AgentSessionId};
 
 use crate::agents::marker_record::MarkerRecord;
 
@@ -44,6 +44,14 @@ impl MarkerState {
     pub fn name(&self) -> Option<&AgentId> {
         match self {
             Self::Named(record) => Some(record.name()),
+            Self::Absent | Self::Unnamed | Self::Garbled | Self::Unreadable => None,
+        }
+    }
+
+    /// The session the marker records, none unless it is named and noted one.
+    pub fn session(&self) -> Option<&AgentSessionId> {
+        match self {
+            Self::Named(record) => record.session().as_ref(),
             Self::Absent | Self::Unnamed | Self::Garbled | Self::Unreadable => None,
         }
     }

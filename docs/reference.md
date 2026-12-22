@@ -867,10 +867,14 @@ the client's name (`claude-code@agent-6b73f9b0d2a1`). The name is the first of:
    agent was started from, and an app opened from a pane, an agent started
    from another agent's pane and every process under them inherit it. A
    pane herdr reports no session for, or cannot be asked about, keeps its
-   name; another session in the pane, or another live agent already
-   holding the name, sends the agent to the next name. An agent with no
-   hooks, so nothing to tell it from the pane's own, keeps the pane's
-   name, as does a server with no marker to follow;
+   name. Another session in the pane sends the agent to the next name
+   when a live agent runs that session, as each agent's marker records the
+   session its hooks last handed it; a session no live agent runs is one an
+   agent left behind, as in a pane reused before herdr heard of the new
+   agent, and the pane stays open. Another live agent already holding the
+   name sends the agent to the next name too. An agent with no hooks, so
+   nothing to tell it from the pane's own, keeps the pane's name, as does a
+   server with no marker to follow;
 4. `agent-<the last 12 letters and digits of the session id>`, lowercased,
    which the agent hands its hooks; a session id with fewer than 12 names
    nothing;
@@ -880,17 +884,19 @@ the client's name (`claude-code@agent-6b73f9b0d2a1`). The name is the first of:
 
 An agent that no hook names, and a server with no marker to follow, have
 only the environment to go by, so two of them started from one pane still
-share its name; a server whose first call comes before its agent's session
-start can take the pane's name the same way.
+share its name. A server whose agent was started from a herdr pane waits up
+to half a second for its agent's hook to name it before taking the pane's
+name itself.
 
 An agent records the pane address a wake prompts unless a hook named it
-from its session or at random. It keeps the address across a `/clear`,
-whatever herdr names in the pane by then; one refused the pane records none,
-so a wake prompt is never typed into the pane's own agent. A refused agent
-whose session id is too short to name it gets a random id, never the pane's.
-A pane herdr still reports the session of an agent that has left, as for a
-new agent started in a reused pane before herdr's own hook ran, refuses the
-new agent the pane for its whole session.
+from its session or at random, or herdr names in the pane another session a
+live agent runs: that agent, declared or not, was only started from the
+pane, so a wake prompt is never typed into the pane's own agent. It keeps
+the address across a `/clear`, whatever herdr still names in the pane, as
+its own marker is not another agent's. A refused agent whose session id is
+too short to name it gets a random id, never the pane's. A herdr that
+cannot be asked, or that is slower than 300 ms, counts as naming no
+session, so the agent keeps the pane's name.
 
 The MCP server knows no session id, so it and the hooks meet in a marker
 file, `agents/<pid>-<start>.agent` in the runtime folder the service

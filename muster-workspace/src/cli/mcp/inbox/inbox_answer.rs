@@ -57,7 +57,8 @@ impl InboxAnswer<'_> {
             .hook(self.hook())
             .wait(input.marker_wait())
             .build();
-        let me = agent.resolve()?;
+        let identity = agent.identity()?;
+        let me = identity.name().clone();
         let flags = self.ports().mail_flags();
         if check == MailCheck::WhenFlagged && !flags.is_raised(&me) {
             return None;
@@ -73,7 +74,7 @@ impl InboxAnswer<'_> {
             .flags(flags.as_ref())
             .build();
         if input.changes_the_conversation() {
-            let _ = room.start_session(&me, project.as_ref(), agent.pane_address(&me).as_ref());
+            let _ = room.start_session(&me, project.as_ref(), identity.pane().as_ref());
         }
         let delivery = room
             .collect(&me, project.as_ref(), DELIVERY_MAX, check)

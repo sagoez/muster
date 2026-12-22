@@ -1,4 +1,9 @@
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use getset::Getters;
 use muster_domain::{
@@ -6,6 +11,9 @@ use muster_domain::{
     port::AgentMarkers,
 };
 use typed_builder::TypedBuilder;
+
+/// How often a server looks again for the name its agent's hook gives.
+const HOOK_POLL: Duration = Duration::from_millis(25);
 
 /// The running agent this server serves, marked while the agent runs, so
 /// the agent's hooks name it and the server writes as that name.
@@ -31,20 +39,41 @@ impl ServedAgent {
         self.markers.name(&self.agent)
     }
 
-    /// The agent's name, giving it `preferred` when no hook has named it,
-    /// or `fallback` when another running agent already holds `preferred`,
-    /// so what the server writes now stays the agent's and its hooks see
-    /// the same name. The agent is marked again first, for a server whose
-    /// marker could not be written at start. A hook that named it first
-    /// keeps its name; none when the marker cannot be read or written.
-    pub fn name_or_adopt(&self, preferred: &AgentId, fallback: &AgentId) -> Option<AgentId> {
-        self.name().or_else(|| {
+    /// The agent's name, once its hooks gave it one: waited for up to
+    /// `wait`, as the agent starts its hooks beside its servers, then taken
+    /// as `preferred`, or `fallback` when another running agent already
+    /// holds `preferred`, so what the server writes now stays the agent's
+    /// and its hooks see the same name. The agent is marked again first, for
+    /// a server whose marker could not be written at start. A hook that
+    /// named it first keeps its name; none when the marker cannot be read
+    /// or written.
+    pub fn name_or_adopt(
+        &self,
+        preferred: &AgentId,
+        fallback: &AgentId,
+        wait: Duration,
+    ) -> Option<AgentId> {
+        self.named_within(wait).or_else(|| {
             self.serve(None);
             let _ = self
                 .markers
                 .name_session_unless_held(&self.agent, preferred, fallback);
             self.name()
         })
+    }
+
+    /// The name the agent's hooks gave it, looked for until `wait` runs out.
+    fn named_within(&self, wait: Duration) -> Option<AgentId> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(name) = self.name() {
+                return Some(name);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(HOOK_POLL);
+        }
     }
 }
 

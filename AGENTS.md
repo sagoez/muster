@@ -231,7 +231,7 @@ What each part does:
   runtime folder; `MailFlagFiles` behind `MailFlags`: one flag per agent
   with mail in `mail/` of it, both folders checked owner-only through
   `muster-os`'s `PrivateSubdir`), notifier, the mail notice
-  (`DesktopMailNotice`, the `MailWaker` herdr falls back to), metrics,
+  (`DesktopMailNotice`, the `MailNotice` herdr falls back to), metrics,
   listening ports.
 - **`muster-workspace/src/main.rs`** - the composition root. The only place
   that knows every concrete adapter; it constructs them, wires them to

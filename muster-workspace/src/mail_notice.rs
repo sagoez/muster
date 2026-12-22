@@ -20,8 +20,11 @@ enum MailNoticeText {
     #[strum(serialize = "Mail for")]
     MailFor,
     /// Leads the body, before the reason.
-    #[strum(serialize = "muster could not prompt it:")]
+    #[strum(serialize = "muster could not prompt it: ")]
     Body,
+    /// Joins the reason to the closing.
+    #[strum(serialize = "; ")]
+    Joiner,
     /// Closes the body, after the reason.
     #[strum(serialize = "the mail shows on its next prompt or tool call.")]
     Closing,
@@ -60,9 +63,10 @@ impl MailNotice for DesktopMailNotice {
         let notice = desktop_notification(
             &format!("{} {}", MailNoticeText::MailFor, arrival.recipient()),
             &format!(
-                "{} {}; {}",
+                "{}{}{}{}",
                 MailNoticeText::Body,
                 reason.text(),
+                MailNoticeText::Joiner,
                 MailNoticeText::Closing
             ),
         );

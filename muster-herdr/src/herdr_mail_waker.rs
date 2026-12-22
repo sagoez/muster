@@ -101,9 +101,9 @@ impl HerdrMailWaker {
                 |answer| Self::wake_described(&answer),
             );
         match wake {
-            PaneWake::Nudge if !self.shows_empty_prompt(address) => {
-                PaneWake::Notify(NoticeReason::Draft)
-            },
+            PaneWake::Nudge => self
+                .prompt_blocker(address)
+                .map_or(PaneWake::Nudge, PaneWake::Notify),
             wake => wake,
         }
     }
@@ -131,11 +131,16 @@ impl HerdrMailWaker {
         }
     }
 
-    /// Whether the pane at `address` shows an empty input line.
-    fn shows_empty_prompt(&self, address: &PaneAddress) -> bool {
+    /// Why the pane at `address` is not safe to type into: a screen that
+    /// could not be read, or an input line holding a draft; none when it
+    /// shows an empty input line.
+    fn prompt_blocker(&self, address: &PaneAddress) -> Option<NoticeReason> {
         let args = PaneVerb::Read.args(&[address.pane().as_ref(), SOURCE_FLAG, VISIBLE_SOURCE]);
-        self.on_server(&args, address)
-            .is_ok_and(|screen| empty_prompt(&screen))
+        match self.on_server(&args, address) {
+            Ok(screen) if empty_prompt(&screen) => None,
+            Ok(_) => Some(NoticeReason::Draft),
+            Err(_) => Some(NoticeReason::HerdrFailed),
+        }
     }
 
     /// Submits [`MAIL_NUDGE`] to the agent in the pane at `address`, as one
@@ -311,6 +316,20 @@ mod tests {
         assert_eq!(herdr.calls(), up_to_the_screen());
         assert_eq!(fallback.noticed(), [arrival(Some(PANE))]);
         assert_eq!(fallback.reasons(), [NoticeReason::Draft]);
+    }
+
+    /// A screen herdr cannot read is not called a draft: the notice says
+    /// herdr failed.
+    #[test]
+    fn an_unreadable_screen_is_not_called_a_draft() {
+        let herdr = FakeHerdr::new();
+        herdr.answer("get", &described(IDLE));
+        herdr.refuse("read", OTHER_REFUSAL, 1);
+        let (waker, fallback) = waker(&herdr, AMPLE);
+
+        assert_eq!(waker.wake(&arrival(Some(PANE))), Woken::User);
+
+        assert_eq!(fallback.reasons(), [NoticeReason::HerdrFailed]);
     }
 
     /// A nudge herdr refuses falls back to telling the user.

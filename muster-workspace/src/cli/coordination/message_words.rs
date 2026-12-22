@@ -3,6 +3,12 @@ use strum::Display;
 /// The words `muster message` prints around what it lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
 pub(crate) enum MessageWords {
+    /// Leads the line saying how far a send got, before its reach.
+    #[strum(serialize = "reached:")]
+    Reached,
+    /// Joins a reach to the reason the user was told instead of the agent.
+    #[strum(serialize = "because")]
+    Because,
     /// Printed when no message is kept.
     #[strum(
         serialize = "no messages; agents send them with message_send, or run `muster message send <agent> <text>`"

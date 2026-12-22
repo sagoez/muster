@@ -1,0 +1,71 @@
+use strum::Display;
+
+use crate::coordination::{NoticeReason, Woken};
+
+/// How far a send got in making its mail known to the recipient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
+#[strum(serialize_all = "kebab-case")]
+pub enum Reach {
+    /// No wake was tried: the mail waits for the agent's hooks, as a wake
+    /// for the batch of unread mail was already made or the agent was never
+    /// seen.
+    Queued,
+    /// The agent was prompted to read it.
+    Prompted,
+    /// The agent could not be prompted, so the user was told, for the
+    /// reason.
+    NotifiedUser(NoticeReason),
+    /// The agent is mid-turn: its hooks show the mail on its next step, and
+    /// the service prompts it once it idles.
+    MidTurn,
+    /// Nothing could reach the agent or the user, so the mail waits for the
+    /// agent's hooks.
+    Unreachable,
+}
+
+impl Reach {
+    /// The reach of a wake that answered `woken`, or of no wake at all.
+    pub fn of(woken: Option<Woken>) -> Self {
+        match woken {
+            None => Self::Queued,
+            Some(Woken::Agent) => Self::Prompted,
+            Some(Woken::User(reason)) => Self::NotifiedUser(reason),
+            Some(Woken::Busy) => Self::MidTurn,
+            Some(Woken::Nobody) => Self::Unreachable,
+        }
+    }
+
+    /// Why the user was told instead of the agent, when that is how far
+    /// the send got.
+    pub fn reason(self) -> Option<NoticeReason> {
+        match self {
+            Self::NotifiedUser(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each answer of a wake, or none, is its own reach, and only a notice
+    /// carries a reason.
+    #[test]
+    fn a_wake_answer_maps_to_how_far_the_send_got() {
+        let notified = Reach::NotifiedUser(NoticeReason::Focused);
+        let cases = [
+            (None, Reach::Queued),
+            (Some(Woken::Agent), Reach::Prompted),
+            (Some(Woken::User(NoticeReason::Focused)), notified),
+            (Some(Woken::Busy), Reach::MidTurn),
+            (Some(Woken::Nobody), Reach::Unreachable),
+        ];
+        for (woken, reach) in cases {
+            assert_eq!(Reach::of(woken), reach, "{woken:?}");
+        }
+        assert_eq!(notified.reason(), Some(NoticeReason::Focused));
+        assert_eq!(Reach::Prompted.reason(), None);
+        assert_eq!(notified.to_string(), "notified-user");
+    }
+}

@@ -68,10 +68,14 @@ impl MusterMcp {
             desktop notice instead. Takes to, the agent's name as message_agents lists it, and body, at most <message-body-max-bytes> bytes. Messages \
             reach agents of any project on this machine and are kept for \
             <message-retention-days> days. A send to an agent with <mail-waiting-max> messages \
-            it has not read is refused until it reads some. Returns {sent_to, seen}, with you (the label your \
+            it has not read is refused until it reads some. Returns {sent_to, seen, reached, reason}, with you (the label your \
             writes carry, not an address: message_agents' you is the name others send you \
             messages to) the first time; seen is false when no agent by that name was ever \
-            seen, so the name may be mistyped."
+            seen, so the name may be mistyped; reached says how far the send got: prompted (the \
+            agent was prompted to read it), notified-user (it could not be prompted, so the user \
+            was told, for the reason), mid-turn (its hooks show it on the next step and muster \
+            prompts it once it idles), queued (no wake tried: it waits for the agent's hooks) or \
+            unreachable (nothing could reach it yet)."
     )]
     pub(super) async fn message_send(
         &self,
@@ -209,6 +213,8 @@ mod tests {
         let sent = content(send(&alice, RECIPIENT, "the api is up"));
         assert_eq!(sent["sent_to"], RECIPIENT);
         assert_eq!(sent["seen"], false);
+        assert_eq!(sent["reached"], "queued");
+        assert_eq!(sent["reason"], serde_json::Value::Null);
 
         let listed =
             content(runtime().block_on(bob.message_list(Parameters(MessageListArg::default()))));

@@ -16,6 +16,9 @@ use muster::{
 use muster_client::{
     OpenedState, RunningServiceNotifier, ServiceAccess, ServiceWakeRetry, UserService, this_binary,
 };
+use muster_client::{
+    OpenedState, RunningServiceNotifier, ServiceAccess, ServiceWakeRetry, UserService, this_binary,
+};
 use muster_domain::{
     config::ConfigError,
     port::{

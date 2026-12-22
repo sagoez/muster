@@ -5,7 +5,8 @@ use muster_application::MailRoom;
 use muster_client::{AgentEntry, MessagePage, MessageSent, PageSize};
 use muster_domain::{
     coordination::{
-        AGENT_AROUND_WINDOW, AgentId, Author, MESSAGE_RETENTION, Message, MessageBody, Outgoing,
+        AGENT_AROUND_WINDOW, AgentId, Author, Dispatched, MESSAGE_RETENTION, Message, MessageBody,
+        Outgoing, Reach,
     },
     port::{LocalState, MailFlags, MailWaker},
     value::{ONE_DAY, whole},
@@ -154,7 +155,7 @@ impl MessageRun<'_> {
             .project(None)
             .body(MessageBody::try_new(body).map_err(CliError::InvalidMessage)?)
             .build();
-        let sent = MailRoom::builder()
+        let dispatched = MailRoom::builder()
             .mailbox(self.state())
             .flags(self.flags())
             .build()
@@ -163,13 +164,34 @@ impl MessageRun<'_> {
             RowKind::Ok,
             format!("{} {recipient}", MessageWords::SentTo),
         )];
-        if !sent.recipient_seen() {
+        rows.push(Self::reach_row(&dispatched));
+        if !dispatched.sent().recipient_seen() {
             rows.push(Row::unlabeled(
                 RowKind::Hint,
                 MessageWords::NeverSeen.to_string(),
             ));
         }
-        Answer::of(rows, &MessageSent::of(&recipient, &sent))
+        Answer::of(rows, &MessageSent::of(&recipient, &dispatched))
+    }
+
+    /// The row saying how far `dispatched` got, and why the user was
+    /// told instead of the agent when that is so.
+    fn reach_row(dispatched: &Dispatched) -> Row {
+        let reach = dispatched.reach();
+        let text = match reach.reason() {
+            Some(reason) => format!(
+                "{} {reach} {} {}",
+                MessageWords::Reached,
+                MessageWords::Because,
+                reason.text()
+            ),
+            None => format!("{} {reach}", MessageWords::Reached),
+        };
+        let kind = match reach {
+            Reach::NotifiedUser(_) | Reach::Unreachable => RowKind::Hint,
+            Reach::Queued | Reach::Prompted | Reach::MidTurn => RowKind::Ok,
+        };
+        Row::unlabeled(kind, text)
     }
 
     /// Lists at most `limit` agents seen within [`AGENT_AROUND_WINDOW`], the

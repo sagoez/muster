@@ -338,7 +338,7 @@ impl MusterMcp {
         description = "Take a todo so no other agent works on it. Without id, takes the oldest \
             claimable todo. Claiming one you hold renews its lease (lease_s, default \
             <default-lease-s>, at most <max-lease-s>). Pass intent, what you will do and why, \
-            and a claim that takes the todo records it in the ledger for the next agent. Returns \
+            and a claim that takes or renews the todo records it in the ledger for the next agent, each time you pass it, so pass it once when you start. Returns \
             {claimed: true, todo}, or {claimed: false, owner, expires_in_s} when another agent \
             holds it, or {claimed: false} when nothing is claimable."
     )]

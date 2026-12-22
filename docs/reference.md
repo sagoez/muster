@@ -1042,7 +1042,8 @@ partway. Nothing renews a claim or a lock for the agent: when one lapses
 the next call is refused with the call taking it again.
 
 `todo_claim` also takes `intent`, what the agent will do and why; a claim
-that takes the todo records it in the ledger as the todo's intent entry.
+that takes or renews the todo records it in the ledger as an intent entry on it,
+each time it is passed.
 
 A command line is split on `;`, `&`, `|`, newlines and parentheses outside
 quotes, comments are left out, nothing after an unquoted `<<` is read, and

@@ -1,8 +1,10 @@
-//! `muster note`, `kv`, `lock`, `todo` and `message`: the shared
+//! `muster note`, `kv`, `lock`, `todo`, `message` and `ledger`: the shared
 //! coordination state and the mail between agents.
 
 pub(crate) mod kv;
 pub(crate) mod kv_command;
+pub(crate) mod ledger;
+mod ledger_words;
 pub(crate) mod lock;
 pub(crate) mod lock_command;
 #[cfg(test)]

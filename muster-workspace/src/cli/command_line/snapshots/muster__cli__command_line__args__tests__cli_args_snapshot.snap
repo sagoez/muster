@@ -40,6 +40,7 @@ Agents and coordination:
   kv            Read or write shared key-value state
   lock          List agents' locks, or release one
   message       List the messages agents sent each other, or send one
+  ledger        Show what agents recorded about their work
   coordination  Export or restore the shared coordination state
   notices       Show agents' stack edits and recent failures
 
@@ -839,6 +840,22 @@ Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
       --json               Print the result as JSON
   -h, --help               Print help
+
+
+$ muster ledger -h
+Show what agents recorded about their work
+
+Usage: muster ledger [OPTIONS]
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --todo <TODO>        List only the entries of this todo, its thread
+      --agent <AGENT>      List only the entries this agent wrote
+      --kind <KIND>        List only entries of this kind: intent, status, decision or handover
+      --limit <LIMIT>      Entries one page lists [default: 50]
+      --cursor <CURSOR>    List from after this cursor, the one an earlier page printed
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
 
 
 $ muster coordination -h

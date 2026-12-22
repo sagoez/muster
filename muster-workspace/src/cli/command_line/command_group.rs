@@ -65,6 +65,7 @@ impl CommandGroup {
                 CommandName::Kv,
                 CommandName::Lock,
                 CommandName::Message,
+                CommandName::Ledger,
                 CommandName::Coordination,
                 CommandName::Notices,
             ],

@@ -858,7 +858,8 @@ Every coordination write and lock carries the agent's name, prefixed with
 the client's name (`claude-code@agent-6b73f9b0d2a1`). The name is the first of:
 
 1. `--as NAME`;
-2. `MUSTER_AGENT`;
+2. `MUSTER_AGENT`, neither of them a name starting `herdr-pane-`, which
+   only a pane gives;
 3. `herdr-pane-<HERDR_PANE_ID>`, only when herdr says the pane runs this
    agent's session: the first hook of a session asks `herdr pane get` which
    session the pane holds, since `HERDR_PANE_ID` only shows where an
@@ -876,11 +877,19 @@ the client's name (`claude-code@agent-6b73f9b0d2a1`). The name is the first of:
    first call. The marker then takes it, so the server's writes stay the
    agent's and its hooks see the same name.
 
-An agent records the pane address a wake prompts only when it took the
-pane's name, and keeps it across a `/clear`, whatever herdr names in the
-pane by then; one refused the pane records none, so a wake prompt is never
-typed into the pane's own agent. A refused agent whose session id is too
-short to name it gets a random id, never the pane's.
+An agent that no hook names, and a server with no marker to follow, have
+only the environment to go by, so two of them started from one pane still
+share its name; a server whose first call comes before its agent's session
+start can take the pane's name the same way.
+
+An agent records the pane address a wake prompts unless a hook named it
+from its session or at random. It keeps the address across a `/clear`,
+whatever herdr names in the pane by then; one refused the pane records none,
+so a wake prompt is never typed into the pane's own agent. A refused agent
+whose session id is too short to name it gets a random id, never the pane's.
+A pane herdr still reports the session of an agent that has left, as for a
+new agent started in a reused pane before herdr's own hook ran, refuses the
+new agent the pane for its whole session.
 
 The MCP server knows no session id, so it and the hooks meet in a marker
 file, `agents/<pid>-<start>.agent` in the runtime folder the service

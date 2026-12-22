@@ -77,13 +77,27 @@ impl AgentId {
     }
 
     /// The id the agent was told to use: `flag` (`--as`), else
-    /// [`MUSTER_AGENT_ENV`]. Unlike a pane's, it is never taken from an
+    /// [`MUSTER_AGENT_ENV`], unless it reads as a herdr pane's name, which
+    /// only a pane gives. Unlike a pane's, it is never taken from an
     /// environment the agent merely inherited.
     #[must_use]
     pub fn declared(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
         flag.and_then(slug)
-            .or_else(|| env(MUSTER_AGENT_ENV).as_deref().and_then(slug))
+            .filter(|name| !Self::is_pane_name(name))
+            .or_else(|| {
+                env(MUSTER_AGENT_ENV)
+                    .as_deref()
+                    .and_then(slug)
+                    .filter(|name| !Self::is_pane_name(name))
+            })
             .map(Self)
+    }
+
+    /// Whether `name` is in the namespace of herdr panes' names, which only
+    /// a pane gives: a declared name there would deny the pane's own agent
+    /// its name.
+    fn is_pane_name(name: &str) -> bool {
+        name.starts_with(HERDR_PANE_PREFIX)
     }
 
     /// `herdr-pane-<HERDR_PANE_ID>`, as `env` names the pane. The variable
@@ -388,6 +402,11 @@ mod tests {
         assert_eq!(AgentId::declared(None, &herdr), None);
         assert_eq!(AgentId::declared(None, &both).unwrap().as_ref(), "designer");
         assert_eq!(AgentId::of_pane(&herdr).unwrap().as_ref(), "herdr-pane-3");
+        assert_eq!(AgentId::declared(Some("herdr-pane-3"), &env_of(&[])), None);
+        assert_eq!(
+            AgentId::declared(None, &env_of(&[(MUSTER_AGENT_ENV, "herdr-pane-9")])),
+            None
+        );
         assert_eq!(AgentId::of_pane(&env_of(&[])), None);
     }
 

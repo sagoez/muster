@@ -732,19 +732,20 @@ mod tests {
         root
     }
 
-    /// Whether unread mail waits is read without seeing the recipient, and
-    /// ends once the mail is acknowledged.
+    /// Whether unread mail waits is read without writing, and ends once
+    /// the mail is acknowledged; an agent never seen has none to wake.
     #[test]
-    fn unread_mail_is_checked_without_seeing_the_agent() {
+    fn unread_mail_is_checked_without_writing() {
         let (store, _scratch) = fresh_store();
-        send(&store, "first");
-
-        assert!(store.has_unread(&agent(RECIPIENT)).unwrap());
-        assert!(!send(&store, "second").recipient_seen());
-
-        let waiting = delivered(&store, 4);
+        send(&store, "before");
         assert!(!store.has_unread(&agent(RECIPIENT)).unwrap());
-        assert_eq!(bodies(waiting.messages()), ["first", "second"]);
+        delivered(&store, 4);
+
+        send(&store, "after");
+        assert!(store.has_unread(&agent(RECIPIENT)).unwrap());
+
+        delivered(&store, 4);
+        assert!(!store.has_unread(&agent(RECIPIENT)).unwrap());
     }
 
     /// A message reaches its recipient once, mail sent before the recipient

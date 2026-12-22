@@ -420,10 +420,21 @@ mod tests {
         assert_eq!(AgentId::of_pane(&herdr).unwrap().as_ref(), "herdr-pane-3");
         assert_eq!(AgentId::declared(Some("herdr-pane-3"), &env_of(&[])), None);
         assert_eq!(
-            AgentId::declared(Some("agent-reviewer"), &env_of(&[])),
+            AgentId::declared(Some("agent-6b73f9b0d2a1"), &env_of(&[])),
             None
         );
-        assert_eq!(AgentId::declared(Some("session-lead"), &env_of(&[])), None);
+        assert_eq!(
+            AgentId::declared(Some("agent-reviewer"), &env_of(&[]))
+                .unwrap()
+                .as_ref(),
+            "agent-reviewer"
+        );
+        assert_eq!(
+            AgentId::declared(Some("session-lead"), &env_of(&[]))
+                .unwrap()
+                .as_ref(),
+            "session-lead"
+        );
         assert_eq!(
             AgentId::declared(None, &env_of(&[(MUSTER_AGENT_ENV, "herdr-pane-9")])),
             None

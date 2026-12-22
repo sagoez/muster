@@ -29,7 +29,7 @@ impl PaneOccupancy {
     #[must_use]
     pub fn admits(&self, session: &str) -> bool {
         match self {
-            Self::Session(there) => there.as_ref() == session,
+            Self::Session(there) => there.as_ref() == session.trim(),
             Self::Unreported | Self::Unreachable => true,
         }
     }
@@ -51,6 +51,7 @@ mod tests {
     #[test]
     fn only_another_session_in_the_pane_is_refused() {
         assert!(running(SESSION).admits(SESSION));
+        assert!(running(SESSION).admits(&format!(" {SESSION}\n")));
         assert!(!running("019a7c2e-0000-0000-0000-000000000001").admits(SESSION));
         assert!(PaneOccupancy::Unreported.admits(SESSION));
         assert!(PaneOccupancy::Unreachable.admits(SESSION));

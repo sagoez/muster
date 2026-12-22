@@ -77,27 +77,30 @@ impl AgentId {
     }
 
     /// The id the agent was told to use: `flag` (`--as`), else
-    /// [`MUSTER_AGENT_ENV`], unless it reads as a herdr pane's name, which
-    /// only a pane gives. Unlike a pane's, it is never taken from an
+    /// [`MUSTER_AGENT_ENV`], unless it starts as a name muster gives (a
+    /// pane's, a session's or a random one's), which is then ignored.
+    /// Unlike a pane's, it is never taken from an
     /// environment the agent merely inherited.
     #[must_use]
     pub fn declared(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
         flag.and_then(slug)
-            .filter(|name| !Self::is_pane_name(name))
+            .filter(|name| !Self::is_reserved(name))
             .or_else(|| {
                 env(MUSTER_AGENT_ENV)
                     .as_deref()
                     .and_then(slug)
-                    .filter(|name| !Self::is_pane_name(name))
+                    .filter(|name| !Self::is_reserved(name))
             })
             .map(Self)
     }
 
-    /// Whether `name` is in the namespace of herdr panes' names, which only
-    /// a pane gives: a declared name there would deny the pane's own agent
-    /// its name.
-    fn is_pane_name(name: &str) -> bool {
-        name.starts_with(HERDR_PANE_PREFIX)
+    /// Whether `name` is in a namespace muster gives names from: a herdr
+    /// pane's, a session's or a random one's. A declared name there could
+    /// deny the agent muster would give it, or merge two agents.
+    fn is_reserved(name: &str) -> bool {
+        [HERDR_PANE_PREFIX, AGENT_SESSION_PREFIX, SESSION_PREFIX]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
     }
 
     /// `herdr-pane-<HERDR_PANE_ID>`, as `env` names the pane. The variable
@@ -403,6 +406,11 @@ mod tests {
         assert_eq!(AgentId::declared(None, &both).unwrap().as_ref(), "designer");
         assert_eq!(AgentId::of_pane(&herdr).unwrap().as_ref(), "herdr-pane-3");
         assert_eq!(AgentId::declared(Some("herdr-pane-3"), &env_of(&[])), None);
+        assert_eq!(
+            AgentId::declared(Some("agent-reviewer"), &env_of(&[])),
+            None
+        );
+        assert_eq!(AgentId::declared(Some("session-lead"), &env_of(&[])), None);
         assert_eq!(
             AgentId::declared(None, &env_of(&[(MUSTER_AGENT_ENV, "herdr-pane-9")])),
             None

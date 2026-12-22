@@ -11,7 +11,7 @@ use super::{
 
 /// How long the one herdr call of a hook may take: a local socket answers
 /// at once, and a hook's watchdog ends it at three seconds.
-pub const OCCUPANT_CALL_TIMEOUT: Duration = Duration::from_millis(500);
+pub const OCCUPANT_CALL_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// A [`PaneOccupant`] that asks the herdr server a pane belongs to which
 /// agent session runs in it.
@@ -110,6 +110,20 @@ mod tests {
             PaneOccupancy::Session(AgentSessionId::try_new(SESSION).unwrap())
         );
         assert_eq!(herdr.socket("get"), SERVER);
+    }
+
+    /// A session herdr gives as anything but an id cannot be told from the
+    /// session an agent hands its hooks, so it is unreported, not another
+    /// agent's.
+    #[test]
+    fn a_session_that_is_no_id_is_unreported() {
+        let herdr = FakeHerdr::new();
+        herdr.answer(
+            "get",
+            &described(r#","agent_session":{"kind":"path","value":"/tmp/x"}"#),
+        );
+
+        assert_eq!(asked(&herdr), PaneOccupancy::Unreported);
     }
 
     /// A pane whose agent reported no session is unreported, so its name

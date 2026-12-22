@@ -96,7 +96,7 @@ use super::{
             memory_file::{CLAUDE_CONFIG_DIR_ENV, claude_dir},
         },
         hook_agent::{HookAgent, SESSION_MARKER_WAIT},
-        hook_run::{hook_input, print_reply},
+        hook_run::{HOOK_DEADLINE, hook_input, print_reply},
         inbox::inbox_answer::InboxAnswer,
         mcp_command::McpCommand,
         mcp_launch::McpLaunch,
@@ -1727,6 +1727,13 @@ fn pass_through(outcome: Result<Option<i32>, CliError>) {
 /// What the context's deadline keeps beyond its waits, in milliseconds: the
 /// marker's lock wait, a poll's overshoot and reading the state.
 const CONTEXT_HEADROOM_MS: u128 = 1000;
+
+/// A hook's wait for its agent's marker, the one herdr call that names the
+/// agent, and their headroom fit the hook's deadline.
+const _: () = assert!(
+    SESSION_MARKER_WAIT.as_millis() + OCCUPANT_CALL_TIMEOUT.as_millis() + CONTEXT_HEADROOM_MS
+        <= HOOK_DEADLINE.as_millis()
+);
 
 /// The context's waits for its input and its agent's marker, the one herdr
 /// call that names the agent, and their headroom fit its deadline, so the

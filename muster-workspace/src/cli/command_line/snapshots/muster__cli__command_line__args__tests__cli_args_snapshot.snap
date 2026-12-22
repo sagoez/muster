@@ -41,7 +41,7 @@ Agents and coordination:
   lock          List agents' locks, or release one
   message       List the messages agents sent each other, or send one
   ledger        Show what agents recorded about their work
-  worktrees     List the project's git worktrees and whether each can be removed
+  worktrees     List git worktrees and whether each can be removed
   coordination  Export or restore the shared coordination state
   notices       Show agents' stack edits and recent failures
 
@@ -860,13 +860,13 @@ Options:
 
 
 $ muster worktrees -h
-List the project's git worktrees and whether each can be removed
+List git worktrees and whether each can be removed
 
 Usage: muster worktrees [OPTIONS]
 
 Options:
-  -p, --project <PROJECT>  The project to act on, by name or folder
       --json               Print the result as JSON
+  -p, --project <PROJECT>  The project to act on, by name or folder
   -h, --help               Print help (see more with '--help')
 
 

@@ -20,4 +20,10 @@ pub struct TodoClaimArg {
     #[builder(default)]
     #[getset(get_copy = "pub")]
     lease_s: Option<u64>,
+    /// What you will do and why, at most <ledger-detail-max-bytes> bytes; a
+    /// claim that takes the todo records it in the project's ledger as the
+    /// todo's intent.
+    #[builder(default)]
+    #[getset(get = "pub")]
+    intent: Option<String>,
 }

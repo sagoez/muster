@@ -1040,6 +1040,9 @@ A todo claim whose lease lapsed is named as lapsed, and every suggested
 partway. Nothing renews a claim or a lock for the agent: when one lapses
 the next call is refused with the call taking it again.
 
+`todo_claim` also takes `intent`, what the agent will do and why; a claim
+that takes the todo records it in the ledger as the todo's intent entry.
+
 A command line is split on `;`, `&`, `|`, newlines and parentheses outside
 quotes, comments are left out, nothing after an unquoted `<<` is read, and
 each command is read with shell words, past leading `NAME=value`

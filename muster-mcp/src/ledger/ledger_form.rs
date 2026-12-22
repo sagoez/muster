@@ -66,15 +66,15 @@ impl LedgerForm {
     /// The detail an agent typed as `detail`.
     ///
     /// # Errors
-    /// Returns the caller's mistake for a blank detail or one past
+    /// Returns the caller's mistake, naming `field`, for a blank detail or one past
     /// [`LEDGER_DETAIL_MAX_BYTES`].
-    pub(crate) fn parse_detail(detail: &str) -> Result<LedgerDetail, ToolError> {
+    pub(crate) fn parse_detail(field: ArgField, detail: &str) -> Result<LedgerDetail, ToolError> {
         LedgerDetail::try_new(detail).map_err(|error| {
             let found = match error {
                 LedgerDetailError::Blank => Self::Blank.to_string(),
                 LedgerDetailError::TooLong => Self::bytes(detail.trim().len()),
             };
-            invalid(ArgField::Detail, &Self::detail_form(), &found)
+            invalid(field, &Self::detail_form(), &found)
         })
     }
 

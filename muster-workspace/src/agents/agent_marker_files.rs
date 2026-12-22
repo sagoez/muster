@@ -232,6 +232,16 @@ impl AgentMarkers for AgentMarkerFiles {
     fn is_served(&self, agent: &AgentProcess) -> bool {
         self.read(agent).is_marked()
     }
+
+    /// Markers of agents no longer running are passed by, so a name its
+    /// last agent left behind never counts as held.
+    fn held_by_another(&self, agent: &AgentProcess, name: &AgentId) -> bool {
+        let ended = self.ended();
+        self.marked()
+            .into_iter()
+            .filter(|other| other != agent && !ended.contains(other))
+            .any(|other| self.read(&other).name() == Some(name))
+    }
 }
 
 /// Whether `pid` runs now: alive and not exited waiting to be reaped.
@@ -598,5 +608,29 @@ mod tests {
         assert!(is_owned_private_dir(files.folder.root()).unwrap());
         assert!(files.serve(&agent, None).is_err());
         assert!(!files.path(&agent).exists());
+    }
+
+    /// A name is held by another agent only while that agent runs: the
+    /// agent's own marker never counts, and a marker an ended agent left
+    /// behind frees its name.
+    #[test]
+    fn a_name_is_held_only_by_another_running_agent() {
+        let files = ScratchMarkers::new();
+        let me = this_agent(&files);
+        let mut sleeper = Sleeper::start();
+        let other = files.identify(sleeper.pid()).unwrap();
+        files.serve(&me, Some(&id("herdr-pane-3"))).unwrap();
+        files.serve(&other, Some(&id("herdr-pane-4"))).unwrap();
+
+        let own = files.held_by_another(&me, &id("herdr-pane-3"));
+        let taken = files.held_by_another(&me, &id("herdr-pane-4"));
+        let free = files.held_by_another(&me, &id("herdr-pane-5"));
+        sleeper.stop();
+        let after_it_ended = files.held_by_another(&me, &id("herdr-pane-4"));
+
+        assert!(!own);
+        assert!(taken);
+        assert!(!free);
+        assert!(!after_it_ended);
     }
 }

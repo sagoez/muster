@@ -71,10 +71,25 @@ impl AgentId {
     /// nothing names it, as a random id no other process can reproduce.
     #[must_use]
     pub fn named(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        Self::declared(flag, env).or_else(|| Self::of_pane(env))
+    }
+
+    /// The id the agent was told to use: `flag` (`--as`), else
+    /// [`MUSTER_AGENT_ENV`]. Unlike a pane's, it is never taken from an
+    /// environment the agent merely inherited.
+    #[must_use]
+    pub fn declared(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
         flag.and_then(slug)
             .or_else(|| env(MUSTER_AGENT_ENV).as_deref().and_then(slug))
-            .or_else(|| herdr_pane_id(env))
             .map(Self)
+    }
+
+    /// `herdr-pane-<HERDR_PANE_ID>`, as `env` names the pane. The variable
+    /// only shows where a process was started from, so an agent takes the
+    /// name only once herdr says the pane runs it.
+    #[must_use]
+    pub fn of_pane(env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        herdr_pane_id(env).map(Self)
     }
 
     /// The id an agent's hooks derive from `session`, the session id the
@@ -352,5 +367,18 @@ mod tests {
             .with_client(Some("codex"));
         assert_eq!(id.author(), Author::agent("codex@lead"));
         assert!(!id.author().is_human());
+    }
+
+    /// A declared name never comes from the pane, which only shows where an
+    /// agent was started from; the pane's name is its own accessor.
+    #[test]
+    fn a_declared_name_is_never_the_pane_s() {
+        let herdr = env_of(&[(HERDR_PANE_ENV, "3")]);
+        let both = env_of(&[(MUSTER_AGENT_ENV, "designer"), (HERDR_PANE_ENV, "3")]);
+
+        assert_eq!(AgentId::declared(None, &herdr), None);
+        assert_eq!(AgentId::declared(None, &both).unwrap().as_ref(), "designer");
+        assert_eq!(AgentId::of_pane(&herdr).unwrap().as_ref(), "herdr-pane-3");
+        assert_eq!(AgentId::of_pane(&env_of(&[])), None);
     }
 }

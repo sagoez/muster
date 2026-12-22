@@ -16,12 +16,12 @@ use muster_client::{OpenedState, RunningServiceNotifier, ServiceAccess, UserServ
 use muster_domain::{
     config::ConfigError,
     port::{
-        AgentMarkers, LocalState, MailFlags, MailWaker, Notifier, PortOccupants, SettingsReader,
-        ShellRegistry, StateChangeNotifier, TerminalWorkspace,
+        AgentMarkers, LocalState, MailFlags, MailWaker, Notifier, PaneOccupant, PortOccupants,
+        SettingsReader, ShellRegistry, StateChangeNotifier, TerminalWorkspace,
     },
     value::{Pid, ProjectRoot},
 };
-use muster_herdr::{HerdrMailWaker, HerdrWorkspace};
+use muster_herdr::{HerdrMailWaker, HerdrPaneOccupant, HerdrWorkspace};
 use muster_holder::{ExecHolderLauncher, pty::PortablePtyRunner, run_holder};
 use muster_mcp::{McpDeps, Scope, ServedAgent, connection_config, run_stdio};
 use muster_os::{
@@ -110,6 +110,10 @@ impl CliPorts for LocalPorts {
 
     fn agent_markers(&self) -> Arc<dyn AgentMarkers> {
         agent_markers()
+    }
+
+    fn pane_occupant(&self) -> Arc<dyn PaneOccupant> {
+        Arc::new(HerdrPaneOccupant::from_env(|name| env::var_os(name)))
     }
 
     fn mail_flags(&self) -> Arc<dyn MailFlags> {

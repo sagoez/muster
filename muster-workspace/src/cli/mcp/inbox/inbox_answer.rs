@@ -48,8 +48,10 @@ impl InboxAnswer<'_> {
             return None;
         }
         let markers = self.ports().agent_markers();
+        let occupant = self.ports().pane_occupant();
         let me = HookAgent::builder()
             .markers(markers.as_ref())
+            .occupant(occupant.as_ref())
             .env(self.env())
             .session(input.session())
             .hook(self.hook())
@@ -71,7 +73,11 @@ impl InboxAnswer<'_> {
             .flags(flags.as_ref())
             .build();
         if input.changes_the_conversation() {
-            let address = PaneAddress::from_env(self.env());
+            let address = PaneAddress::from_env(self.env()).filter(|address| {
+                input
+                    .session()
+                    .is_none_or(|session| occupant.occupancy(address).admits(session))
+            });
             let _ = room.start_session(&me, project.as_ref(), address.as_ref());
         }
         let delivery = room
@@ -105,7 +111,7 @@ mod tests {
 
     use muster_domain::{
         coordination::{AgentId, Author, HERDR_PANE_ENV, MailArrival, MessageBody, Outgoing},
-        terminal_workspace::HERDR_SOCKET_ENV,
+        terminal_workspace::{AgentSessionId, HERDR_SOCKET_ENV, PaneOccupancy},
     };
     use muster_store::test_support::fresh_store;
     use serde_json::{Value, json};
@@ -170,6 +176,30 @@ mod tests {
             .build();
         assert!(woken.address().is_some());
         assert_eq!(ports.waker().woken(), [woken]);
+    }
+
+    /// A session start in a pane that herdr says another session runs, as
+    /// an agent inside an app opened from the pane is, records no pane, so
+    /// mail sent after never prompts the pane's own agent.
+    #[test]
+    fn a_conversation_inherited_from_another_agent_s_pane_records_no_pane() {
+        let (store, _scratch) = fresh_store();
+        let other = AgentSessionId::try_new("019a7c2e-0000-0000-0000-000000000001").unwrap();
+        let ports = FakePorts::new(store).with_pane_running(PaneOccupancy::Session(other));
+        let started = json!({
+            "hook_event_name": "SessionStart", "source": "startup",
+            "session_id": "019a7c2e-5b1d-7f3a-9e4c-6b73f9b0d2a1", "cwd": "/"
+        });
+
+        assert_eq!(answer(&ports, &started), None);
+        send(&ports, "the api is up");
+
+        let woken = MailArrival::builder()
+            .recipient(agent())
+            .address(None)
+            .build();
+        assert_eq!(ports.waker().woken(), [woken]);
+        assert_eq!(ports.occupant().asked().len(), 1);
     }
 
     /// The reply to the hook input `input` run over `ports`, not yet shown.

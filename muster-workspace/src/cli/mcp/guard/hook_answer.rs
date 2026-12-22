@@ -54,8 +54,10 @@ impl HookAnswer<'_> {
             return None;
         }
         let markers = self.ports().agent_markers();
+        let occupant = self.ports().pane_occupant();
         let me = HookAgent::builder()
             .markers(markers.as_ref())
+            .occupant(occupant.as_ref())
             .env(self.env())
             .session(input.session())
             .hook(self.hook())

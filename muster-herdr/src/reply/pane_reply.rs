@@ -19,4 +19,13 @@ impl PaneReply {
     pub fn pane_id(&self) -> &str {
         self.result().pane().pane_id()
     }
+
+    /// The session of the agent in the pane, when herdr names one.
+    pub fn session(&self) -> Option<&str> {
+        self.result()
+            .pane()
+            .agent_session()
+            .as_ref()
+            .and_then(|session| session.value().as_deref())
+    }
 }

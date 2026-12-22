@@ -4,8 +4,8 @@ use muster_client::{OpenedState, ServiceAccess};
 use muster_domain::{
     config::ConfigError,
     port::{
-        AgentMarkers, LocalState, MailFlags, MailWaker, SettingsReader, ShellRegistry,
-        StateChangeNotifier, TerminalWorkspace,
+        AgentMarkers, LocalState, MailFlags, MailWaker, PaneOccupant, SettingsReader,
+        ShellRegistry, StateChangeNotifier, TerminalWorkspace,
     },
     value::{Pid, ProjectRoot},
 };
@@ -56,6 +56,10 @@ pub trait CliPorts: Sync {
     /// The markers of the agents MCP servers serve, through which an agent's
     /// hooks name it and its server writes as that name.
     fn agent_markers(&self) -> Arc<dyn AgentMarkers>;
+
+    /// What says which agent session runs in a terminal pane, so a hook
+    /// takes a pane's name only for the agent in it.
+    fn pane_occupant(&self) -> Arc<dyn PaneOccupant>;
 
     /// The flags telling an agent's hooks that mail waits for it.
     fn mail_flags(&self) -> Arc<dyn MailFlags>;

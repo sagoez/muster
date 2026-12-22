@@ -2,6 +2,7 @@
 //! the three whole answers, a pane's agent status and the codes of a pane
 //! gone leave this module; the rest are their parts.
 
+mod agent_session_info;
 mod agent_status;
 mod error_body;
 mod error_reply;

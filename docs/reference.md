@@ -859,13 +859,25 @@ the client's name (`claude-code@agent-6b73f9b0d2a1`). The name is the first of:
 
 1. `--as NAME`;
 2. `MUSTER_AGENT`;
-3. `herdr-pane-<HERDR_PANE_ID>`;
+3. `herdr-pane-<HERDR_PANE_ID>`, only when herdr says the pane runs this
+   agent's session: the first hook of a session asks `herdr pane get` which
+   session the pane holds, since `HERDR_PANE_ID` only shows where an
+   agent was started from, and an app opened from a pane, an agent started
+   from another agent's pane and every process under them inherit it. A
+   pane herdr reports no session for, or cannot be asked about, keeps its
+   name; another session in the pane, or another live agent already
+   holding the name, sends the agent to the next name. An agent with no
+   hooks, so nothing to tell it from the pane's own, keeps the pane's
+   name, as does a server with no marker to follow;
 4. `agent-<the last 12 letters and digits of the session id>`, lowercased,
    which the agent hands its hooks; a session id with fewer than 12 names
    nothing;
 5. a random session id, when no hook has named the agent by the server's
    first call. The marker then takes it, so the server's writes stay the
    agent's and its hooks see the same name.
+
+An agent that did not take its pane's name records no pane address either,
+so a wake prompt is never typed into the pane's own agent.
 
 The MCP server knows no session id, so it and the hooks meet in a marker
 file, `agents/<pid>-<start>.agent` in the runtime folder the service

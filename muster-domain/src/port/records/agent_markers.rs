@@ -38,4 +38,8 @@ pub trait AgentMarkers: Send + Sync {
     /// name. One that does not read counts as none, so a hook falls back to
     /// the name its environment gives.
     fn is_served(&self, agent: &AgentProcess) -> bool;
+
+    /// Whether another running agent's marker already holds `name`, so a
+    /// name taken from the environment never merges two agents.
+    fn held_by_another(&self, agent: &AgentProcess, name: &AgentId) -> bool;
 }

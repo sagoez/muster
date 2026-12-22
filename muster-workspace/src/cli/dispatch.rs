@@ -1772,9 +1772,11 @@ fn print_session_context(invocation: &Invocation<'_>) {
 fn session_agent(invocation: &Invocation<'_>) -> Option<AgentId> {
     let input = SessionStartInput::from_stdin(SESSION_INPUT_WAIT);
     let markers = invocation.ports().agent_markers();
+    let occupant = invocation.ports().pane_occupant();
     let hook = Pid::try_new(own_pid()).ok()?;
     HookAgent::builder()
         .markers(markers.as_ref())
+        .occupant(occupant.as_ref())
         .env(&|key| env::var(key).ok())
         .session(input.as_ref().and_then(SessionStartInput::session))
         .hook(hook)

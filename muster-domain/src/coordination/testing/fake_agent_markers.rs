@@ -17,6 +17,8 @@ use crate::{
 const AGENT_PID: u32 = 4242;
 /// Its start token.
 const AGENT_START: u64 = 7;
+/// The pid of a second agent a fake marks.
+const OTHER_AGENT_PID: u32 = 4343;
 /// Why a refused write failed.
 const REFUSAL: &str = "the markers lock is held";
 
@@ -80,6 +82,16 @@ impl FakeAgentMarkers {
         self.checks.load(Ordering::SeqCst)
     }
 
+    /// Marks another agent, as a second one running beside the first,
+    /// holding `name`.
+    pub fn mark_another(&self, name: &AgentId) {
+        let other = AgentProcess::builder()
+            .pid(Pid::try_new(OTHER_AGENT_PID).unwrap())
+            .start(StartToken::try_new(AGENT_START).unwrap())
+            .build();
+        self.markers().insert(other, Some(name.clone()));
+    }
+
     /// The markers, poison or not.
     fn markers(&self) -> MutexGuard<'_, HashMap<AgentProcess, Option<AgentId>>> {
         lock(&self.markers)
@@ -137,5 +149,11 @@ impl AgentMarkers for FakeAgentMarkers {
     fn is_served(&self, agent: &AgentProcess) -> bool {
         self.checks.fetch_add(1, Ordering::SeqCst);
         self.markers().contains_key(agent)
+    }
+
+    fn held_by_another(&self, agent: &AgentProcess, name: &AgentId) -> bool {
+        self.markers()
+            .iter()
+            .any(|(other, held)| other != agent && held.as_ref() == Some(name))
     }
 }

@@ -6,7 +6,8 @@ use std::{
 use getset::CopyGetters;
 use muster_domain::{
     coordination::{AgentId, AgentProcess},
-    port::AgentMarkers,
+    port::{AgentMarkers, PaneOccupant},
+    terminal_workspace::PaneAddress,
     value::Pid,
 };
 use typed_builder::TypedBuilder;
@@ -19,10 +20,13 @@ const MARKER_POLL: Duration = Duration::from_millis(50);
 pub const SESSION_MARKER_WAIT: Duration = Duration::from_secs(1);
 
 /// Who one run of an agent's hook works for. The agent is the nearest
-/// ancestor of the hook that an MCP server marked; the hook names it from
-/// the session id the agent handed it while it has no name yet, and reads
-/// back the name the server writes as. Without a marked agent it is
-/// the name the environment gives, as the server finds it, or none.
+/// ancestor of the hook that an MCP server marked; the hook names it while
+/// it has no name yet, and reads back the name the server writes as. The
+/// name is herdr's pane the agent runs in when herdr says the pane runs
+/// this session and no other live agent holds the name, else one derived
+/// from the session id the agent handed the hook, as a pane variable alone
+/// only shows where the agent was started from. Without a marked agent it
+/// is the name the environment gives, as the server finds it, or none.
 #[derive(CopyGetters, TypedBuilder)]
 #[getset(get_copy = "pub")]
 pub struct HookAgent<'a> {
@@ -32,6 +36,9 @@ pub struct HookAgent<'a> {
     env: &'a dyn Fn(&str) -> Option<String>,
     /// The session id the agent handed the hook, if any.
     session: Option<&'a str>,
+    /// Which session runs in a herdr pane, to tell an agent in the pane
+    /// from one that only inherited its environment.
+    occupant: &'a dyn PaneOccupant,
     /// The hook's own process.
     hook: Pid,
     /// How long to wait for a marker to appear: a session start may run
@@ -58,13 +65,33 @@ impl HookAgent<'_> {
         self.marked().and_then(|agent| self.marked_name(&agent))
     }
 
-    /// The name of `agent`, which a server marked, naming it from the
-    /// session first when it has none yet.
+    /// The name of `agent`, which a server marked, giving it its first name
+    /// when it has none yet.
     fn marked_name(&self, agent: &AgentProcess) -> Option<AgentId> {
-        if let Some(name) = self.session.and_then(AgentId::of_session) {
+        if self.markers.name(agent).is_none()
+            && let Some(name) = self.first_name(agent)
+        {
             let _ = self.markers.name_session(agent, &name);
         }
         self.markers.name(agent)
+    }
+
+    /// The first name of `agent`, from the session the hook was handed: the
+    /// pane's when the pane is the agent's, else the session's own.
+    fn first_name(&self, agent: &AgentProcess) -> Option<AgentId> {
+        let session = self.session?;
+        self.pane_name(agent, session)
+            .or_else(|| AgentId::of_session(session))
+    }
+
+    /// The pane's name, when herdr says the pane runs `session`, or names
+    /// none, and no other live agent already has the name.
+    fn pane_name(&self, agent: &AgentProcess, session: &str) -> Option<AgentId> {
+        let address = PaneAddress::from_env(self.env)?;
+        let pane = AgentId::of_pane(self.env)?;
+        (self.occupant.occupancy(&address).admits(session)
+            && !self.markers.held_by_another(agent, &pane))
+        .then_some(pane)
     }
 
     /// The agent above the hook a server marked, looked for until the wait
@@ -90,9 +117,12 @@ impl HookAgent<'_> {
 mod tests {
     use std::process;
 
-    use muster_domain::coordination::{
-        HERDR_PANE_ENV,
-        testing::{FakeAgentMarkers, no_env},
+    use muster_domain::{
+        coordination::{
+            HERDR_PANE_ENV,
+            testing::{FakeAgentMarkers, FakePaneOccupant, no_env},
+        },
+        terminal_workspace::{AgentSessionId, HERDR_SOCKET_ENV, PaneOccupancy},
     };
 
     use super::*;
@@ -112,20 +142,44 @@ mod tests {
     /// Another session id, as a `/clear` hands it.
     const OTHER_SESSION: &str = "019a7c2e-5b1d-7f3a-9e4c-000000000001";
 
-    /// An environment naming herdr's pane 3.
+    /// An environment naming herdr's pane 3 and its server.
     fn in_herdr(key: &str) -> Option<String> {
-        (key == HERDR_PANE_ENV).then(|| "3".to_owned())
+        match key {
+            HERDR_PANE_ENV => Some("3".to_owned()),
+            HERDR_SOCKET_ENV => Some("/run/herdr.sock".to_owned()),
+            _ => None,
+        }
     }
 
-    /// The agent `markers` find, as a hook handed `session` in `env` finds it.
+    /// An occupant answering that `session` runs in every pane.
+    fn running(session: &str) -> FakePaneOccupant {
+        FakePaneOccupant::running(PaneOccupancy::Session(
+            AgentSessionId::try_new(session).unwrap(),
+        ))
+    }
+
+    /// The agent `markers` find, as a hook handed `session` in `env` finds
+    /// it, with herdr naming no session in any pane.
     fn resolved(
         markers: &FakeAgentMarkers,
+        env: &dyn Fn(&str) -> Option<String>,
+        session: Option<&str>,
+    ) -> Option<String> {
+        resolved_with(markers, &FakePaneOccupant::default(), env, session)
+    }
+
+    /// The agent `markers` find, as a hook handed `session` in `env` finds
+    /// it, with `occupant` saying what runs in a pane.
+    fn resolved_with(
+        markers: &FakeAgentMarkers,
+        occupant: &FakePaneOccupant,
         env: &dyn Fn(&str) -> Option<String>,
         session: Option<&str>,
     ) -> Option<String> {
         HookAgent::builder()
             .markers(markers)
             .env(env)
+            .occupant(occupant)
             .session(session)
             .hook(Pid::try_new(process::id()).unwrap())
             .wait(Duration::ZERO)
@@ -141,6 +195,7 @@ mod tests {
     #[test]
     fn a_session_start_waits_for_its_server() {
         let markers = FakeAgentMarkers::above_agent();
+        let occupant = FakePaneOccupant::default();
         markers.hide_agent_for(HIDDEN_LOOKUPS);
 
         let name = thread::scope(|scope| {
@@ -152,6 +207,7 @@ mod tests {
             });
             HookAgent::builder()
                 .markers(&markers)
+                .occupant(&occupant)
                 .env(&no_env)
                 .session(Some(SESSION))
                 .hook(Pid::try_new(process::id()).unwrap())
@@ -216,8 +272,10 @@ mod tests {
     #[test]
     fn a_told_name_comes_only_from_a_marker() {
         let markers = FakeAgentMarkers::above_agent();
+        let occupant = FakePaneOccupant::default();
         let unmarked = HookAgent::builder()
             .markers(&markers)
+            .occupant(&occupant)
             .env(&in_herdr)
             .session(Some(SESSION))
             .hook(Pid::try_new(process::id()).unwrap())
@@ -228,7 +286,7 @@ mod tests {
         markers.serve(&FakeAgentMarkers::agent(), None).unwrap();
         assert_eq!(
             unmarked.resolve_marked().map(|id| id.to_string()),
-            AgentId::of_session(SESSION).map(|id| id.to_string())
+            Some("herdr-pane-3".to_owned())
         );
     }
 
@@ -240,5 +298,63 @@ mod tests {
         markers.serve(&FakeAgentMarkers::agent(), None).unwrap();
 
         assert_eq!(resolved(&markers, &in_herdr, None), None);
+    }
+
+    /// An agent herdr says runs in the pane it was started from takes the
+    /// pane's name, and herdr is asked once, for the pane's own server.
+    #[test]
+    fn the_pane_s_own_agent_takes_the_pane_s_name() {
+        let markers = FakeAgentMarkers::above_agent();
+        markers.serve(&FakeAgentMarkers::agent(), None).unwrap();
+        let occupant = running(SESSION);
+
+        let first = resolved_with(&markers, &occupant, &in_herdr, Some(SESSION));
+        let later = resolved_with(&markers, &occupant, &in_herdr, Some(SESSION));
+
+        assert_eq!(first.as_deref(), Some("herdr-pane-3"));
+        assert_eq!(later.as_deref(), Some("herdr-pane-3"));
+        assert_eq!(occupant.asked().len(), 1);
+    }
+
+    /// An agent that only inherited a pane's environment, as one inside an
+    /// app opened from the pane, is named from its own session, never the
+    /// pane's.
+    #[test]
+    fn an_agent_that_only_inherited_the_pane_takes_its_session_name() {
+        let markers = FakeAgentMarkers::above_agent();
+        markers.serve(&FakeAgentMarkers::agent(), None).unwrap();
+        let occupant = running(OTHER_SESSION);
+
+        let name = resolved_with(&markers, &occupant, &in_herdr, Some(SESSION));
+
+        assert_eq!(name.as_deref(), Some(SESSION_NAME));
+    }
+
+    /// A pane name another live agent already holds is not taken twice, so
+    /// two agents never merge, whatever herdr says.
+    #[test]
+    fn a_pane_name_another_live_agent_holds_is_not_taken_again() {
+        let markers = FakeAgentMarkers::above_agent();
+        markers.serve(&FakeAgentMarkers::agent(), None).unwrap();
+        markers.mark_another(&AgentId::parse("herdr-pane-3").unwrap());
+
+        let name = resolved(&markers, &in_herdr, Some(SESSION));
+
+        assert_eq!(name.as_deref(), Some(SESSION_NAME));
+    }
+
+    /// A pane herdr cannot be asked about, or whose agent reports no
+    /// session, keeps its name: only another session there turns it away.
+    #[test]
+    fn a_pane_herdr_cannot_vouch_against_keeps_its_name() {
+        for occupancy in [PaneOccupancy::Unreported, PaneOccupancy::Unreachable] {
+            let markers = FakeAgentMarkers::above_agent();
+            markers.serve(&FakeAgentMarkers::agent(), None).unwrap();
+            let occupant = FakePaneOccupant::running(occupancy);
+
+            let name = resolved_with(&markers, &occupant, &in_herdr, Some(SESSION));
+
+            assert_eq!(name.as_deref(), Some("herdr-pane-3"));
+        }
     }
 }

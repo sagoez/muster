@@ -6191,10 +6191,9 @@ fn holder_sockets_live_in_tmp_and_a_deep_state_dir_serves() {
     let deep = scratch.path().join("d".repeat(DEEP_STATE_DIR_CHARS));
     fs::create_dir_all(&deep).unwrap();
     let in_deep = |args: &[&str]| {
-        let mut all = vec!["-p", shop.to_str().unwrap()];
-        all.extend_from_slice(args);
         scratch
-            .command(&all)
+            .command(args)
+            .current_dir(&shop)
             .env("XDG_STATE_HOME", &deep)
             .output()
             .unwrap()

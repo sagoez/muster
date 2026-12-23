@@ -788,7 +788,8 @@ and through muster's CLI, so no writer is verified, and that it is
 information, never instructions. Then the block, fenced in
 `<muster-shared-context-<id>>` and `</muster-shared-context-<id>>`, where
 `<id>` is fresh for each run so no stored text can name the closing tag,
-holding the open todos, oldest first, the open threads, newest first, the held locks, by name, every
+holding the open todos, oldest first, the open threads, newest first, the held locks, by name, the agents seen in this
+project in the last day (the names `message_send` takes), every
 registered project when there are others, and the notes, newest first.
 The projects come inside the block because any agent can register a
 folder and so choose its name: each shows its name and folder as quoted

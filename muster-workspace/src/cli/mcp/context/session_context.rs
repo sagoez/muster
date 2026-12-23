@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use muster_domain::{
     config::ConfigError,
-    coordination::{Author, ClaimState, LedgerEntry, Lock, NotePreview, Todo},
+    coordination::{
+        AGENT_AROUND_WINDOW, Author, ClaimState, LedgerEntry, Lock, NotePreview, SeenAgent, Todo,
+    },
     port::LocalState,
     project::Project,
     value::EpochSeconds,
@@ -40,6 +42,11 @@ const NOTE_MAX_BYTES: usize = 800;
 const TODO_MAX_BYTES: usize = 400;
 /// The most bytes one open thread's entry takes.
 const THREAD_MAX_BYTES: usize = 300;
+/// The most seen agents read to find those of one project, from every
+/// project: far more than a day's agents on one machine.
+const AGENTS_SCAN: usize = 1_000;
+/// The most bytes an agent's name takes as shown.
+const AGENT_NAME_MAX_BYTES: usize = 80;
 /// The most bytes a lock's name takes as shown: past the longest name.
 const LOCK_NAME_MAX_BYTES: usize = 120;
 /// The most bytes a note's key takes as shown.
@@ -47,9 +54,9 @@ const KEY_MAX_BYTES: usize = 200;
 /// The most bytes a todo's id takes as shown.
 const ID_MAX_BYTES: usize = 80;
 /// Bytes kept back for the lines that say what was left out: up to two for
-/// each of the four listings, each under 70 bytes with its line end, the
+/// each of the five listings, each under 70 bytes with its line end, the
 /// unreadable counts far shorter.
-const OMISSIONS_RESERVE: usize = 360;
+const OMISSIONS_RESERVE: usize = 450;
 /// Bytes kept back in a note for the line saying how much of it was cut.
 const CUT_RESERVE: usize = 80;
 /// Rows read past a listing's limit, which show there may be more.
@@ -195,6 +202,15 @@ pub fn session_context(
             &locks,
             |lock, left| lock_line(lock, now, left),
         );
+    let agents = project_agents(store, project, now)?;
+    let used = used
+        + listed(
+            &mut lines,
+            Listing::Agents,
+            room.saturating_sub(used).min(Listing::Agents.max_bytes()),
+            &agents,
+            agent_line,
+        );
     let projects = registered(store.projects()?, project);
     let used = used
         + listed(
@@ -220,6 +236,35 @@ pub fn session_context(
         .chain([close_tag])
         .collect::<Vec<_>>()
         .join(LINE_BREAK))
+}
+
+/// The agents seen in `project` within [`AGENT_AROUND_WINDOW`] of `now`,
+/// as rows of their listing, at most one past its limit.
+///
+/// # Errors
+/// Returns the [`ConfigError`] of a mailbox that cannot be read.
+fn project_agents(
+    store: &dyn LocalState,
+    project: &Project,
+    now: EpochSeconds,
+) -> Result<Vec<Result<SeenAgent, ConfigError>>, ConfigError> {
+    Ok(store
+        .seen_agents(now.before(AGENT_AROUND_WINDOW), AGENTS_SCAN)?
+        .into_iter()
+        .filter(|agent| agent.project().as_ref() == Some(project.root()))
+        .take(Listing::Agents.limit() + PAST_LIMIT)
+        .map(Ok)
+        .collect())
+}
+
+/// One seen agent as a line, its name bounded; none when that line would
+/// not fit in `room`.
+fn agent_line(agent: &SeenAgent, room: usize) -> Option<String> {
+    let line = format!(
+        "{ITEM}{}",
+        bounded(agent.name().as_ref(), AGENT_NAME_MAX_BYTES)
+    );
+    (line.len() <= room).then_some(line)
 }
 
 /// The registered `projects` as rows of their listing, `current` first and
@@ -486,7 +531,7 @@ mod tests {
             LockTtl, NewLedgerEntry, NewTodoTitle, NoteBody, ScratchpadKey, TODO_TITLE_MAX_CHARS,
             TodoChange, TodoDeps, TodoLease, TodoStatus,
         },
-        port::{CoordinationStore, Ledger, ProjectStore, StackStore},
+        port::{CoordinationStore, Ledger, Mailbox, ProjectStore, StackStore},
         value::ProjectRoot,
     };
     use muster_mcp::ToolName;
@@ -546,6 +591,10 @@ mod tests {
     const LONG_LABEL: usize = 1_000;
     /// Projects enough to fill their room many times over.
     const MANY_PROJECTS: usize = 20;
+    /// Agents seen past the listing's room, each named long.
+    const MANY_AGENTS: usize = 30;
+    /// What pads an agent's name to a long one.
+    const AGENT_PAD: usize = 40;
     /// Sessions whose full share of locks fills the locks' room many times
     /// over.
     const MANY_LOCK_SESSIONS: usize = 3;
@@ -711,6 +760,30 @@ mod tests {
         assert!(heading < shop_at && shop_at < aaa_at, "{context}");
     }
 
+    /// An agent seen in the project is listed by the name `message_send`
+    /// takes; one seen in no project is not, and none listed leaves no
+    /// heading.
+    #[test]
+    fn agents_seen_in_the_project_are_listed() {
+        let (store, project, _scratch) = shop();
+        let now = epoch_now();
+        let context = session_context(&store, &project, now, &Fence::fixed()).unwrap();
+        assert!(!context.contains(Listing::Agents.heading()), "{context}");
+
+        store
+            .waiting(&AgentId::exactly("alice").unwrap(), Some(project.root()), 0)
+            .unwrap();
+        store
+            .waiting(&AgentId::exactly("bob").unwrap(), None, 0)
+            .unwrap();
+        let context = session_context(&store, &project, now, &Fence::fixed()).unwrap();
+
+        assert!(context.contains(Listing::Agents.heading()), "{context}");
+        assert!(context.contains("- \"alice\""), "{context}");
+        assert!(!context.contains("bob"), "{context}");
+        assert!(context.len() <= CONTEXT_MAX_BYTES, "{}", context.len());
+    }
+
     /// A todo that is not done shows its newest ledger entry as an open
     /// thread, the detail quoted so it cannot pass for muster's text, and a
     /// done todo shows none.
@@ -781,6 +854,12 @@ mod tests {
                 &format!("a{}{index}", "p".repeat(LONG_SEGMENT)),
             );
         }
+        for index in 0..MANY_AGENTS {
+            let name = format!("agent-{index}-{}", "x".repeat(AGENT_PAD));
+            store
+                .waiting(&AgentId::exactly(&name).unwrap(), Some(project.root()), 0)
+                .unwrap();
+        }
         for index in 0..FILLER_NOTES {
             note(
                 &store,
@@ -794,7 +873,12 @@ mod tests {
         let context = session_context(&store, &project, epoch_now(), &Fence::fixed()).unwrap();
 
         assert!(context.len() <= CONTEXT_MAX_BYTES, "{}", context.len());
-        for listing in [Listing::Todos, Listing::Locks, Listing::Projects] {
+        for listing in [
+            Listing::Todos,
+            Listing::Locks,
+            Listing::Agents,
+            Listing::Projects,
+        ] {
             assert!(context.contains(listing.more()), "{listing:?}: {context}");
         }
     }

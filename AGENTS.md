@@ -201,7 +201,8 @@ What each part does:
   ended, which agent edits it raised and when each project's last shell
   left; through `Mailbox` and `MailWaker`, the `WakeRetrier` thread reads
   whether mail still waits, tries the wake of an agent that was mid-turn
-  again and logs the retry that ends the wait (`wake_log`, newest 500); through `ShellRegistry` it deletes the record and notes of each
+  again and logs the retry that ends the wait (`wake_log`, newest 500), and
+  on start resumes the retries that log shows unfinished; through `ShellRegistry` it deletes the record and notes of each
   shell that has ended. Shell occupancy lives in the loop (`Occupancy`, in
   `muster-domain/src/occupancy`); a `ShellSweeper` thread checks that
   reported shells are alive, deletes the files of the ended ones and posts

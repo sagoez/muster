@@ -24,6 +24,13 @@ pub trait Mailbox {
     /// Returns a [`ConfigError`] if the store cannot be read or written.
     fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError>;
 
+    /// Where `agent`'s session runs as last seen, none when it was never
+    /// seen or runs outside a terminal workspace pane.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read.
+    fn pane_of(&self, agent: &AgentId) -> Result<Option<PaneAddress>, ConfigError>;
+
     /// Records that a wake of `recipient`'s mail got as far as `reach` on
     /// its `attempt`, keeping only the newest of the records.
     ///

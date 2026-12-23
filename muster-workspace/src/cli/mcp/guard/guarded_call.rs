@@ -1,10 +1,6 @@
 use std::{
-    ffi::{OsStr, OsString},
-    os::unix::ffi::OsStringExt,
-    path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    ffi::OsStr,
+    path::{Path, PathBuf},
 };
 
 use getset::{CopyGetters, Getters};
@@ -14,27 +10,13 @@ use typed_builder::TypedBuilder;
 
 use crate::cli::mcp::guard::{
     call_scopes::CallScopes,
-    checkout_scope::{CheckoutScope, checkout_lock},
+    checkout_scope::CheckoutScope,
+    git_roots::GitRoots,
     hook::{hook_input::HookInput, hook_tool::HookTool},
-    memory_file::{claude_folder_name, holds_shared_fact, memory_folder, names_a_memory_folder},
-    shell::shell_scan::{GIT, GIT_DIR_FLAG},
+    memory::{claude_dir::ClaudeDir, memory_file::MemoryFile},
     todo_scope::TodoScope,
+    written_path::WrittenPath,
 };
-
-/// How long all the gits finding checkouts' roots may run together before
-/// the one still running is killed, inside the guard's own deadline.
-const GIT_DEADLINE: Duration = Duration::from_secs(2);
-/// How often a git is checked for having ended.
-const GIT_POLL: Duration = Duration::from_millis(10);
-/// The git command printing the working tree's root.
-const SHOW_TOPLEVEL: [&str; 2] = ["rev-parse", "--show-toplevel"];
-/// Variables that would point git at another repository than the folder's.
-const GIT_LOCATION_ENV: [&str; 2] = ["GIT_DIR", "GIT_WORK_TREE"];
-/// Variables keeping that git from taking locks or asking for anything.
-const GIT_QUIET_ENV: [(&str, &str); 2] =
-    [("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")];
-/// Ends git's output line.
-const LINE_END: u8 = b'\n';
 
 /// One tool call the guard judges against muster's database: what it
 /// touches, and the projects, todos and locks that bear on it. It only
@@ -71,12 +53,12 @@ impl GuardedCall<'_> {
     /// `claude_dir`: the project that memory folder is named for, else the
     /// session's. None when it leaves no such fact, or when neither is a
     /// registered project.
-    pub fn shared_fact_project(&self, claude_dir: &Path) -> Option<Project> {
+    pub fn shared_fact_project(&self, claude_dir: &ClaudeDir) -> Option<Project> {
         if !self.tool().writes_memory() {
             return None;
         }
         self.touched().iter().flatten().find_map(|path| {
-            let folder = memory_folder_of(path, claude_dir)?;
+            let folder = claude_dir.memory_folder(path)?;
             if !self.writes_shared_fact(path) {
                 return None;
             }
@@ -106,16 +88,14 @@ impl GuardedCall<'_> {
     fn writes_shared_fact(&self, path: &Path) -> bool {
         self.tool()
             .written(self.input().tool_input(), path)
-            .is_some_and(|text| holds_shared_fact(&text))
+            .is_some_and(|text| MemoryFile(&text).holds_shared_fact())
     }
 
     /// The registered project Claude Code keeps memory for under `folder`.
     fn project_named(&self, folder: &OsStr) -> Option<Project> {
-        self.store()
-            .projects()
-            .ok()?
-            .into_iter()
-            .find(|project| OsStr::new(&claude_folder_name(project.root().as_ref())) == folder)
+        self.store().projects().ok()?.into_iter().find(|project| {
+            OsStr::new(&ClaudeDir::project_folder(project.root().as_ref())) == folder
+        })
     }
 
     /// The projects holding a file an edit writes.
@@ -135,11 +115,11 @@ impl GuardedCall<'_> {
     /// project.
     fn shell_scopes(&self) -> (Vec<Project>, Vec<CheckoutScope>) {
         let session = self.session();
-        let deadline = Instant::now() + GIT_DEADLINE;
+        let git_roots = GitRoots::start();
         let mut roots: Vec<PathBuf> = Vec::new();
         let mut unresolved = false;
         for dir in self.touched() {
-            match dir.as_deref().and_then(|dir| repo_root(dir, deadline)) {
+            match dir.as_deref().and_then(|dir| git_roots.holding(dir)) {
                 Some(root) if !roots.contains(&root) => roots.push(root),
                 Some(_) => {},
                 None => unresolved = true,
@@ -178,7 +158,7 @@ impl GuardedCall<'_> {
     /// resolved first.
     fn containing(&self, path: &Path) -> Option<Project> {
         self.store()
-            .project_containing(&canonical(path))
+            .project_containing(&WrittenPath(path).canonical())
             .ok()
             .flatten()
     }
@@ -203,7 +183,7 @@ impl GuardedCall<'_> {
     /// when they cannot be read.
     fn checkout_scope(&self, root: PathBuf) -> Option<CheckoutScope> {
         let project = self.lock_project(&root)?;
-        let lock = checkout_lock(&root)?;
+        let lock = CheckoutScope::lock_of(&root)?;
         let locks = self.store().locks(project.root()).ok()?;
         let todos = self.open_todos(&project)?;
         Some(
@@ -230,87 +210,4 @@ impl GuardedCall<'_> {
                 .collect(),
         )
     }
-}
-
-/// The project folder `path` keeps Claude Code memory for under
-/// `claude_dir`: matched as named, else as both resolve, so a symlinked
-/// config or memory folder is matched either way. The disk is read only for
-/// a path through a folder named as a memory folder whose name alone does
-/// not match.
-fn memory_folder_of(path: &Path, claude_dir: &Path) -> Option<OsString> {
-    if !names_a_memory_folder(path) {
-        return None;
-    }
-    if let Some(folder) = memory_folder(path, claude_dir) {
-        return Some(folder.to_owned());
-    }
-    let resolved = lexical(&canonical(path));
-    memory_folder(&resolved, &canonical(claude_dir)).map(OsStr::to_owned)
-}
-
-/// `path` with each `..` taking back the folder before it, as a path that
-/// does not exist yet resolves: [`canonical`] leaves one past its deepest
-/// existing folder.
-fn lexical(path: &Path) -> PathBuf {
-    path.components().fold(PathBuf::new(), |mut read, part| {
-        if part == Component::ParentDir {
-            read.pop();
-        } else {
-            read.push(part);
-        }
-        read
-    })
-}
-
-/// `path` with its deepest existing folder resolved, so a file not written
-/// yet, or one reached through a symlink, is matched to its project.
-fn canonical(path: &Path) -> PathBuf {
-    path.ancestors()
-        .find_map(|ancestor| {
-            let resolved = ancestor.canonicalize().ok()?;
-            let rest = path.strip_prefix(ancestor).ok()?;
-            Some(resolved.join(rest))
-        })
-        .unwrap_or_else(|| path.to_path_buf())
-}
-
-/// The root of the git working tree holding `dir`, or none outside one,
-/// when git cannot run, or past `deadline`, when git is killed.
-fn repo_root(dir: &Path, deadline: Instant) -> Option<PathBuf> {
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let mut command = Command::new(GIT);
-    command
-        .arg(GIT_DIR_FLAG)
-        .arg(dir)
-        .args(SHOW_TOPLEVEL)
-        .envs(GIT_QUIET_ENV)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    for name in GIT_LOCATION_ENV {
-        command.env_remove(name);
-    }
-    let mut child = command.spawn().ok()?;
-    loop {
-        if child.try_wait().ok()?.is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(GIT_POLL);
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut root = output.stdout;
-    if root.last() == Some(&LINE_END) {
-        root.pop();
-    }
-    (!root.is_empty()).then(|| PathBuf::from(OsString::from_vec(root)))
 }

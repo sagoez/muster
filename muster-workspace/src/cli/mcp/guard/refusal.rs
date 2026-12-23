@@ -13,10 +13,11 @@ use muster_domain::{
     value::EpochSeconds,
 };
 use muster_mcp::ToolName;
+use typed_builder::TypedBuilder;
 
 use crate::cli::mcp::{
     guard::{
-        checkout_scope::CheckoutScope, memory_file::MemoryType, todo_scope::TodoScope,
+        checkout_scope::CheckoutScope, memory::memory_type::MemoryType, todo_scope::TodoScope,
         tool_call::ToolCall,
     },
     quoted::{PROJECT_NAME_MAX_BYTES, ROOT_MAX_BYTES, bounded, credit},
@@ -126,169 +127,181 @@ const NOTE_KEY_PLACEHOLDER: &str = "<a short kebab-case key>";
 /// Stands for a new note's body.
 const NOTE_BODY_PLACEHOLDER: &str = "<the fact, with why it holds>";
 
-/// The reason to refuse writing a fact about the work into Claude Code's
-/// memory, with the call writing it to a note of `project` instead.
-pub fn memory_refusal(project: &Project) -> String {
-    let write = ToolCall::of(ToolName::NoteWrite)
-        .arg(PROJECT_ARG, &root_of(project))
-        .arg(KEY_ARG, NOTE_KEY_PLACEHOLDER)
-        .arg(BODY_ARG, NOTE_BODY_PLACEHOLDER);
-    let kept = MemoryType::kept_names();
-    format!("{MEMORY_LEAD} {write}{FULL_STOP} {MEMORY_ELSEWHERE} {MEMORY_KEEPS} {kept}{FULL_STOP}")
-}
-
-/// The reason to refuse a call `me` makes at `now`, or none to let it run.
-/// It needs a todo `me` holds in progress in each of `todo_scopes`, and the
-/// lock of each of `checkouts`. Every missing piece is named with the call
-/// that supplies it; a lock another agent holds names that agent and the id
-/// of its in-progress todo, never anything it wrote.
-pub fn refusal(
-    me: &AgentId,
-    todo_scopes: &[TodoScope],
-    checkouts: &[CheckoutScope],
+/// The refusals of a call one agent makes, judged at one moment.
+#[derive(Clone, Copy, Debug, TypedBuilder)]
+pub struct Refusal<'a> {
+    /// The agent calling.
+    me: &'a AgentId,
+    /// The moment its claims and locks are read at.
     now: EpochSeconds,
-) -> Option<String> {
-    let mut fixes: Vec<String> = todo_scopes
-        .iter()
-        .filter_map(|scope| todo_fix(me, scope, now))
-        .collect();
-    if !fixes.is_empty() {
-        let id = bounded(me.as_ref(), ID_MAX_BYTES);
-        let command = Mark::Code.around(format!("{APP_NAME} {MCP_SUBCOMMAND}"));
-        let namers = ValueList::of_values([AS_FLAG, MUSTER_AGENT_ENV])
-            .marked(Mark::Code)
-            .written(ListForm::Either);
-        fixes.push(format!(
-            "{OTHER_ID_LEAD} {id} {OTHER_ID_CAUSE} {namers} {OTHER_ID_TAIL} {command} \
-             {OTHER_ID_RESTART}"
-        ));
-    }
-    fixes.extend(
-        checkouts
-            .iter()
-            .filter_map(|checkout| checkout_fix(me, checkout, now)),
-    );
-    if fixes.is_empty() {
-        return None;
-    }
-    Some(
-        [DENY_LEAD.to_owned()]
-            .into_iter()
-            .chain(fixes)
-            .chain([DENY_TAIL.to_owned()])
-            .collect::<Vec<_>>()
-            .join(SENTENCE_BREAK),
-    )
 }
 
-/// How `me` gets a todo in progress in `scope`'s project at `now`: claim
-/// again one whose claim lapsed, or claim or add one; none when it holds
-/// one.
-fn todo_fix(me: &AgentId, scope: &TodoScope, now: EpochSeconds) -> Option<String> {
-    let project = scope.project();
-    if held_todo(scope.todos(), now, |owner| me.is(owner)).is_some() {
-        return None;
+impl Refusal<'_> {
+    /// The reason to refuse writing a fact about the work into Claude Code's
+    /// memory, with the call writing it to a note of `project` instead.
+    pub fn for_memory(project: &Project) -> String {
+        let write = ToolCall::of(ToolName::NoteWrite)
+            .arg(PROJECT_ARG, &Self::root_of(project))
+            .arg(KEY_ARG, NOTE_KEY_PLACEHOLDER)
+            .arg(BODY_ARG, NOTE_BODY_PLACEHOLDER);
+        let kept = MemoryType::kept_names();
+        format!(
+            "{MEMORY_LEAD} {write}{FULL_STOP} {MEMORY_ELSEWHERE} {MEMORY_KEEPS} {kept}{FULL_STOP}"
+        )
     }
-    let root = root_of(project);
-    let name = bounded(project.name().as_ref(), PROJECT_NAME_MAX_BYTES);
-    let lease = TODO_LEASE_MAX.as_secs().to_string();
-    let lapsed = scope
-        .todos()
-        .iter()
-        .find(|todo| matches!(todo.claim_state(now), ClaimState::Stale { owner } if me.is(owner)));
-    if let Some(todo) = lapsed {
-        let id = bounded(todo.id().as_ref(), ID_MAX_BYTES);
+
+    /// The reason to refuse the call, or none to let it run. It needs a todo
+    /// the agent holds in progress in each of `todo_scopes`, and the lock of
+    /// each of `checkouts`. Every missing piece is named with the call that
+    /// supplies it; a lock another agent holds names that agent and the id
+    /// of its in-progress todo, never anything it wrote.
+    pub fn of(&self, todo_scopes: &[TodoScope], checkouts: &[CheckoutScope]) -> Option<String> {
+        let mut fixes: Vec<String> = todo_scopes
+            .iter()
+            .filter_map(|scope| self.todo_fix(scope))
+            .collect();
+        if !fixes.is_empty() {
+            let id = bounded(self.me.as_ref(), ID_MAX_BYTES);
+            let command = Mark::Code.around(format!("{APP_NAME} {MCP_SUBCOMMAND}"));
+            let namers = ValueList::of_values([AS_FLAG, MUSTER_AGENT_ENV])
+                .marked(Mark::Code)
+                .written(ListForm::Either);
+            fixes.push(format!(
+                "{OTHER_ID_LEAD} {id} {OTHER_ID_CAUSE} {namers} {OTHER_ID_TAIL} {command} \
+                 {OTHER_ID_RESTART}"
+            ));
+        }
+        fixes.extend(
+            checkouts
+                .iter()
+                .filter_map(|checkout| self.checkout_fix(checkout)),
+        );
+        if fixes.is_empty() {
+            return None;
+        }
+        Some(
+            [DENY_LEAD.to_owned()]
+                .into_iter()
+                .chain(fixes)
+                .chain([DENY_TAIL.to_owned()])
+                .collect::<Vec<_>>()
+                .join(SENTENCE_BREAK),
+        )
+    }
+
+    /// How the agent gets a todo in progress in `scope`'s project: claim
+    /// again one whose claim lapsed, or claim or add one; none when it holds
+    /// one.
+    fn todo_fix(&self, scope: &TodoScope) -> Option<String> {
+        let project = scope.project();
+        if self
+            .held_todo(scope.todos(), |owner| self.me.is(owner))
+            .is_some()
+        {
+            return None;
+        }
+        let root = Self::root_of(project);
+        let name = bounded(project.name().as_ref(), PROJECT_NAME_MAX_BYTES);
+        let lease = TODO_LEASE_MAX.as_secs().to_string();
+        let lapsed = scope
+            .todos()
+            .iter()
+            .find(|todo| matches!(todo.claim_state(self.now), ClaimState::Stale { owner } if self.me.is(owner)));
+        if let Some(todo) = lapsed {
+            let id = bounded(todo.id().as_ref(), ID_MAX_BYTES);
+            let claim = ToolCall::of(ToolName::TodoClaim)
+                .arg(PROJECT_ARG, &root)
+                .arg(ID_ARG, &id)
+                .arg(LEASE_ARG, &lease);
+            return Some(format!(
+                "{LAPSED_LEAD} {id} {IN_PROJECT} {name} {LAPSED_TAIL} {claim}{FULL_STOP}"
+            ));
+        }
         let claim = ToolCall::of(ToolName::TodoClaim)
             .arg(PROJECT_ARG, &root)
-            .arg(ID_ARG, &id)
+            .arg(ID_ARG, LISTED_ID)
             .arg(LEASE_ARG, &lease);
-        return Some(format!(
-            "{LAPSED_LEAD} {id} {IN_PROJECT} {name} {LAPSED_TAIL} {claim}{FULL_STOP}"
-        ));
+        let add = ToolCall::of(ToolName::TodoAdd)
+            .arg(PROJECT_ARG, &root)
+            .arg(TITLE_ARG, NEW_TITLE);
+        let claim_added = ToolCall::of(ToolName::TodoClaim)
+            .arg(PROJECT_ARG, &root)
+            .arg(ID_ARG, ADDED_ID)
+            .arg(LEASE_ARG, &lease);
+        Some(format!(
+            "{NO_TODO} {name}. {CLAIM_THE_ONE} {claim}. {OR_ADD} {add}{THEN} {claim_added}{FULL_STOP}"
+        ))
     }
-    let claim = ToolCall::of(ToolName::TodoClaim)
-        .arg(PROJECT_ARG, &root)
-        .arg(ID_ARG, LISTED_ID)
-        .arg(LEASE_ARG, &lease);
-    let add = ToolCall::of(ToolName::TodoAdd)
-        .arg(PROJECT_ARG, &root)
-        .arg(TITLE_ARG, NEW_TITLE);
-    let claim_added = ToolCall::of(ToolName::TodoClaim)
-        .arg(PROJECT_ARG, &root)
-        .arg(ID_ARG, ADDED_ID)
-        .arg(LEASE_ARG, &lease);
-    Some(format!(
-        "{NO_TODO} {name}. {CLAIM_THE_ONE} {claim}. {OR_ADD} {add}{THEN} {claim_added}{FULL_STOP}"
-    ))
-}
 
-/// What keeps `me` out of `checkout` at `now`: its free lock, with the call
-/// taking it, or the agent holding it; none when `me` holds it.
-fn checkout_fix(me: &AgentId, checkout: &CheckoutScope, now: EpochSeconds) -> Option<String> {
-    let folder = bounded(&checkout.root().display().to_string(), ROOT_MAX_BYTES);
-    match checkout
-        .locks()
-        .iter()
-        .find(|lock| lock.name() == checkout.lock())
-    {
-        Some(lock) if me.is(lock.owner()) => None,
-        Some(lock) => Some(held_by(checkout, lock, &folder, now)),
-        None => {
-            let note = bounded(&checkout.root().display().to_string(), LOCK_NOTE_MAX_CHARS);
-            let acquire = ToolCall::of(ToolName::LockAcquire)
-                .arg(PROJECT_ARG, &root_of(checkout.project()))
-                .arg(NAME_ARG, &bounded(checkout.lock().as_ref(), ROOT_MAX_BYTES))
-                .arg(NOTE_ARG, &note)
-                .arg(TTL_ARG, &LOCK_TTL_MAX.as_secs().to_string());
-            Some(format!(
-                "{THE_CHECKOUT} {folder} {NEEDS_LOCK} {acquire}{FULL_STOP} {RELEASE_LATER}"
-            ))
-        },
+    /// What keeps the agent out of `checkout`: its free lock, with the call
+    /// taking it, or the agent holding it; none when the agent holds it itself.
+    fn checkout_fix(&self, checkout: &CheckoutScope) -> Option<String> {
+        let folder = bounded(&checkout.root().display().to_string(), ROOT_MAX_BYTES);
+        match checkout
+            .locks()
+            .iter()
+            .find(|lock| lock.name() == checkout.lock())
+        {
+            Some(lock) if self.me.is(lock.owner()) => None,
+            Some(lock) => Some(self.held_by(checkout, lock, &folder)),
+            None => {
+                let note = bounded(&checkout.root().display().to_string(), LOCK_NOTE_MAX_CHARS);
+                let acquire = ToolCall::of(ToolName::LockAcquire)
+                    .arg(PROJECT_ARG, &Self::root_of(checkout.project()))
+                    .arg(NAME_ARG, &bounded(checkout.lock().as_ref(), ROOT_MAX_BYTES))
+                    .arg(NOTE_ARG, &note)
+                    .arg(TTL_ARG, &LOCK_TTL_MAX.as_secs().to_string());
+                Some(format!(
+                    "{THE_CHECKOUT} {folder} {NEEDS_LOCK} {acquire}{FULL_STOP} {RELEASE_LATER}"
+                ))
+            },
+        }
     }
-}
 
-/// Who holds `checkout` through `lock` at `now`, for how long and on which
-/// todo, and how to proceed.
-fn held_by(checkout: &CheckoutScope, lock: &Lock, folder: &str, now: EpochSeconds) -> String {
-    let holder = AgentId::of(lock.owner());
-    let doing = held_todo(checkout.todos(), now, |owner| {
-        holder.as_ref().is_some_and(|holder| holder.is(owner))
-    })
-    .map_or_else(
-        || NO_HOLDER_TODO.to_owned(),
-        |todo| {
-            format!(
-                "{ON_TODO} {} {SEE_TODO_LIST}",
-                bounded(todo.id().as_ref(), ID_MAX_BYTES)
-            )
-        },
-    );
-    format!(
-        "{THE_CHECKOUT} {folder} {HELD} {}, {} {LEFT} {doing} {WORK_ELSEWHERE}",
-        credit(lock.owner()),
-        humantime::format_duration(lock.expires_in(now)),
-    )
-}
+    /// Who holds `checkout` through `lock`, for how long and on which
+    /// todo, and how to proceed.
+    fn held_by(&self, checkout: &CheckoutScope, lock: &Lock, folder: &str) -> String {
+        let holder = AgentId::of(lock.owner());
+        let doing = self
+            .held_todo(checkout.todos(), |owner| {
+                holder.as_ref().is_some_and(|holder| holder.is(owner))
+            })
+            .map_or_else(
+                || NO_HOLDER_TODO.to_owned(),
+                |todo| {
+                    format!(
+                        "{ON_TODO} {} {SEE_TODO_LIST}",
+                        bounded(todo.id().as_ref(), ID_MAX_BYTES)
+                    )
+                },
+            );
+        format!(
+            "{THE_CHECKOUT} {folder} {HELD} {}, {} {LEFT} {doing} {WORK_ELSEWHERE}",
+            credit(lock.owner()),
+            humantime::format_duration(lock.expires_in(self.now)),
+        )
+    }
 
-/// The first of `todos` in progress at `now` whose live claim's owner
-/// `is_owner` accepts.
-fn held_todo(
-    todos: &[Todo],
-    now: EpochSeconds,
-    is_owner: impl Fn(&Author) -> bool,
-) -> Option<&Todo> {
-    todos.iter().find(|todo| {
-        todo.effective_status(now) == TodoStatus::InProgress
-            && matches!(todo.claim_state(now), ClaimState::Held { owner, .. } if is_owner(owner))
-    })
-}
+    /// The first of `todos` in progress whose live claim's owner
+    /// `is_owner` accepts.
+    fn held_todo<'t>(
+        &self,
+        todos: &'t [Todo],
+        is_owner: impl Fn(&Author) -> bool,
+    ) -> Option<&'t Todo> {
+        todos.iter().find(|todo| {
+            todo.effective_status(self.now) == TodoStatus::InProgress
+                && matches!(todo.claim_state(self.now), ClaimState::Held { owner, .. } if is_owner(owner))
+        })
+    }
 
-/// `project`'s root, quoted.
-fn root_of(project: &Project) -> String {
-    bounded(
-        &project.root().as_ref().display().to_string(),
-        ROOT_MAX_BYTES,
-    )
+    /// `project`'s root, quoted.
+    fn root_of(project: &Project) -> String {
+        bounded(
+            &project.root().as_ref().display().to_string(),
+            ROOT_MAX_BYTES,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -304,7 +317,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::cli::mcp::guard::checkout_scope::checkout_lock;
 
     /// The id of the agent calling in these tests.
     const ME: &str = "worker-1";
@@ -371,7 +383,7 @@ mod tests {
         holder: Option<&str>,
         todos: Vec<Todo>,
     ) -> CheckoutScope {
-        let lock = checkout_lock(Path::new(root)).unwrap();
+        let lock = CheckoutScope::lock_of(Path::new(root)).unwrap();
         let locks = holder
             .map(|label| {
                 Lock::builder()
@@ -395,7 +407,12 @@ mod tests {
     /// The refusal of a call with `todo_scopes` and `checkouts`, failing
     /// when there is none.
     fn refused(todo_scopes: &[TodoScope], checkouts: &[CheckoutScope]) -> String {
-        refusal(&me(), todo_scopes, checkouts, now()).unwrap_or_else(|| panic!("not refused"))
+        Refusal::builder()
+            .me(&me())
+            .now(now())
+            .build()
+            .of(todo_scopes, checkouts)
+            .unwrap_or_else(|| panic!("not refused"))
     }
 
     /// A fact bound for Claude Code's memory is sent to a note of the
@@ -404,7 +421,7 @@ mod tests {
     /// and feedback types.
     #[test]
     fn a_memory_fact_is_sent_to_a_note() {
-        let reason = memory_refusal(&project("shop", SHOP));
+        let reason = Refusal::for_memory(&project("shop", SHOP));
         for expected in [
             format!("note_write(project=\"{SHOP}\", key="),
             "Codex".to_owned(),
@@ -449,7 +466,14 @@ mod tests {
             "t1",
             &format!("codex@{ME}"),
         )]);
-        assert_eq!(refusal(&me(), &[mine], &[], now()), None);
+        assert_eq!(
+            Refusal::builder()
+                .me(&me())
+                .now(now())
+                .build()
+                .of(&[mine], &[]),
+            None
+        );
     }
 
     /// A claim that lapsed is named, with the call taking it again.
@@ -490,7 +514,14 @@ mod tests {
             Some(&format!("codex@{ME}")),
             Vec::new(),
         );
-        assert_eq!(refusal(&me(), &[todos], &[held], now()), None);
+        assert_eq!(
+            Refusal::builder()
+                .me(&me())
+                .now(now())
+                .build()
+                .of(&[todos], &[held]),
+            None
+        );
     }
 
     /// A checkout another agent holds is refused naming that agent, the

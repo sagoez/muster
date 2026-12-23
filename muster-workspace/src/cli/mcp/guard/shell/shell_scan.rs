@@ -4,29 +4,16 @@ use std::{
 };
 
 use crate::cli::mcp::guard::shell::{
-    git_command::{GitCommand, OPTION_LEAD, is_read_only},
+    git_command::{GitCommand, OPTION_LEAD},
     pr_command::PrCommand,
+    read_only_flag::ReadOnlyFlag,
+    script::Script,
 };
 
 /// git itself.
 pub const GIT: &str = "git";
 /// git's flag naming the folder it runs in.
 pub const GIT_DIR_FLAG: &str = "-C";
-/// Characters that end one simple command and start the next, outside quotes.
-const SEPARATORS: [char; 6] = [';', '&', '|', '\n', '(', ')'];
-/// Ends a line, and with it a comment.
-const NEWLINE: char = '\n';
-/// Opens and closes a single-quoted word.
-const SINGLE_QUOTE: char = '\'';
-/// Opens and closes a double-quoted word.
-const DOUBLE_QUOTE: char = '"';
-/// Escapes the next character outside single quotes.
-const BACKSLASH: char = '\\';
-/// Starts a comment at the start of a word.
-const COMMENT: char = '#';
-/// Opens a redirection; doubled, a heredoc or a here-string, after which
-/// nothing more is read.
-const REDIRECT_IN: char = '<';
 /// Joins a variable to its value in a leading assignment.
 const ASSIGN: char = '=';
 /// The one punctuation a variable name may hold.
@@ -59,185 +46,156 @@ const GH_REPO_ASSIGNED: &str = "--repo=";
 /// gh's pull request command group.
 const GH_PR: &str = "pr";
 
-/// What the git and gh commands of `command`, run in `cwd`, change or
-/// publish, each once, in order: the folder whose checkout one changes, or
-/// none for a `gh pr` naming another repository with `-R`, which touches no
-/// local checkout; empty when it runs no such command. It reads command by
-/// command, following `cd` and `git -C`, reading `~` and `$HOME` as `home`,
-/// past leading assignments and shell keywords, skipping comments and
-/// stopping at the first heredoc. A best effort, not a shell parser.
-pub fn guarded_dirs(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<Option<PathBuf>> {
-    let mut dir = cwd.to_path_buf();
-    let mut found: Vec<Option<PathBuf>> = Vec::new();
-    for segment in segments(command) {
-        let Some(mut words) = shlex::split(&segment) else {
-            continue;
-        };
-        words.retain(|word| !word.is_empty());
-        let Some((program, args)) = command_words(&words).split_first() else {
-            continue;
-        };
-        let guarded = match program_name(program) {
-            CD => {
-                match args.last() {
-                    Some(target) if !target.starts_with(OPTION_LEAD) => {
-                        dir = joined(&dir, target, home);
-                    },
-                    None => dir = home.map_or(dir, Path::to_path_buf),
-                    Some(_) => {},
+/// A shell reading commands: the folder it is in, and the home folder.
+#[derive(Clone, Debug)]
+pub struct ShellScan<'a> {
+    /// The folder the next command runs in.
+    dir: PathBuf,
+    /// The user's home folder, when known.
+    home: Option<&'a Path>,
+}
+
+impl<'a> ShellScan<'a> {
+    /// A shell started in `cwd`, for the user whose home folder is `home`.
+    pub fn starting_in(cwd: &Path, home: Option<&'a Path>) -> Self {
+        Self {
+            dir: cwd.to_path_buf(),
+            home,
+        }
+    }
+
+    /// What the git and gh commands of `command` change or publish, each once,
+    /// in order: the folder whose checkout one changes, or none for a `gh pr`
+    /// naming another repository with `-R`, which touches no local checkout;
+    /// empty when it runs no such command. It reads command by command,
+    /// following `cd` and `git -C`, reading `~` and `$HOME` as the home folder,
+    /// past leading assignments and shell keywords, skipping comments and
+    /// stopping at the first heredoc. A best effort, not a shell parser.
+    pub fn guarded_dirs(mut self, command: &str) -> Vec<Option<PathBuf>> {
+        let mut found: Vec<Option<PathBuf>> = Vec::new();
+        for segment in Script(command).segments() {
+            let Some(mut words) = shlex::split(&segment) else {
+                continue;
+            };
+            words.retain(|word| !word.is_empty());
+            let Some((program, args)) = Self::command_words(&words).split_first() else {
+                continue;
+            };
+            let guarded = match Self::program_name(program) {
+                CD => {
+                    self.change_dir(args);
+                    None
+                },
+                GIT => self.git_dir(args).map(Some),
+                GH => Self::guarded_pr(args).map(|local| local.then(|| self.dir.clone())),
+                _ => None,
+            };
+            if let Some(guarded) = guarded
+                && !found.contains(&guarded)
+            {
+                found.push(guarded);
+            }
+        }
+        found
+    }
+
+    /// Moves to where a `cd` with `args` goes: the folder named, or home for
+    /// none; an option it ends with moves nowhere.
+    fn change_dir(&mut self, args: &[String]) {
+        match (args.last(), self.home) {
+            (Some(target), _) if !target.starts_with(OPTION_LEAD) => self.dir = self.joined(target),
+            (None, Some(home)) => self.dir = home.to_path_buf(),
+            _ => {},
+        }
+    }
+
+    /// `word` as a folder against the one it is in, `~` and `$HOME` read as
+    /// home.
+    fn joined(&self, word: &str) -> PathBuf {
+        let rest = HOME_SPELLINGS
+            .iter()
+            .find_map(|spelling| {
+                word.strip_prefix(spelling)
+                    .filter(|rest| rest.is_empty() || rest.starts_with(PATH_SEPARATOR))
+            })
+            .map(|rest| rest.trim_start_matches(PATH_SEPARATOR));
+        match (rest, self.home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => self.dir.join(word),
+        }
+    }
+
+    /// The folder a `git` with `args` changes or publishes, when its
+    /// subcommand does.
+    fn git_dir(&self, args: &[String]) -> Option<PathBuf> {
+        let mut place = self.clone();
+        let mut words = args.iter().enumerate();
+        while let Some((index, word)) = words.next() {
+            if GIT_VALUE_OPTIONS.contains(&word.as_str()) {
+                let (_, value) = words.next()?;
+                if word == GIT_DIR_FLAG {
+                    place.dir = place.joined(value);
                 }
-                None
-            },
-            GIT => git_dir(args, &dir, home).map(Some),
-            GH => guarded_pr(args).map(|local| local.then(|| dir.clone())),
-            _ => None,
-        };
-        if let Some(guarded) = guarded
-            && !found.contains(&guarded)
-        {
-            found.push(guarded);
-        }
-    }
-    found
-}
-
-/// `script` cut into simple commands at every separator outside quotes,
-/// leaving out comments, and ending at the first heredoc or here-string
-/// outside quotes, whose body is not read.
-fn segments(script: &str) -> Vec<String> {
-    let chars: Vec<char> = script.chars().collect();
-    let mut segments = vec![String::new()];
-    let (mut single, mut double) = (false, false);
-    let mut at = 0;
-    while let Some(&character) = chars.get(at) {
-        let quoted = single || double;
-        at += 1;
-        if character == BACKSLASH && !single {
-            push(&mut segments, character);
-            if let Some(&next) = chars.get(at) {
-                push(&mut segments, next);
-                at += 1;
+            } else if !word.starts_with(OPTION_LEAD) {
+                let command = GitCommand::from_str(word).ok()?;
+                return command
+                    .changes_tree(&args[index + 1..])
+                    .then_some(place.dir);
             }
-            continue;
         }
-        if character == SINGLE_QUOTE && !double {
-            single = !single;
-        } else if character == DOUBLE_QUOTE && !single {
-            double = !double;
-        } else if !quoted && character == COMMENT && starts_word(&chars, at - 1) {
-            while chars.get(at).is_some_and(|next| *next != NEWLINE) {
-                at += 1;
+        None
+    }
+
+    /// Whether a `gh` with `args` acts on the local checkout, when it is a
+    /// guarded `gh pr` subcommand that does more than read: not when it names
+    /// another repository with `-R` or `--repo`.
+    fn guarded_pr(args: &[String]) -> Option<bool> {
+        let mut positional = Vec::new();
+        let mut local = true;
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            if GH_VALUE_OPTIONS.contains(&word.as_str()) {
+                words.next();
+                local = false;
+            } else if word.starts_with(GH_REPO_ASSIGNED) {
+                local = false;
+            } else if !word.starts_with(OPTION_LEAD) {
+                positional.push(word.as_str());
             }
-            continue;
-        } else if !quoted && character == REDIRECT_IN && chars.get(at) == Some(&REDIRECT_IN) {
-            break;
-        } else if !quoted && SEPARATORS.contains(&character) {
-            segments.push(String::new());
-            continue;
         }
-        push(&mut segments, character);
+        let guarded = !ReadOnlyFlag::is_among(args)
+            && matches!(positional.as_slice(), [GH_PR, command, ..] if PrCommand::from_str(command).is_ok());
+        guarded.then_some(local)
     }
-    segments
-}
 
-/// Adds `character` to the last of `segments`.
-fn push(segments: &mut [String], character: char) {
-    if let Some(current) = segments.last_mut() {
-        current.push(character);
+    /// `words` past leading variable assignments and shell keywords.
+    fn command_words(words: &[String]) -> &[String] {
+        let skipped = words
+            .iter()
+            .take_while(|word| Self::is_assignment(word) || KEYWORDS.contains(&word.as_str()))
+            .count();
+        &words[skipped..]
     }
-}
 
-/// Whether the character at `at` of `chars` starts a word.
-fn starts_word(chars: &[char], at: usize) -> bool {
-    at == 0
-        || chars
-            .get(at - 1)
-            .is_some_and(|before| before.is_whitespace() || SEPARATORS.contains(before))
-}
-
-/// `words` past leading variable assignments and shell keywords.
-fn command_words(words: &[String]) -> &[String] {
-    let skipped = words
-        .iter()
-        .take_while(|word| is_assignment(word) || KEYWORDS.contains(&word.as_str()))
-        .count();
-    &words[skipped..]
-}
-
-/// Whether `word` assigns a variable, as `NAME=value`.
-fn is_assignment(word: &str) -> bool {
-    word.split_once(ASSIGN).is_some_and(|(name, _)| {
-        name.chars()
-            .next()
-            .is_some_and(|first| !first.is_ascii_digit())
-            && name
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || character == NAME_PUNCTUATION)
-    })
-}
-
-/// `word` as a folder against `dir`, `~` and `$HOME` read as `home`.
-fn joined(dir: &Path, word: &str, home: Option<&Path>) -> PathBuf {
-    let rest = HOME_SPELLINGS
-        .iter()
-        .find_map(|spelling| {
-            word.strip_prefix(spelling)
-                .filter(|rest| rest.is_empty() || rest.starts_with(PATH_SEPARATOR))
+    /// Whether `word` assigns a variable, as `NAME=value`.
+    fn is_assignment(word: &str) -> bool {
+        word.split_once(ASSIGN).is_some_and(|(name, _)| {
+            name.chars()
+                .next()
+                .is_some_and(|first| !first.is_ascii_digit())
+                && name.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || character == NAME_PUNCTUATION
+                })
         })
-        .map(|rest| rest.trim_start_matches(PATH_SEPARATOR));
-    match (rest, home) {
-        (Some(rest), Some(home)) => home.join(rest),
-        _ => dir.join(word),
     }
-}
 
-/// The file name a program word runs, so `/usr/bin/git` reads as `git`.
-fn program_name(word: &str) -> &str {
-    Path::new(word)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(word)
-}
-
-/// The folder a `git` with `args`, run in `dir`, changes or publishes,
-/// when its subcommand does.
-fn git_dir(args: &[String], dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let mut dir = dir.to_path_buf();
-    let mut words = args.iter().enumerate();
-    while let Some((index, word)) = words.next() {
-        if GIT_VALUE_OPTIONS.contains(&word.as_str()) {
-            let (_, value) = words.next()?;
-            if word == GIT_DIR_FLAG {
-                dir = joined(&dir, value, home);
-            }
-        } else if !word.starts_with(OPTION_LEAD) {
-            let command = GitCommand::from_str(word).ok()?;
-            return command.changes_tree(&args[index + 1..]).then_some(dir);
-        }
+    /// The file name a program word runs, so `/usr/bin/git` reads as `git`.
+    fn program_name(word: &str) -> &str {
+        Path::new(word)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(word)
     }
-    None
-}
-
-/// Whether a `gh` with `args` acts on the local checkout, when it is a
-/// guarded `gh pr` subcommand that does more than read: not when it names
-/// another repository with `-R` or `--repo`.
-fn guarded_pr(args: &[String]) -> Option<bool> {
-    let mut positional = Vec::new();
-    let mut local = true;
-    let mut words = args.iter();
-    while let Some(word) = words.next() {
-        if GH_VALUE_OPTIONS.contains(&word.as_str()) {
-            words.next();
-            local = false;
-        } else if word.starts_with(GH_REPO_ASSIGNED) {
-            local = false;
-        } else if !word.starts_with(OPTION_LEAD) {
-            positional.push(word.as_str());
-        }
-    }
-    let guarded = !is_read_only(args)
-        && matches!(positional.as_slice(), [GH_PR, command, ..] if PrCommand::from_str(command).is_ok());
-    guarded.then_some(local)
 }
 
 #[cfg(test)]
@@ -251,7 +209,7 @@ mod tests {
 
     /// What `command` run in [`CWD`] guards.
     fn dirs(command: &str) -> Vec<Option<PathBuf>> {
-        guarded_dirs(command, Path::new(CWD), Some(Path::new(HOME)))
+        ShellScan::starting_in(Path::new(CWD), Some(Path::new(HOME))).guarded_dirs(command)
     }
 
     /// `paths` as guarded folders.

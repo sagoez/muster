@@ -1720,7 +1720,7 @@ fn with_root(
 /// its JSON with `json`, or its failure.
 fn print_answer(json: bool, name: CommandName, result: Result<Answer, CliError>) {
     match result {
-        Ok(answer) => print_result(json, answer.json(), |_| {
+        Ok(answer) => finish_result(json, *answer.failed(), answer.json(), |_| {
             show(&Report::new(name.invocation(), answer.rows().clone()));
         }),
         Err(error) => fail_command(json, &error),

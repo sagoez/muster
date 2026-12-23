@@ -51,7 +51,7 @@ impl<'a> WorktreesRun<'a> {
         };
         let mut rows: Vec<Row> = listed
             .iter()
-            .filter(|worktree| !done.removed.contains(worktree.path()))
+            .filter(|worktree| !done.has_handled(worktree.path()))
             .map(Self::row)
             .collect();
         rows.extend(done.removed.iter().map(|path| Self::removed_row(path)));
@@ -62,7 +62,9 @@ impl<'a> WorktreesRun<'a> {
                 WorktreesWords::NoOthers.to_string(),
             ));
         }
-        Answer::of(rows, &WorktreeList::of(&listed, done.removed, done.failed))
+        let failed = !done.failed.is_empty();
+        let answer = Answer::of(rows, &WorktreeList::of(&listed, done.removed, done.failed))?;
+        Ok(if failed { answer.failing() } else { answer })
     }
 
     /// The row of one worktree: its folder and branch, labeled by the
@@ -198,5 +200,12 @@ mod tests {
         ]);
         assert_eq!(answer.json()["failed"][0]["path"], "/stuck");
         assert_eq!(answer.json()["failed"][0]["error"], "git failed: refused");
+        assert!(*answer.failed());
+        assert_eq!(
+            answer.shown().matches("/stuck").count(),
+            1,
+            "{}",
+            answer.shown()
+        );
     }
 }

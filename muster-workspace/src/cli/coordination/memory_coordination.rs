@@ -128,6 +128,14 @@ impl CoordinationStore for MemoryCoordination {
         unreachable!("note and kv commands never touch todos")
     }
 
+    fn todo(
+        &self,
+        _project: &ProjectRoot,
+        _id: &TodoId,
+    ) -> Result<Option<Result<Todo, ConfigError>>, ConfigError> {
+        unreachable!("note and kv commands never touch todos")
+    }
+
     fn open_todos(
         &self,
         _project: &ProjectRoot,

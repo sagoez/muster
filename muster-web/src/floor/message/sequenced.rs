@@ -31,7 +31,7 @@ impl Sequenced {
 
 #[cfg(test)]
 mod tests {
-    use muster_domain::{coordination::ScratchpadKey, value::ProjectName};
+    use muster_domain::value::ProjectName;
     use serde_json::Value;
 
     use super::*;
@@ -42,7 +42,7 @@ mod tests {
     #[test]
     fn the_json_is_one_line_naming_its_kind_and_number() {
         let note = NoteView::builder()
-            .key(ScratchpadKey::try_new("plan").unwrap())
+            .key("plan".to_string())
             .body("two\nlines".to_string())
             .author(AgentMark::Human)
             .label("human".to_string())

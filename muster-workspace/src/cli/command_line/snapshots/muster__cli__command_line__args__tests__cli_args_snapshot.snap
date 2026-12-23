@@ -828,7 +828,7 @@ Arguments:
   <BODY>  What to tell it
 
 Options:
-      --image <FILE>       An image to go with it: a PNG, JPEG, GIF or WebP file, copied
+      --image <FILE>       An image to go with it: a PNG, JPEG, GIF or WebP file of at most 10 MiB, copied
   -p, --project <PROJECT>  The project to act on, by name or folder
       --json               Print the result as JSON
   -h, --help               Print help (see more with '--help')
@@ -843,7 +843,7 @@ Arguments:
   <BODY>  What to tell them
 
 Options:
-      --image <FILE>       An image to go with it: a PNG, JPEG, GIF or WebP file, copied
+      --image <FILE>       An image to go with it: a PNG, JPEG, GIF or WebP file of at most 10 MiB, copied
   -p, --project <PROJECT>  The project to act on, by name or folder
       --json               Print the result as JSON
   -h, --help               Print help (see more with '--help')

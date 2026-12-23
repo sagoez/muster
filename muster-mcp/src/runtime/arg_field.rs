@@ -79,6 +79,9 @@ pub enum ArgField {
     /// A note's or a message's body.
     #[strum(serialize = "body")]
     Body,
+    /// The image a message carries.
+    #[strum(serialize = "image")]
+    Image,
     /// The agent a message is for.
     #[strum(serialize = "to")]
     To,

@@ -1206,8 +1206,8 @@ what it holds and never by its name, so no other file goes along by mistake.
 muster copies it into `mail-images/` in its state directory, for you alone to
 read, and names the copy on the message's last line, `[image: <path>]`, which
 counts towards the message's 2000 bytes. The recipient opens that path with
-its own tools. A copy is dropped after 7 days, as the message is, and past the
-newest 100.
+its own tools. A send that is refused leaves no copy. The first message sent once
+a copy is 7 days old drops it, and past the newest 100 the oldest go sooner.
 
 A reply wakes its recipient like any other message, so two agents can keep
 each other going. muster does not cap that: the letter tells each agent to

@@ -1,7 +1,7 @@
 use std::{iter, path::Path};
 
 use getset::CopyGetters;
-use muster_application::MailRoom;
+use muster_application::{Enclosure, MailRoom};
 use muster_client::{
     AgentEntry, BROADCAST_WAKE_BUDGET, BroadcastReport, BroadcastWaker, MessagePage, MessageSent,
     PageSize, ProjectTarget,
@@ -100,26 +100,16 @@ impl MessageRun<'_> {
             None => self.list(),
             Some(MessageCommand::Send { to, body, image }) => {
                 let recipient = recipient(to)?;
-                self.send(&recipient, self.body(body, image.as_deref())?)
+                let body = message_body(body)?;
+                let enclosure = Enclosure::of(self.images(), body, image.as_deref())?;
+                self.send(&recipient, enclosure)
             },
             Some(MessageCommand::Broadcast { body, image }) => {
-                let body = self.body(body, image.as_deref())?;
-                self.broadcast(body)
+                let body = message_body(body)?;
+                let image = image.clone();
+                self.broadcast(body, image.as_deref())
             },
             Some(MessageCommand::Agents { limit }) => self.agents(*limit),
-        }
-    }
-
-    /// The message `body` makes, carrying the image at `image` when given.
-    ///
-    /// # Errors
-    /// Returns [`CliError::InvalidMessage`] for a body out of form, or
-    /// [`CliError::Image`] for an image it cannot carry.
-    fn body(&self, body: &str, image: Option<&Path>) -> Result<MessageBody, CliError> {
-        let body = MessageBody::try_new(body).map_err(CliError::InvalidMessage)?;
-        match image {
-            None => Ok(body),
-            Some(image) => Ok(self.images().attach(&body, image)?),
         }
     }
 
@@ -172,17 +162,17 @@ impl MessageRun<'_> {
         self.limit().unwrap_or_default()
     }
 
-    /// Sends `body` to `to` from the CLI, raising its flag and waking it
-    /// when the agent was seen.
+    /// Sends `enclosure` to `recipient` from the CLI, raising its flag and
+    /// waking it when the agent was seen.
     ///
     /// # Errors
     /// Returns a store write failure.
-    fn send(&self, recipient: &AgentId, body: MessageBody) -> Result<Answer, CliError> {
+    fn send(&self, recipient: &AgentId, enclosure: Enclosure<'_>) -> Result<Answer, CliError> {
         let message = Outgoing::builder()
             .sender(Author::human())
             .recipient(recipient.clone())
             .project(None)
-            .body(body)
+            .body(enclosure.body().clone())
             .audience(Audience::One)
             .build();
         let dispatched = MailRoom::builder()
@@ -190,6 +180,7 @@ impl MessageRun<'_> {
             .flags(self.flags())
             .build()
             .send(&message, self.waker())?;
+        enclosure.stored();
         let mut rows = vec![Row::unlabeled(
             RowKind::Ok,
             format!("{} {recipient}", MessageWords::SentTo),
@@ -207,19 +198,22 @@ impl MessageRun<'_> {
         Answer::of(rows, &MessageSent::of(recipient, &dispatched))
     }
 
-    /// Sends `body` from the CLI to every agent seen lately in the
-    /// project, ending with a failed action's code when one has no copy.
+    /// Sends `body` with the image at `image`, if any, from the CLI to every
+    /// agent seen lately in the project, ending with a failed action's code
+    /// when one has no copy.
     ///
     /// # Errors
     /// Returns the [`CliError`] of a project that does not resolve or is not
-    /// registered, or a store read failure.
-    fn broadcast(self, body: MessageBody) -> Result<Answer, CliError> {
+    /// registered, of an image the message cannot carry, or a store read
+    /// failure.
+    fn broadcast(self, body: MessageBody, image: Option<&Path>) -> Result<Answer, CliError> {
         let project = self.target?.within(self.state)?;
+        let enclosure = Enclosure::of(self.images, body, image)?;
         let broadcast = Broadcast::builder()
             .sender(Author::human())
             .origin(None)
             .target(project.root().clone())
-            .body(body)
+            .body(enclosure.body().clone())
             .build();
         let sent = MailRoom::builder()
             .mailbox(self.state)
@@ -230,6 +224,9 @@ impl MessageRun<'_> {
                 epoch_now().before(AGENT_AROUND_WINDOW),
                 &BroadcastWaker::new(self.waker, BROADCAST_WAKE_BUDGET),
             )?;
+        if sent.stored_any() {
+            enclosure.stored();
+        }
         let report = BroadcastReport::from(&sent);
         let answer = Answer::of(broadcast_rows(&sent), &report)?;
         Ok(if report.missed_any() {
@@ -382,6 +379,14 @@ fn sender(author: &Author) -> String {
     }
 }
 
+/// The message `text` makes.
+///
+/// # Errors
+/// Returns [`CliError::InvalidMessage`] for one out of form.
+fn message_body(text: &str) -> Result<MessageBody, CliError> {
+    MessageBody::try_new(text).map_err(CliError::InvalidMessage)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -402,6 +407,8 @@ mod tests {
 
     /// The agent the tests send to.
     const BOB: &str = "bob";
+    /// The images of the runs whose copies no test looks at.
+    static IMAGES: FakeMailImages = FakeMailImages::new();
 
     /// A folder in no project.
     fn elsewhere() -> Result<ProjectTarget, CliError> {
@@ -427,7 +434,7 @@ mod tests {
             .cursor(None)
             .state(store)
             .flags(flags)
-            .images(&FakeMailImages)
+            .images(&IMAGES)
             .waker(waker)
             .project_named(false)
             .target(elsewhere())
@@ -540,7 +547,7 @@ mod tests {
             .cursor(None)
             .state(&store)
             .flags(&flags)
-            .images(&FakeMailImages)
+            .images(&IMAGES)
             .waker(&waker)
             .project_named(true)
             .target(Ok(ProjectTarget::Unregistered(root)))
@@ -584,6 +591,34 @@ mod tests {
         let messages = listed["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["body"], "look\n\n[image: /kept/a.png]");
+    }
+
+    /// A broadcast with no project to go to copies no image.
+    #[test]
+    fn a_broadcast_outside_a_project_copies_no_image() {
+        let (store, _scratch) = fresh_store();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        let images = FakeMailImages::new();
+
+        let refused = MessageRun::builder()
+            .command(Some(MessageCommand::Broadcast {
+                body: "look".to_string(),
+                image: Some(PathBuf::from("/shots/a.png")),
+            }))
+            .to(None)
+            .limit(None)
+            .cursor(None)
+            .state(&store)
+            .flags(&flags)
+            .images(&images)
+            .waker(&waker)
+            .project_named(false)
+            .target(elsewhere())
+            .build()
+            .run();
+
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(images.kept().is_empty());
     }
 
     /// `muster message agents` with a default page.
@@ -630,7 +665,7 @@ mod tests {
             .cursor(None)
             .state(&store)
             .flags(&flags)
-            .images(&FakeMailImages)
+            .images(&IMAGES)
             .waker(&waker)
             .project_named(true)
             .target(elsewhere())

@@ -6,11 +6,12 @@ use muster_client::{DEFAULT_LIST_LIMIT, LISTED_VALUE_CHARS, MAX_LIST_LIMIT};
 use muster_domain::{
     config::{DECLARED_PORTS_MAX, ENV_VARS_MAX, PROCESSES_MAX, START_AFTER_MAX},
     coordination::{
-        AGENT_AROUND_WINDOW, BROADCAST_MAX, KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS,
+        AGENT_AROUND_WINDOW, BROADCAST_MAX, ImageFormat, KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS,
         LEDGER_DETAIL_MAX_BYTES, LEDGER_KEPT_MAX, LEDGER_RETENTION, LOCK_NAME_MAX_CHARS,
-        LOCK_TTL_DEFAULT, LOCK_TTL_MAX, LOCKS_PER_SESSION_MAX, LedgerKind, MAIL_WAITING_MAX,
-        MESSAGE_BODY_MAX_BYTES, MESSAGE_RETENTION, NOTE_BODY_MAX_CHARS, NOTE_KEY_MAX_CHARS,
-        TODO_DEPS_MAX, TODO_LEASE_DEFAULT, TODO_LEASE_MAX, TODO_TITLE_MAX_CHARS, TodoStatus,
+        LOCK_TTL_DEFAULT, LOCK_TTL_MAX, LOCKS_PER_SESSION_MAX, LedgerKind, MAIL_IMAGE_MAX_MIB,
+        MAIL_WAITING_MAX, MESSAGE_BODY_MAX_BYTES, MESSAGE_RETENTION, NOTE_BODY_MAX_CHARS,
+        NOTE_KEY_MAX_CHARS, TODO_DEPS_MAX, TODO_LEASE_DEFAULT, TODO_LEASE_MAX,
+        TODO_TITLE_MAX_CHARS, TodoStatus,
     },
     process::{ProcessIcon, RestartPolicy, StopSignal},
     terminal_workspace::{MIN_HALF_COLS, SplitDirection},
@@ -140,6 +141,10 @@ pub(super) enum Placeholder {
     EventsWithoutSince,
     /// The longest message, in bytes.
     MessageBodyMaxBytes,
+    /// Every format an image a message carries may be in, as alternatives.
+    ImageFormats,
+    /// The largest image a message carries, in MiB.
+    MailImageMaxMib,
     /// How long a message is kept, in days.
     MessageRetentionDays,
     /// The most undelivered messages one agent may have waiting.
@@ -214,6 +219,8 @@ impl Placeholder {
             Self::MaxListLimit => MAX_LIST_LIMIT.to_string(),
             Self::EventsWithoutSince => EVENTS_WITHOUT_SINCE.to_string(),
             Self::MessageBodyMaxBytes => MESSAGE_BODY_MAX_BYTES.to_string(),
+            Self::ImageFormats => ImageFormat::names(),
+            Self::MailImageMaxMib => MAIL_IMAGE_MAX_MIB.to_string(),
             Self::MessageRetentionDays => whole(MESSAGE_RETENTION, ONE_DAY).to_string(),
             Self::MailWaitingMax => MAIL_WAITING_MAX.to_string(),
             Self::BroadcastMax => BROADCAST_MAX.to_string(),

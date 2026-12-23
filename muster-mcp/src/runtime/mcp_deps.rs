@@ -1,13 +1,9 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use getset::Getters;
 use muster_application::{MailRoom, StackEditor};
 use muster_client::{ProjectTarget, ServiceAccess};
 use muster_domain::{
-    coordination::MessageBody,
     port::{
         CoordinationStore, Ledger, MailFlags, MailImages, MailWaker, Mailbox, ProjectStore,
         SettingsStore, StackEditLog, StackStore, StateChangeNotifier, TerminalWorkspace,
@@ -83,22 +79,6 @@ impl McpDeps {
             .mailbox(self.mailbox.as_ref())
             .flags(self.mail_flags.as_ref())
             .build()
-    }
-
-    /// `body` carrying the image at `image`, when one is given.
-    ///
-    /// # Errors
-    /// Returns the caller's mistake for a file that is no readable image or
-    /// a body that leaves no room to name it, or a copy that failed.
-    pub fn with_image(
-        &self,
-        body: MessageBody,
-        image: Option<&Path>,
-    ) -> Result<MessageBody, ToolError> {
-        match image {
-            None => Ok(body),
-            Some(image) => Ok(self.mail_images.attach(&body, image)?),
-        }
     }
 
     /// The registered project a call acts on, from its `project` argument.

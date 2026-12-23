@@ -2,7 +2,7 @@ use std::path::Path;
 
 use nutype::nutype;
 
-use super::message_body_error::MessageBodyError;
+use super::{image_line::ImageLine, message_body_error::MessageBodyError};
 
 /// Most bytes a message's body holds, so the most messages one delivery
 /// carries fit what an agent keeps of a hook's output.
@@ -23,7 +23,14 @@ impl MessageBody {
     /// # Errors
     /// Returns [`MessageBodyError::TooLong`] when both do not fit.
     pub fn with_image(&self, path: &Path) -> Result<Self, MessageBodyError> {
-        Self::try_new(format!("{self}\n\n[image: {}]", path.display()))
+        Self::try_new(ImageLine::after(self, path))
+    }
+
+    /// The last line, when it reads as one naming an image; a sender may
+    /// have typed it, so it is no surer than the rest of the body.
+    #[must_use]
+    pub fn image_line(&self) -> Option<&str> {
+        ImageLine::of(self)
     }
 }
 
@@ -69,6 +76,11 @@ mod tests {
         assert_eq!(
             body.with_image(path).unwrap().as_ref(),
             "look\n\n[image: /state/mail-images/a.png]"
+        );
+        assert_eq!(body.image_line(), None);
+        assert_eq!(
+            body.with_image(path).unwrap().image_line(),
+            Some("[image: /state/mail-images/a.png]")
         );
 
         let full = MessageBody::try_new("x".repeat(MESSAGE_BODY_MAX_BYTES)).unwrap();

@@ -135,10 +135,18 @@ impl MailLetter {
         let (body, cut) =
             Rendering::Body.fitted(message.body(), BODY_SHOWN_MAX_BYTES, ending.len());
         if cut == 0 {
-            format!("{line}:\n{body}\n")
-        } else {
-            format!("{line}:\n{body}{ending}\n")
+            return format!("{line}:\n{body}\n");
         }
+        let Some(image) = message.body().image_line() else {
+            return format!("{line}:\n{body}{ending}\n");
+        };
+        // Cut before the image's line, which the recipient cannot guess.
+        let (image_shown, _) = Rendering::Body.fitted(image, BODY_SHOWN_MAX_BYTES, 0);
+        let words = message.body().strip_suffix(image).unwrap_or_default();
+        let room = BODY_SHOWN_MAX_BYTES.saturating_sub(image_shown.len() + 1);
+        let (words, cut) = Rendering::Body.fitted(words.trim_end(), room, ending.len());
+        let ending = if cut == 0 { String::new() } else { ending };
+        format!("{line}:\n{words}{ending}\n{image_shown}\n")
     }
 }
 
@@ -173,6 +181,8 @@ fn folder_shown(folder: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use muster_domain::{
         coordination::{
             AgentId, Author, EntryPosition, MESSAGE_BODY_MAX_BYTES, MessageBody, MessageKind,
@@ -211,6 +221,32 @@ mod tests {
             .sent_at(EpochSeconds::new(0))
             .audience(audience)
             .build()
+    }
+
+    /// A body cut as it is escaped keeps the line naming its image, within
+    /// the same bound.
+    #[test]
+    fn a_cut_body_keeps_its_image() {
+        let path = Path::new("/state/mail-images/shot.png");
+        let body = MessageBody::try_new("<".repeat(1_800))
+            .unwrap()
+            .with_image(path)
+            .unwrap();
+        let plain = message(Author::human(), "x");
+
+        let shown = MailLetter::message(&message(Author::human(), body.as_ref()), false);
+
+        assert!(
+            shown.contains("[image: /state/mail-images/shot.png]"),
+            "{shown}"
+        );
+        assert!(shown.contains(&MailLetter::Cut.to_string()), "{shown}");
+        let heading = MailLetter::message(&plain, false).len();
+        assert!(
+            shown.len() <= heading + BODY_SHOWN_MAX_BYTES,
+            "{}",
+            shown.len()
+        );
     }
 
     /// A body cannot close the block or open another, a CLI sender is

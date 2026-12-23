@@ -5,6 +5,7 @@ mod broadcast;
 mod delivery;
 mod dispatched;
 mod image_format;
+mod image_line;
 mod mail_arrival;
 mod mail_image_error;
 mod mail_trust;

@@ -195,7 +195,7 @@ impl CliPorts for FakePorts {
     }
 
     fn mail_images(&self) -> Result<Arc<dyn MailImages>, NoStateDir> {
-        Ok(Arc::new(FakeMailImages))
+        Ok(Arc::new(FakeMailImages::new()))
     }
 
     fn mail_waker(&self, _settings: Arc<dyn SettingsReader + Send + Sync>) -> Arc<dyn MailWaker> {

@@ -273,7 +273,7 @@ muster-domain/src/
   lib.rs, constants.rs   # the domain's modules; crate-wide named constants (app identity, ...)
   process/             # Process, ProcessState, ProcessIcon; policy/ (restart, stop), ready_check/ (readiness checks, log patterns)
   config/              # definition/ (Stack, ProcessSpec), edit/ (ProcessDraft, ProcessChange, StackEdit), import/, ports/, settings/ (setting keys), stored/
-  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags, RecordingWaker, RecordingRetry, RecordingNotice)
+  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags, FakeMailImages, RecordingWaker, RecordingRetry, RecordingNotice)
   occupancy/           # which shell is in which project: Occupancy; shells/ (ShellRecord), projects/
   pty/                 # SpawnRequest, PtySize, process output and exit outcomes
   terminal_workspace/  # SplitDirection, PaneFocus, PaneCommand, PaneRequest, OpenedPane, PaneLeft, WorkspaceProbe, WorkspaceError, ...: what a pane beside the caller needs
@@ -768,9 +768,9 @@ pub use state::*;
   enables `testing` only from its dev-dependencies. A fake is shared, not
   copied: one `ChannelSink` and one `ThreadLauncher` with its `Holders` and
   one holder `Harness` (`muster-holder`), one `FakeService`
-  (`muster-client`), one `FakeAgentMarkers`, `FakeMailbox` and
-  `FakeMailFlags` (`muster-domain`'s `coordination/testing/`), one raw HTTP
-  client with its `HttpReply`
+  (`muster-client`), one `FakeAgentMarkers`, `FakeMailbox`,
+  `FakeMailFlags` and `FakeMailImages` (`muster-domain`'s
+  `coordination/testing/`), one raw HTTP client with its `HttpReply`
   (`muster-web/src/http/reply/http_reply.rs`) and one event-stream reader,
   `EventReader` (`muster-web/src/http/reply/event_reader.rs`), which share
   the request they send and the head they parse (`reply_head.rs`), one `wait_until`

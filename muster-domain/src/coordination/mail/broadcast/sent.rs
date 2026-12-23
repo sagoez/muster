@@ -17,3 +17,11 @@ pub struct BroadcastSent {
     #[getset(get_copy = "pub")]
     more: bool,
 }
+
+impl BroadcastSent {
+    /// Whether any agent's copy was stored.
+    #[must_use]
+    pub fn stored_any(&self) -> bool {
+        self.copies.iter().any(|copy| copy.outcome().is_ok())
+    }
+}

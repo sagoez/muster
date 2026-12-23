@@ -184,7 +184,7 @@ fn serving(
         .mailbox(Arc::new(store.clone()))
         .ledger(Arc::new(store.clone()))
         .mail_flags(Arc::new(FakeMailFlags::default()))
-        .mail_images(Arc::new(FakeMailImages))
+        .mail_images(Arc::new(FakeMailImages::new()))
         .mail_waker(recorders.waker().clone())
         .stacks(Arc::new(store.clone()))
         .settings(Arc::new(store.clone()))

@@ -1137,9 +1137,11 @@ inbox refuses its copy and the rest still go, while a store that fails ends
 it and names the agents `not_tried`. A copy says where it was really sent
 from, and the hook marks it as sent to every agent of the recipient's
 project, to be answered only by one it concerns. It wakes only agents in a
-herdr pane, so one broadcast never raises a notice for each session of the
-day, and only for 20 seconds, so a herdr that hangs cannot hold the call;
-the rest are `queued`, and their hooks still show it.
+herdr pane, and tells you of none it cannot prompt, so one broadcast does not
+raise a notice for each session of the day. It wakes for 20 seconds at most,
+so a herdr that hangs cannot hold the call. The agents not prompted still get
+it from their hooks, and one found working is tried again once it idles, as
+after any send.
 
 A send to a recipient seen before also wakes it, so an agent sitting at
 its prompt reads its mail without you typing to it first. That

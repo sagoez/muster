@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "muster-application"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "getset",
  "muster-domain",
@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "muster-client"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "getset",
  "humantime",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "muster-domain"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bytesize",
  "getset",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "muster-herdr"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "getset",
  "humantime",
@@ -1210,7 +1210,7 @@ dependencies = [
 
 [[package]]
 name = "muster-holder"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bytesize",
  "crossbeam-channel",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "muster-mcp"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "getset",
  "humantime",
@@ -1255,7 +1255,7 @@ dependencies = [
 
 [[package]]
 name = "muster-os"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "directories",
  "getset",
@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "muster-protocol"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "atomic-write-file",
  "bytesize",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "muster-service"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bytesize",
  "crossbeam-channel",
@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "muster-store"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bytesize",
  "getset",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "muster-terminal"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "alacritty_terminal",
  "getset",
@@ -1354,7 +1354,7 @@ dependencies = [
 
 [[package]]
 name = "muster-tracker"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1370,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "muster-web"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "crossbeam-channel",
  "getset",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "muster-workspace"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "alacritty_terminal",
  "anstream",

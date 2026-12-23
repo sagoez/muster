@@ -957,7 +957,7 @@ mod tests {
     use muster_domain::{
         port::ProcessRunner,
         process::{
-            LogPattern, PatternKind, PatternText, ProcessState, ReadyCheck, ReadyProbe,
+            LogPattern, PatternKind, PatternText, ProcessState, Readiness, ReadyCheck, ReadyProbe,
             RestartPolicy, StopPolicy, StopSignal,
         },
         pty::{ExitCause, ExitOutcome, ProcessOutput},
@@ -1122,6 +1122,71 @@ mod tests {
             panic!("a log check");
         };
         assert_eq!(asked, vec![vec![pattern.clone()]]);
+    }
+
+    /// A harness whose `p` was adopted by a service started long after its
+    /// log check for `compiled` timed out, its log holding `logged` lines.
+    fn harness_after_timeout(logged: Vec<LoggedLine>) -> Harness {
+        let check = ReadyCheck::builder()
+            .probe(ReadyProbe::from_stored("log", "compiled").unwrap())
+            .timeout(PositiveDuration::try_new(RESPAWN_WAIT).unwrap())
+            .build();
+        let checked = spec("p", "true", RestartPolicy::Never).with_ready(Some(check));
+        let mut harness = with_adopter(
+            Harness::over(Box::new(FakeRunner), &[checked]),
+            Box::new(
+                ReplayAskAdopter::builder()
+                    .asked(Arc::default())
+                    .logged(logged)
+                    .detach(true)
+                    .started_at(Some(SystemTime::now() - EARLIER))
+                    .build(),
+            ),
+        );
+        harness.supervisor_mut().adopt(record("p"));
+        let (pane, generation, record, result) = adopted(&harness);
+        harness
+            .supervisor_mut()
+            .handle_adopted(pane, generation, &record, result);
+        assert_eq!(
+            readiness_of(&mut harness),
+            Readiness::Waiting,
+            "nothing is claimed until its log is scanned"
+        );
+        let (landed, read, result) = harness.landed_log_read();
+        harness
+            .supervisor_mut()
+            .handle_log_read(landed, read, result);
+        harness
+    }
+
+    /// The readiness the one process of `harness` shows.
+    fn readiness_of(harness: &mut Harness) -> Readiness {
+        *harness.supervisor_mut().snapshot().processes()[0].ready()
+    }
+
+    /// A run that never printed its ready line stays timed out for the next
+    /// service, which does not repeat the warning.
+    #[test]
+    fn an_adopted_run_whose_log_holds_no_ready_line_stays_timed_out() {
+        let mut harness = harness_after_timeout(vec![logged_line(0, "booting")]);
+
+        assert_eq!(readiness_of(&mut harness), Readiness::TimedOut);
+        assert!(harness.notice_messages().is_empty());
+    }
+
+    /// A run that printed its ready line is ready for the next service, and
+    /// so is one whose log rotated past its start, where the line may have
+    /// been.
+    #[test]
+    fn an_adopted_run_is_ready_when_its_log_holds_or_may_have_held_the_line() {
+        let printed = vec![logged_line(0, "booting"), logged_line(8, "compiled")];
+        let rotated = vec![logged_line(1000, "serving")];
+
+        for logged in [printed, rotated] {
+            let mut harness = harness_after_timeout(logged);
+            assert_eq!(readiness_of(&mut harness), Readiness::Ready);
+        }
     }
 
     /// A line the log of an adopted `p` holds at `at`.

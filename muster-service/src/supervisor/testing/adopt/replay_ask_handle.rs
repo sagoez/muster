@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 use getset::Getters;
 use muster_domain::{process::LogPattern, value::OutputCursor};
@@ -12,9 +15,15 @@ use crate::supervisor::testing::{StubHandle, fixtures::REPLAY_STREAM_START};
 #[getset(get = "pub(crate)")]
 pub(crate) struct ReplayAskHandle {
     asked: Arc<Mutex<Vec<Vec<LogPattern>>>>,
+    /// When its child started, if before the handle.
+    started_at: Option<SystemTime>,
 }
 
 impl StubHandle for ReplayAskHandle {
+    fn started_at(&self) -> Option<SystemTime> {
+        self.started_at
+    }
+
     fn run_start(&self) -> Option<OutputCursor> {
         Some(OutputCursor::new(0))
     }

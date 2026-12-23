@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 use getset::Getters;
 use muster_domain::{
@@ -16,7 +19,8 @@ use crate::supervisor::{HolderAdopter, testing::StubHandle};
 /// An adopter whose every holder answers with a [`ReplayAskHandle`] that
 /// records in `asked` what each replay asked for, and whose log holds the
 /// lines `logged`, oldest first, the first of them its oldest kept byte. Its
-/// log is read on a worker, as the service's is, when `detach` is set.
+/// log is read on a worker, as the service's is, when `detach` is set. Its
+/// children started at `started_at` when given, else as they are adopted.
 #[derive(Clone, Getters, TypedBuilder)]
 #[getset(get = "pub(crate)")]
 pub(crate) struct ReplayAskAdopter {
@@ -25,6 +29,8 @@ pub(crate) struct ReplayAskAdopter {
     logged: Vec<LoggedLine>,
     #[builder(default)]
     detach: bool,
+    #[builder(default)]
+    started_at: Option<SystemTime>,
 }
 
 impl ReplayAskAdopter {
@@ -57,6 +63,7 @@ impl HolderAdopter for ReplayAskAdopter {
     ) -> Result<Box<dyn ProcessHandle>, PtyError> {
         Ok(ReplayAskHandle::builder()
             .asked(Arc::clone(&self.asked))
+            .started_at(self.started_at)
             .build()
             .boxed())
     }

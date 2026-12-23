@@ -11,6 +11,7 @@ use crate::{
             log_answer::LogAnswer, log_ask::LogAsk, log_read_job::LogReadJob,
             log_read_result::LogReadResult, pending_read::PendingRead,
         },
+        run::readiness_scan::ReadinessScan,
         wait::{held_answer::HeldAnswer, held_wait::HeldWait, waiting::LOG_TAIL_TIMEOUT},
     },
 };
@@ -18,9 +19,9 @@ use crate::{
 impl Supervisor {
     /// Starts a read of `pane`'s log for what is held on it and not yet
     /// asked of a read: its end for waits on a process this service never
-    /// saw run, the slices held waits scan, and the run tails held answers
-    /// fill. It runs on a worker when the adopter allows it and inline
-    /// otherwise. At most one read is in flight per pane: waits on the log's
+    /// saw run, the slices held waits scan, the run tails held answers fill,
+    /// and the adopted run its readiness check is settled by. It runs on a
+    /// worker when the adopter allows it and inline otherwise. At most one read is in flight per pane: waits on the log's
     /// end join it, and anything else held meanwhile waits for the next.
     pub(crate) fn read_log(&mut self, pane: PaneId) {
         if self.log_reads.contains_key(&pane) {
@@ -56,6 +57,14 @@ impl Supervisor {
                 count: FAILURE_TAIL_LINES,
             }));
             held.read = Some(id);
+        }
+        if let Some(scan) = self
+            .readiness
+            .get_mut(&pane)
+            .and_then(|readiness| readiness.scan_mut().as_mut())
+        {
+            let key = scan.key();
+            asks.extend(scan.ask_of(id).map(|ask| (key, ask)));
         }
         if !end && asks.is_empty() {
             return;
@@ -114,8 +123,33 @@ impl Supervisor {
             self.answer_held_waits(pane, tail);
         }
         self.register_scanned_waits(pane, read, &mut answers);
+        self.judge_scanned_readiness(pane, read, &mut answers);
         self.log_reads.remove(&pane);
         self.read_log(pane);
+    }
+
+    /// Settles `pane`'s readiness check when the read `read` was the scan it
+    /// waits on, with what that found in `answers`.
+    fn judge_scanned_readiness(
+        &mut self,
+        pane: PaneId,
+        read: u64,
+        answers: &mut HashMap<u64, LogAnswer>,
+    ) {
+        let Some(key) = self
+            .readiness
+            .get(&pane)
+            .and_then(|readiness| readiness.scan().as_ref())
+            .filter(|scan| scan.is_on(read))
+            .map(ReadinessScan::key)
+        else {
+            return;
+        };
+        let found = match answers.remove(&key) {
+            Some(LogAnswer::Scan(found)) => Some(found),
+            Some(LogAnswer::Lines(_)) | None => None,
+        };
+        self.settle_scanned_readiness(pane, found.as_ref());
     }
 
     /// Sends each answer held on the read `read`, with the run's last lines

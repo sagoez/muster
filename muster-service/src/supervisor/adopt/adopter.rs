@@ -868,7 +868,8 @@ impl Supervisor {
     }
 
     /// Settles an adoption of `pane` at `generation` a later action
-    /// superseded: its holder is detached when a shutdown did and stopped
+    /// superseded: its holder is let go unsignalled when a stop of the
+    /// unsupervised child did, detached when a shutdown did and stopped
     /// otherwise, and a failure whose child still runs is said so.
     fn settle_superseded(
         &mut self,

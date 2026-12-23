@@ -104,7 +104,8 @@ where
 /// The terminal size the default rows and columns of `row` make.
 ///
 /// # Errors
-/// Returns [`ConfigError::InvalidDefaultSize`] for one no terminal has.
+/// Returns [`ConfigError::InvalidDefaultSize`] for one no terminal has, and
+/// the [`ConfigError`] of a column of another type.
 fn default_size(row: &Row) -> Result<PtySize, ConfigError> {
     PtySize::try_new(
         stored(row, SettingsColumn::DefaultRows)?,
@@ -116,7 +117,7 @@ fn default_size(row: &Row) -> Result<PtySize, ConfigError> {
 /// The log size `row` holds.
 ///
 /// # Errors
-/// Returns the [`ConfigError`] of a size out of bounds.
+/// Returns the [`ConfigError`] of a size out of bounds or of another type.
 fn log_max_size(row: &Row) -> Result<LogMaxSize, ConfigError> {
     u64::try_from(stored::<i64>(row, SettingsColumn::LogMaxSizeBytes)?)
         .map_err(|error| refused(LOG_SIZE, &error))
@@ -129,7 +130,8 @@ fn log_max_size(row: &Row) -> Result<LogMaxSize, ConfigError> {
 /// The scrollback `row` holds.
 ///
 /// # Errors
-/// Returns the [`ConfigError`] of a line count out of bounds.
+/// Returns the [`ConfigError`] of a line count out of bounds or of another
+/// type.
 fn scrollback(row: &Row) -> Result<ScrollbackLines, ConfigError> {
     usize::try_from(stored::<i64>(row, SettingsColumn::ScrollbackLines)?)
         .map_err(|error| refused(SCROLLBACK, &error))

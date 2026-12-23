@@ -155,10 +155,9 @@ fn send_chunks(reader: &mut dyn Read, sink: &dyn OutputSink) {
     }
 }
 
-/// Waits for `reader_done`, which a descendant of the exited shell can hold
-/// back by keeping the PTY, at most `grace` while the group of `pid` lives,
-/// then ends the group and waits it out. The channel wakes this at once when
-/// the output ends, so an exit is never delayed for nothing.
+/// Waits at most `grace` for `reader_done` and for the group of `pid` to
+/// empty, as a descendant can keep the PTY after the shell exits, then kills
+/// the group and waits for the output to end.
 fn drain_group(
     reader_done: &Receiver<()>,
     grace: Duration,

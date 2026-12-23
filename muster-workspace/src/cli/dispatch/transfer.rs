@@ -1,4 +1,4 @@
-//! `muster import` and `coordination`: state read from a file, or written
+//! `muster export`, `import` and `coordination`: state read from a file, or written
 //! to one.
 
 use std::{

@@ -3,10 +3,12 @@ use std::{path::Path, process::Command};
 use muster_domain::{
     port::Worktrees,
     value::ProjectRoot,
-    worktree::{Worktree, WorktreeError, WorktreeVerdict},
+    worktree::{Worktree, WorktreeError, WorktreeFacts, WorktreeVerdict},
 };
 
-use crate::worktrees::{git_call::GitCall, listed_worktree::ListedWorktree};
+use crate::worktrees::{
+    git_call::GitCall, listed_worktree::ListedWorktree, process_folders::ProcessFolders,
+};
 
 /// The git binary run for each question.
 const GIT: &str = "git";
@@ -52,21 +54,26 @@ impl GitWorktrees {
         }
     }
 
-    /// The worktree `listed` is, judged by its changes and its commits no
-    /// remote holds.
+    /// The worktree `listed` is, judged by its changes, its commits no remote
+    /// holds and whether a process of `folders` runs inside it.
     ///
     /// # Errors
     /// Returns a [`WorktreeError`] when git cannot inspect it.
-    fn judged(listed: ListedWorktree) -> Result<Worktree, WorktreeError> {
+    fn judged(listed: ListedWorktree, folders: &ProcessFolders) -> Result<Worktree, WorktreeError> {
         let dirty = !Self::run(&listed.path, GitCall::Status)?.trim().is_empty();
         let unpushed = Self::run(&listed.path, GitCall::Unpushed)?
             .trim()
             .parse::<usize>()
             .map_err(|error| WorktreeError::Git(error.to_string()))?;
+        let facts = WorktreeFacts::builder()
+            .dirty(dirty)
+            .unpushed(unpushed)
+            .occupied(folders.run_inside(&listed.path))
+            .build();
         Ok(Worktree::builder()
             .path(listed.path)
             .branch(listed.branch)
-            .verdict(WorktreeVerdict::of_linked(dirty, unpushed))
+            .verdict(WorktreeVerdict::of_linked(facts))
             .build())
     }
 }
@@ -77,6 +84,7 @@ impl Worktrees for GitWorktrees {
     }
 
     fn list(&self, root: &ProjectRoot) -> Result<Vec<Worktree>, WorktreeError> {
+        let folders = ProcessFolders::read();
         let mut listed =
             ListedWorktree::parse_all(&Self::run(root.as_ref(), GitCall::List)?).into_iter();
         let main = listed.next().map(|own| {
@@ -88,7 +96,7 @@ impl Worktrees for GitWorktrees {
         });
         main.map(Ok)
             .into_iter()
-            .chain(listed.map(Self::judged))
+            .chain(listed.map(|worktree| Self::judged(worktree, &folders)))
             .collect()
     }
 }
@@ -100,6 +108,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// How long the process kept inside a worktree sleeps, ended before then.
+    const OCCUPANT_SECONDS: &str = "60";
 
     /// A scratch folder holding a repository, its remote and a worktree.
     struct Scratch {
@@ -196,5 +207,32 @@ mod tests {
 
         scratch.commit(&scratch.linked(), "two");
         assert_eq!(scratch.verdict(), WorktreeVerdict::Unpushed);
+    }
+
+    /// A clean, pushed worktree a process works in is in use, not safe, and
+    /// is safe again once the process ends.
+    #[test]
+    fn a_process_inside_keeps_a_clean_worktree_in_use() {
+        let scratch = Scratch::pushed();
+        scratch.git(&scratch.repo(), &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            "../linked",
+        ]);
+        let mut occupant = Command::new("sleep")
+            .arg(OCCUPANT_SECONDS)
+            .current_dir(scratch.linked())
+            .spawn()
+            .unwrap();
+
+        let busy = scratch.verdict();
+        occupant.kill().unwrap();
+        occupant.wait().unwrap();
+
+        assert_eq!(busy, WorktreeVerdict::InUse);
+        assert_eq!(scratch.verdict(), WorktreeVerdict::Safe);
     }
 }

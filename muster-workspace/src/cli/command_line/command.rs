@@ -380,7 +380,7 @@ pub enum Command {
     /// List git worktrees and whether each can be removed.
     ///
     /// Marks every worktree of the project's repository: its own checkout,
-    /// safe (clean, every commit on a remote), dirty or unpushed, so a
+    /// safe (clean, every commit on a remote), dirty, unpushed or in use (a process runs inside), so a
     /// worktree an agent left behind is removed only when it loses nothing.
     Worktrees {
         /// Also remove every worktree judged safe.

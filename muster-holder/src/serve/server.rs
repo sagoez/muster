@@ -1434,8 +1434,9 @@ mod tests {
     fn a_file_in_the_sockets_place_is_never_taken() {
         let harness = Harness::start("read x");
         let socket = harness.config().socket().clone();
-        fs::remove_file(&socket).unwrap();
-        fs::write(&socket, FOREIGN).unwrap();
+        let foreign = socket.with_extension("foreign");
+        fs::write(&foreign, FOREIGN).unwrap();
+        fs::rename(&foreign, &socket).unwrap();
         thread::sleep(SOCKET_CHECK_INTERVAL * 2);
         assert_eq!(fs::read(&socket).unwrap(), FOREIGN);
 

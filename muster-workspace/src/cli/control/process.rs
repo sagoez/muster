@@ -28,7 +28,7 @@ use crate::cli::{
         rendered_log::RenderedLog,
     },
     present::presenter::Presenter,
-    rows::report::print_note,
+    rows::row::Row,
 };
 
 /// Pause between reads of a followed log.
@@ -110,7 +110,7 @@ pub fn warn_unrendered(name: &ProcessName, count: usize) -> bool {
     if count == 0 {
         return false;
     }
-    print_note(&format!("{name}: {}", dropped_lines(count)));
+    Row::warning(format!("{name}: {}", dropped_lines(count))).print_on_stderr();
     true
 }
 

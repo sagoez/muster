@@ -14,7 +14,7 @@ use crate::cli::{
     present::emit::{emit_line, fail_command, print_result},
     rows::{
         health::Health,
-        report::{NOTE_INDENT, print_note},
+        row::{NOTE_INDENT, Row},
     },
     status::{
         FailureReason, LineFit, NoticeList, PsContext, PsLines, PsShape, PsTable, ReasonReader,
@@ -219,7 +219,7 @@ impl Dispatcher<'_> {
                     );
                 });
                 if !log.service_running() {
-                    print_note(NO_SERVICE_NOTICES);
+                    Row::warning(NO_SERVICE_NOTICES).print_on_stderr();
                 }
             },
             Err(error) => fail_command(json, &error),

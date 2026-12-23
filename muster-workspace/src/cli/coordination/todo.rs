@@ -15,7 +15,7 @@ use typed_builder::TypedBuilder;
 use crate::cli::{
     coordination::{page_cursor::PageCursor, todo_command::TodoCommand},
     failure::error::CliError,
-    rows::{answer::Answer, report::attribution, row::Row, row_kind::RowKind},
+    rows::{answer::Answer, attribution::Attribution, row::Row, row_kind::RowKind},
 };
 
 /// What a refusal calls a todo's title.
@@ -120,7 +120,7 @@ impl Todos<'_> {
                         "{title}{claim}{attribution}",
                         title = todo.title().as_ref(),
                         claim = Self::claim_note(todo, now),
-                        attribution = attribution(todo.author()),
+                        attribution = Attribution(todo.author()),
                     ),
                 )
             })

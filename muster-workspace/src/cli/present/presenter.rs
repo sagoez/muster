@@ -14,7 +14,6 @@ use cliclack::{
 };
 use console::{Term, style};
 use muster_domain::value::{ProcessName, ProjectName, printable};
-use muster_os::sanitize::printable_lines;
 use muster_protocol::service::ProcessStatus;
 
 use crate::{
@@ -27,12 +26,10 @@ use crate::{
         rows::{
             columns::Columns,
             health::Health,
-            report::{
-                NOTE_INDENT, Report, SUMMARY_SEPARATOR, labeled_text, print_error, problem_lines,
-                write_plain,
-            },
-            row::Row,
-            row_kind::{RowKind, frame_dimmed},
+            problem::Problem,
+            report::{Report, SUMMARY_SEPARATOR},
+            row::{NOTE_INDENT, Row},
+            row_kind::RowKind,
         },
         status::LineFit,
     },
@@ -139,12 +136,7 @@ impl Presenter {
                     None => Ok(()),
                 }
             },
-            Self::Plain => write_plain(
-                report,
-                &mut anstream::stdout(),
-                &mut anstream::stderr(),
-                true,
-            ),
+            Self::Plain => report.write_split(&mut anstream::stdout(), &mut anstream::stderr()),
         }
     }
 
@@ -171,15 +163,18 @@ impl Presenter {
         match self {
             Self::Interactive => {
                 Term::stderr().show_cursor()?;
-                let (head, hints) = problem_lines(&printable_lines(&error.to_string()));
-                let text = hints
+                let problem = Problem::of(error);
+                let text = problem
+                    .hints()
                     .iter()
-                    .fold(head, |text, hint| format!("{text}\n{}", frame_dimmed(hint)));
+                    .fold(problem.head().clone(), |text, hint| {
+                        format!("{text}\n{}", RowKind::frame_dimmed(hint))
+                    });
                 log::error(text)?;
                 outro_cancel("")
             },
             Self::Plain => {
-                print_error(error);
+                Problem::of(error).print();
                 Ok(())
             },
         }
@@ -412,10 +407,10 @@ fn framed_row(row: &Row, columns: Columns) -> io::Result<()> {
 /// The text of `row` in a frame: its label padded to `width`, then its
 /// detail, then each note dimmed on a line of its own.
 fn framed_text(row: &Row, columns: Columns) -> String {
-    let mut text = labeled_text(row, columns);
+    let mut text = row.labeled_text(columns);
     for note in row.notes() {
         text.push('\n');
-        text.push_str(&frame_dimmed(note));
+        text.push_str(&RowKind::frame_dimmed(note));
     }
     text
 }

@@ -14,7 +14,7 @@ use typed_builder::TypedBuilder;
 use crate::cli::{
     coordination::{note_command::NoteCommand, page_cursor::PageCursor},
     failure::error::CliError,
-    rows::{answer::Answer, report::attribution, row::Row, row_kind::RowKind},
+    rows::{answer::Answer, attribution::Attribution, row::Row, row_kind::RowKind},
 };
 
 /// What a refusal calls a note's body.
@@ -106,7 +106,7 @@ impl Notes<'_> {
             .map(|note| {
                 Row::unlabeled(
                     RowKind::Plain,
-                    format!("{}{}", note.key().as_ref(), attribution(note.author())),
+                    format!("{}{}", note.key().as_ref(), Attribution(note.author())),
                 )
             })
             .collect();

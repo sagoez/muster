@@ -10,7 +10,7 @@ use crate::cli::{
     command_line::cli_exit::CliExit,
     failure::error::CliError,
     present::emit::{emit_line, fail_command},
-    rows::report::print_note,
+    rows::row::Row,
     view::{view_launch::ViewLaunch, view_started::ViewStarted},
 };
 
@@ -84,7 +84,7 @@ impl Dispatcher<'_> {
         emit_line(started.url());
         emit_line(VIEW_STOP_HINT);
         if let Some(note) = started.browser_note() {
-            print_note(&note);
+            Row::warning(&note).print_on_stderr();
         }
     }
 }

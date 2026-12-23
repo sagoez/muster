@@ -14,7 +14,7 @@ use crate::cli::{
     command_line::cli_exit::CliExit,
     failure::error::CliError,
     present::{json_text::JsonText, presenter::Presenter},
-    rows::report::print_error,
+    rows::problem::Problem,
 };
 
 /// The code the command ends with if a write fails, set before a failed
@@ -66,7 +66,7 @@ fn end_on_write_error(error: io::Error) -> ! {
     if error.kind() == io::ErrorKind::BrokenPipe {
         process::exit(exit_code());
     }
-    print_error(&CliError::Output(error));
+    Problem::of(&CliError::Output(error)).print();
     let set = exit_code();
     process::exit(if set == CliExit::Success.code() {
         CliExit::ActionFailed.code()

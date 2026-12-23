@@ -72,7 +72,7 @@ mod tests {
     use muster_protocol::service::NoticeLevel;
 
     use super::*;
-    use crate::cli::{present::json_text::JsonText, rows::report::plain, status::testing::*};
+    use crate::cli::{present::json_text::JsonText, status::testing::*};
 
     #[test]
     fn notices_snapshot() {
@@ -87,25 +87,23 @@ mod tests {
         ];
         insta::assert_snapshot!(
             "notices",
-            plain(
-                &NoticeList::builder()
-                    .project(&shop_project())
-                    .notices(&notices)
-                    .now(now)
-                    .build()
-                    .report()
-            )
+            NoticeList::builder()
+                .project(&shop_project())
+                .notices(&notices)
+                .now(now)
+                .build()
+                .report()
+                .plain()
         );
         insta::assert_snapshot!(
             "notices_none",
-            plain(
-                &NoticeList::builder()
-                    .project(&shop_project())
-                    .notices(&[])
-                    .now(now)
-                    .build()
-                    .report()
-            )
+            NoticeList::builder()
+                .project(&shop_project())
+                .notices(&[])
+                .now(now)
+                .build()
+                .report()
+                .plain()
         );
         let views: Vec<NoticeView> = notices
             .iter()

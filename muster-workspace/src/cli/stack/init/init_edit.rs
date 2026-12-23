@@ -8,14 +8,13 @@ use muster_domain::{
 };
 use typed_builder::TypedBuilder;
 
-use crate::{cli::failure::error::CliError, detect::Candidate};
+use crate::{
+    cli::{failure::error::CliError, rows::noun::Noun},
+    detect::Candidate,
+};
 
 /// Opens the outro of an interactive `init`.
 const ADDED: &str = "added";
-/// One process, counted.
-const PROCESS: &str = "process";
-/// Several processes, counted.
-const PROCESSES: &str = "processes";
 /// How what was added starts, when it autostarts.
 const UP_HINT: &str = "`muster up` starts them";
 /// How what was added starts, when it does not.
@@ -81,9 +80,8 @@ impl InitAdded {
     /// How an interactive `init` ends once they were added, `autostart` or
     /// not.
     pub fn outro(&self, autostart: bool) -> String {
-        let count = self.added.len();
-        let noun = if count == 1 { PROCESS } else { PROCESSES };
+        let added = Noun::Process.counted(self.added.len());
         let hint = if autostart { UP_HINT } else { START_HINT };
-        format!("{ADDED} {count} {noun}; {hint}")
+        format!("{ADDED} {added}; {hint}")
     }
 }

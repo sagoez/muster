@@ -6,7 +6,7 @@ use serde_json::Value;
 use typed_builder::TypedBuilder;
 
 #[cfg(test)]
-use crate::cli::rows::report::{Report, plain};
+use crate::cli::rows::report::Report;
 use crate::cli::{failure::error::CliError, rows::row::Row};
 
 /// What a coordination command answers: the rows a person reads, and the
@@ -48,6 +48,6 @@ impl Answer {
     /// The rows as the plain layout prints them; what the tests compare.
     #[cfg(test)]
     pub fn shown(&self) -> String {
-        plain(&Report::new("", self.rows.clone()))
+        Report::new("", self.rows.clone()).plain()
     }
 }

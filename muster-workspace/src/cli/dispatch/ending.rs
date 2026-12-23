@@ -14,10 +14,7 @@ use crate::{
             emit::{fail_command, finish_result, written},
             presenter::Presenter,
         },
-        rows::{
-            answer::Answer,
-            report::{Report, print_error, write_plain},
-        },
+        rows::{answer::Answer, problem::Problem, report::Report},
     },
     error::MusterError,
 };
@@ -29,19 +26,14 @@ impl Dispatcher<'_> {
     /// Prints `report`, data a command answers with, as plain lines on stdout
     /// even at a terminal, so it reads and pastes as it is.
     pub(super) fn show(report: &Report) {
-        written(write_plain(
-            report,
-            &mut anstream::stdout(),
-            &mut anstream::stderr(),
-            false,
-        ));
+        written(report.write_whole(&mut anstream::stdout()));
     }
 
     /// Prints `error` to stderr in the CLI's voice and exits with the code its
     /// kind documents: a command's own failure by its kind, stored state that
     /// cannot be used as invalid input, anything else as a failed action.
     pub(super) fn fail_with(error: &(dyn Error + 'static)) -> ! {
-        print_error(error);
+        Problem::of(error).print();
         let code = if let Some(error) = error.downcast_ref::<CliError>() {
             CliExit::from(error.kind())
         } else if let Some(MusterError::Config(_)) = error.downcast_ref::<MusterError>() {

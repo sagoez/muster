@@ -7,7 +7,7 @@ use muster_protocol::service::ProjectStatus;
 use super::{project_block::ProjectBlock, ps_context::PsContext};
 use crate::cli::{
     present::next_step::UP_IN_A_PROJECT,
-    rows::{columns::Columns, report::plain_line, row::Row, row_kind::RowKind},
+    rows::{columns::Columns, row::Row, row_kind::RowKind},
 };
 
 /// `ps --all` when the service has no project loaded.
@@ -35,7 +35,7 @@ impl<'a> PsLines<'a> {
             let empty = Row::unlabeled(RowKind::Idle, NO_PROJECTS);
             return format!(
                 "{}\n{UP_IN_A_PROJECT}",
-                plain_line(&empty, Columns::default())
+                empty.plain_line(Columns::default())
             );
         }
         self.statuses

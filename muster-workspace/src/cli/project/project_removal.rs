@@ -80,7 +80,6 @@ mod tests {
     use muster_domain::{project::Project, value::ProjectRoot};
 
     use super::*;
-    use crate::cli::rows::report::plain;
 
     /// A removal report writes the project's folder from `~`, both where it
     /// heads what was stopped and where it says the project was removed, as
@@ -105,7 +104,7 @@ mod tests {
             .stopped(Some(stopped))
             .build();
 
-        let rows = plain(&removal.report(Some(Path::new("/home/me"))));
+        let rows = removal.report(Some(Path::new("/home/me"))).plain();
 
         assert!(!rows.contains("/home/me"), "{rows}");
         assert!(rows.starts_with("~/shop"), "{rows}");

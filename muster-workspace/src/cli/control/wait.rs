@@ -142,13 +142,12 @@ mod tests {
     use muster_protocol::service::{MatchedLine, StateGoal};
 
     use super::*;
-    use crate::cli::rows::report::NOTE_INDENT;
+    use crate::cli::rows::row::NOTE_INDENT;
 
     /// A width every fixture line fits in.
     const WIDE: usize = 100;
     /// A width the fixture's tail lines do not fit in.
     const NARROW: usize = 8;
-    use crate::cli::rows::report::plain;
 
     /// A wait that ended `status` with its output at `cursor`.
     fn outcome(status: WaitStatus, cursor: u64) -> WaitOutcome {
@@ -250,36 +249,41 @@ mod tests {
 
         insta::assert_snapshot!(format!(
             "{}\n---\n{}\n---\n{}",
-            plain(&wait_rows(
+            wait_rows(
                 &crashed,
                 NextSteps::new(None, None),
                 LineFit::of_width(WIDE)
-            )),
-            plain(&wait_rows(
+            )
+            .plain(),
+            wait_rows(
                 &matched,
                 NextSteps::new(None, None),
                 LineFit::of_width(WIDE)
-            )),
-            plain(&wait_rows(
+            )
+            .plain(),
+            wait_rows(
                 &timed_out,
                 NextSteps::new(Some(&shop), None),
                 LineFit::of_width(WIDE)
-            ))
+            )
+            .plain()
         ));
         assert!(
-            plain(&wait_rows(
+            wait_rows(
                 &crashed,
                 NextSteps::new(Some(&shop), None),
                 LineFit::of_width(WIDE)
-            ))
+            )
+            .plain()
             .ends_with("Run muster logs -p shop api to see why it failed.")
         );
         let last = |status| {
-            plain(&wait_rows(
+            wait_rows(
                 &outcome(status, 0),
                 NextSteps::new(None, None),
                 LineFit::of_width(WIDE),
-            ))
+            )
+            .plain()
             .lines()
             .last()
             .map(str::to_string)
@@ -297,11 +301,12 @@ mod tests {
             Some("Run muster logs api to see why it is not ready.")
         );
         assert!(
-            plain(&wait_rows(
+            wait_rows(
                 &crashed,
                 NextSteps::new(None, None),
                 LineFit::of_width(NARROW)
-            ))
+            )
+            .plain()
             .lines()
             .filter(|line| line.starts_with(NOTE_INDENT))
             .all(|line| line.chars().count() <= NARROW + NOTE_INDENT.len()),

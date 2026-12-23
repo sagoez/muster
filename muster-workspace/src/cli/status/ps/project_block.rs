@@ -16,9 +16,9 @@ use crate::cli::{
     rows::{
         columns::Columns,
         health::Health,
-        report::{LABEL_GAP, SUMMARY_SEPARATOR, plain_line},
-        row::Row,
-        row_kind::{RowKind, dimmed},
+        report::SUMMARY_SEPARATOR,
+        row::{LABEL_GAP, Row},
+        row_kind::RowKind,
     },
 };
 
@@ -59,13 +59,13 @@ impl<'a> ProjectBlock<'a> {
         let mut lines = vec![self.heading(), String::new()];
         if self.status.processes().is_empty() {
             let empty = Row::unlabeled(RowKind::Idle, NO_PROCESSES);
-            lines.push(plain_line(&empty, Columns::default()));
+            lines.push(empty.plain_line(Columns::default()));
             lines.extend(steps.add_one());
             return lines.join("\n");
         }
         let rows = self.rows();
         let columns = Columns::of(&rows);
-        lines.extend(rows.iter().map(|row| plain_line(row, columns)));
+        lines.extend(rows.iter().map(|row| row.plain_line(columns)));
         lines.push(String::new());
         lines.push(self.summary());
         lines.extend(self.next_step(steps).map(|step| printable(&step)));
@@ -81,7 +81,7 @@ impl<'a> ProjectBlock<'a> {
         format!(
             "{}{LABEL_GAP}{}",
             printable(project.name().as_ref()),
-            dimmed(&printable(&folder))
+            RowKind::dimmed(&printable(&folder))
         )
     }
 

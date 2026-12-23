@@ -150,7 +150,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::cli::rows::report::plain;
 
     /// What adding `web` to a new project `shop` reports.
     fn view(autostart: bool, registered: bool) -> AddView {
@@ -186,11 +185,11 @@ mod tests {
         let first = Report::from(&view(false, true));
         assert_eq!(first.title(), "muster add · shop");
         assert_eq!(
-            plain(&first),
+            first.plain(),
             "◇ added web  npm run dev\n◇ registered project shop  /home/me/shop\n`muster start 'web'` starts it"
         );
         assert_eq!(
-            plain(&Report::from(&view(true, false))),
+            Report::from(&view(true, false)).plain(),
             "◇ added web  npm run dev\nautostart on: `muster up` starts it"
         );
     }

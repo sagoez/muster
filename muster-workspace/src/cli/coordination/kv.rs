@@ -11,7 +11,7 @@ use typed_builder::TypedBuilder;
 use crate::cli::{
     coordination::{kv_command::KvCommand, page_cursor::PageCursor},
     failure::error::CliError,
-    rows::{answer::Answer, report::attribution, row::Row, row_kind::RowKind},
+    rows::{answer::Answer, attribution::Attribution, row::Row, row_kind::RowKind},
 };
 
 /// What a refusal calls an entry's value.
@@ -111,7 +111,7 @@ impl Values<'_> {
                         "{value}{cut}{attribution}",
                         value = entry.value(),
                         cut = if listed.truncated() { CUT_MARK } else { "" },
-                        attribution = attribution(entry.author()),
+                        attribution = Attribution(entry.author()),
                     ),
                 )
             })
@@ -199,7 +199,7 @@ mod tests {
     use muster_client::LISTED_VALUE_CHARS;
 
     use super::{super::memory_coordination::MemoryCoordination, *};
-    use crate::cli::rows::{columns::Columns, report::plain_line};
+    use crate::cli::rows::columns::Columns;
 
     /// The key-value entries of a project, `project`, changed by the human.
     fn values<'a>(store: &'a dyn CoordinationStore, project: &'a ProjectRoot) -> Values<'a> {
@@ -253,7 +253,7 @@ mod tests {
     }
 
     /// A listed value keeps its trailing blanks, as `kv get` returns it. The
-    /// line is read as `write_plain` prints it, since the tests' `plain`
+    /// line is read as `Row::plain_line` writes it, since `Report::plain`
     /// trims the whole text.
     #[test]
     fn list_keeps_a_value_as_stored() {
@@ -264,7 +264,7 @@ mod tests {
             .list(PageSize::default(), None)
             .unwrap();
         let rows = listed.rows();
-        assert_eq!(plain_line(&rows[0], Columns::of(rows)), "k  x  ");
+        assert_eq!(rows[0].plain_line(Columns::of(rows)), "k  x  ");
     }
 
     /// A listing cuts a long value and marks it, pages by `limit` and

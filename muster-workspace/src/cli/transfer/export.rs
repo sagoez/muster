@@ -9,7 +9,7 @@ use crate::{
     cli::{
         command_line::{CommandName, invocation::Invocation},
         failure::error::CliError,
-        rows::{report::Report, row::Row, row_kind::RowKind},
+        rows::{noun::Noun, report::Report, row::Row, row_kind::RowKind},
         status::Title,
         transfer::{export_view::ExportView, stack_path::StackPath, text_file::TextFile},
     },
@@ -20,10 +20,6 @@ use crate::{
 const EXPORTED: &str = "exported";
 /// Between the count and the file.
 const TO: &str = "to";
-/// One process, counted.
-const PROCESS: &str = "process";
-/// Several processes, counted.
-const PROCESSES: &str = "processes";
 
 /// What `muster export` produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,11 +105,13 @@ impl ExportRun<'_> {
 /// How many processes went where.
 impl From<&ExportView> for Report {
     fn from(view: &ExportView) -> Self {
-        let count = view.processes();
-        let noun = if count == 1 { PROCESS } else { PROCESSES };
         let rows = vec![Row::unlabeled(
             RowKind::Ok,
-            format!("{EXPORTED} {count} {noun} {TO} {}", view.path().display()),
+            format!(
+                "{EXPORTED} {} {TO} {}",
+                Noun::Process.counted(view.processes()),
+                view.path().display()
+            ),
         )];
         Self::new(Title::of_command(CommandName::Export, view.project()), rows)
     }
@@ -126,7 +124,6 @@ mod tests {
     use muster_domain::value::ProjectName;
 
     use super::*;
-    use crate::cli::rows::report::plain;
 
     /// The count and file are named.
     #[test]
@@ -138,7 +135,7 @@ mod tests {
             .build();
 
         assert_eq!(
-            plain(&Report::from(&view)),
+            Report::from(&view).plain(),
             "◇ exported 1 process to /home/me/shop/muster.yml"
         );
         assert_eq!(

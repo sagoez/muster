@@ -72,8 +72,8 @@ export const ROOMS = [
 ];
 /** Each room by its id. */
 export const ROOM = Object.fromEntries(ROOMS.map((room) => [room.id, room]));
-/** The dock's panels, by the id each panel and the chip controlling it are named for. */
-export const PANEL = Object.freeze({ notes: "notes", mail: "mail" });
+/** The reader's tabs, by the id the reader wears on each and the chip opening it is named for. */
+export const PANEL = Object.freeze({ notes: "notes", ledger: "ledger", mail: "mail" });
 
 /** What a mark says of its process on the card, in place of its room's word. */
 export const MARK_WORDS = { paused: "Paused", muted: "Unsupervised", quiet: "Stopping" };

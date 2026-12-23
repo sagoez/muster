@@ -96,6 +96,17 @@ pub trait CoordinationStore {
     /// Returns a [`ConfigError`] if the store cannot be read or parsed.
     fn todos(&self, project: &ProjectRoot) -> Result<Vec<Todo>, ConfigError>;
 
+    /// The todo `id` of `project`, none when it has no such todo. A row that
+    /// does not read as a todo stands as its own error.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read.
+    fn todo(
+        &self,
+        project: &ProjectRoot,
+        id: &TodoId,
+    ) -> Result<Option<Result<Todo, ConfigError>>, ConfigError>;
+
     /// At most `limit` of `project`'s todos not done, in creation order. A
     /// row that does not read as a todo stands as its own error.
     ///

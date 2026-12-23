@@ -29,6 +29,19 @@ pub trait Ledger {
         limit: usize,
     ) -> Result<EntryPage<LedgerEntry>, ConfigError>;
 
+    /// The newest `limit` entries of `project`, newest first, for a reader
+    /// that starts from now. A row that cannot be read is an error in its
+    /// place.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the project is not registered or the
+    /// store cannot be read.
+    fn latest_entries(
+        &self,
+        project: &ProjectRoot,
+        limit: usize,
+    ) -> Result<Vec<Result<LedgerEntry, ConfigError>>, ConfigError>;
+
     /// The newest entry of each todo of `project` that is not done, newest
     /// first and at most `limit`: where each open piece of work stands, for
     /// an agent taking it up. A row that cannot be read is an error in its

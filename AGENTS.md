@@ -159,8 +159,8 @@ What each part does:
   and `ask_waiting_if_running`, so it never starts the service. One hub
   thread owns the `Floor`, a pure model that turns each reading into the
   page's numbered messages, and sends them to every open stream; pollers on
-  threads of their own feed it: the projects every 5 s and the notes, with
-  the newest mail between agents, every 2 s through the read-only opener, which opens the database again when its
+  threads of their own feed it: the projects every 5 s and the notes and
+  ledgers, with the newest mail between agents, every 2 s through the read-only opener, which opens the database again when its
   file is replaced, when no stack reads or when one fails beyond its own
   rows, the status every second or at once after an event, each answer
   stamped with the newest event it reflects, the events long-polled up to
@@ -310,7 +310,7 @@ muster-web/
     routes/            # the site behind the gate: routes, the shell, embedded assets, the event stream, log/ (the log tail)
     live/              # the hub thread that owns the floor, the pages' streams, and poll/ (the pollers that feed it)
     icon/              # each process's and project's icon, each note author's mark
-    floor/             # the pure floor model, crate-private: reading/ (what it is told, and the health of its sources), view/ (rooms, faces, next steps, notes, mail), message/ (the numbered messages)
+    floor/             # the pure floor model, crate-private: reading/ (what it is told, and the health of its sources), view/ (rooms, faces, next steps, notes, ledgers, mail), message/ (the numbered messages)
   assets/              # the page's shell and front end, embedded in the binary
   page-tests/          # dev only: Playwright tests of the page against a fake stream
 muster-workspace/

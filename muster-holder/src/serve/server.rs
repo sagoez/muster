@@ -1,19 +1,9 @@
 use std::{
     collections::HashMap,
-    fs::{self, Permissions},
     iter,
     net::Shutdown,
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
-    },
-    path::Path,
-    process,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
+    os::unix::net::UnixStream,
+    process, thread,
     time::{Duration, SystemTime},
 };
 
@@ -24,13 +14,9 @@ use muster_domain::{
     value::{OutputCursor, Pid, ProjectRoot},
 };
 use muster_os::process_identity::LocalProcessIdentity;
-use muster_protocol::{
-    holder::{
-        ClientMessage, ClientRole, Frame, FrameTag, HolderConfig, HolderControl, HolderError,
-        HolderMessage, HolderRecord, RejectReason, RotatingLog, ScreenGate, ensure_private_dir,
-        folder_of, write_frame,
-    },
-    ipc,
+use muster_protocol::holder::{
+    ClientMessage, ClientRole, Frame, FrameTag, HolderConfig, HolderControl, HolderError,
+    HolderMessage, HolderRecord, RejectReason, RotatingLog, ScreenGate, write_frame,
 };
 use muster_terminal::{KittyKeyboardTracker, TerminalEmulator};
 
@@ -38,8 +24,8 @@ use crate::{
     child::{child_guard::ChildGuard, holder_sink::HolderSink},
     clients::{client_id::ClientId, connected_client::Client},
     serve::{
-        byte_queue::ByteQueue, flow::Flow, holder_event::HolderEvent, record_guard::RecordGuard,
-        reset_warning::ResetWarning, socket_guard::SocketGuard,
+        acceptor::Acceptor, byte_queue::ByteQueue, flow::Flow, holder_event::HolderEvent,
+        record_guard::RecordGuard, reset_warning::ResetWarning, socket_guard::SocketGuard,
     },
 };
 
@@ -53,8 +39,6 @@ const CLIENT_OUTBOX_BYTES: usize = 1024 * 1024;
 const CHILD_INPUT_BYTES: usize = 1024 * 1024;
 /// Longest a finishing holder waits for clients to take their last frames.
 const FLUSH_GRACE: Duration = Duration::from_secs(2);
-/// Mode of the socket: owner read and write only.
-const PRIVATE_SOCKET_MODE: u32 = 0o600;
 /// What the supervisor is told when the screen had to be reset.
 const SCREEN_RESET_WARNING: &str =
     "the terminal emulator failed on the process's output; its screen was reset";
@@ -133,10 +117,10 @@ impl HolderServer {
         let handle = runner.spawn(request.clone(), Box::new(HolderSink::new(sender.clone())))?;
         let child_started_at = SystemTime::now();
         let server = Self::new(handle, log, (sender.clone(), events), request)?;
-        let listener = bind_private(config.socket())?;
-        let guard = SocketGuard {
+        let acceptor = Acceptor::bind(config.socket(), sender.clone())?;
+        let _guard = SocketGuard {
             path: config.socket().clone(),
-            closing: Arc::new(AtomicBool::new(false)),
+            closing: acceptor.closing(),
         };
         let record = HolderRecord::builder()
             .id(config.id().clone())
@@ -168,9 +152,9 @@ impl HolderServer {
         spawn_timer(
             config.supervisor_deadline(),
             HolderEvent::SupervisorDeadline,
-            sender.clone(),
+            sender,
         );
-        spawn_acceptor(listener, sender, Arc::clone(&guard.closing));
+        acceptor.start();
         server.serve_then_close()?;
         record.remove()
     }
@@ -787,26 +771,6 @@ fn own_pid() -> Result<Pid, HolderError> {
     Pid::try_new(raw).map_err(|_| HolderError::UnrecordablePid(raw))
 }
 
-/// Binds the holder socket so only its owner can reach it: the directory is
-/// created owner-only and refused when other users can enter it, and the
-/// socket itself is owner read and write only.
-///
-/// # Errors
-/// Returns [`HolderError::InsecureSocketDir`] when the directory is shared,
-/// [`HolderError::SocketWithoutFolder`] when the path names none, or the I/O
-/// error from creating or binding it.
-fn bind_private(path: &Path) -> Result<UnixListener, HolderError> {
-    let parent =
-        folder_of(path).ok_or_else(|| HolderError::SocketWithoutFolder(path.to_path_buf()))?;
-    ensure_private_dir(parent)?;
-    let listener = ipc::bind(path)?;
-    if let Err(error) = fs::set_permissions(path, Permissions::from_mode(PRIVATE_SOCKET_MODE)) {
-        ipc::unlink(path);
-        return Err(error.into());
-    }
-    Ok(listener)
-}
-
 /// Sends `event` to the holder loop once `after` has passed. A loop that has
 /// finished simply never receives it.
 fn spawn_timer(after: Duration, event: HolderEvent, timers: Sender<HolderEvent>) {
@@ -826,50 +790,6 @@ fn spawn_child_writer(
         for bytes in queued {
             let _ = input.write_input(&bytes);
         }
-    });
-}
-
-/// Accepts connections until the holder closes, giving each a reader thread
-/// that forwards its messages to the holder loop.
-fn spawn_acceptor(listener: UnixListener, events: Sender<HolderEvent>, closing: Arc<AtomicBool>) {
-    thread::spawn(move || {
-        let mut next = 0;
-        for stream in listener.incoming() {
-            if closing.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(stream) = stream else {
-                continue;
-            };
-            let Ok(reader) = stream.try_clone() else {
-                continue;
-            };
-            let client = ClientId::new(next);
-            next += 1;
-            if events
-                .send(HolderEvent::Connected { client, stream })
-                .is_err()
-            {
-                break;
-            }
-            spawn_reader(client, reader, events.clone());
-        }
-    });
-}
-
-/// Forwards one client's messages to the holder loop until the connection
-/// closes or sends something unreadable, then reports the disconnect.
-fn spawn_reader(client: ClientId, mut stream: UnixStream, events: Sender<HolderEvent>) {
-    thread::spawn(move || {
-        while let Ok(message) = ClientMessage::read_from(&mut stream) {
-            if events
-                .send(HolderEvent::Message { client, message })
-                .is_err()
-            {
-                return;
-            }
-        }
-        let _ = events.send(HolderEvent::Disconnected { client });
     });
 }
 
@@ -898,7 +818,10 @@ mod tests {
         fs::{self, Permissions},
         os::unix::{fs::PermissionsExt, net::UnixStream},
         path::{Path, PathBuf},
-        sync::Mutex,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
         thread,
         time::{Duration, SystemTime},
     };
@@ -915,7 +838,7 @@ mod tests {
     };
     use muster_protocol::holder::{
         ClientMessage, ClientRole, FULL_SCREEN_LINE, FrameTag, HolderControl, HolderId,
-        HolderMessage, HolderRecord, RejectReason, client::repaint_text,
+        HolderMessage, HolderRecord, RejectReason, SOCKET_CHECK_INTERVAL, client::repaint_text,
     };
     use muster_terminal::{
         TerminalEmulator,
@@ -960,8 +883,15 @@ mod tests {
     const EXPECTED_DIR_MODE: u32 = 0o700;
     /// A directory mode other users can enter.
     const SHARED_DIR_MODE: u32 = 0o755;
+    /// What another process put where the socket was.
+    const FOREIGN: &[u8] = b"not a socket";
     /// Mode bits a permission check compares.
     const PERMISSION_BITS: u32 = 0o777;
+
+    /// The permission bits of the file at `path`.
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & PERMISSION_BITS
+    }
 
     #[test]
     fn attach_receives_snapshot_with_prior_output_then_live_output() {
@@ -1460,7 +1390,6 @@ mod tests {
     fn the_socket_is_private_to_its_owner() {
         let harness = Harness::start("read x");
         let socket = harness.config().socket();
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & PERMISSION_BITS;
         assert_eq!(mode(socket), EXPECTED_SOCKET_MODE);
         assert_eq!(mode(socket.parent().unwrap()), EXPECTED_DIR_MODE);
         harness.finish();
@@ -1473,10 +1402,48 @@ mod tests {
         let socket = scratch.path().join(SOCKET_FILE);
 
         assert!(matches!(
-            bind_private(&socket),
+            Acceptor::bind(&socket, bounded(1).0).map(drop),
             Err(HolderError::InsecureSocketDir { .. })
         ));
         assert!(!socket.exists());
+    }
+
+    /// A socket something deleted, with its folder, is bound again as
+    /// private as before, and a client connected meanwhile carries on.
+    #[test]
+    fn a_deleted_socket_is_bound_again() {
+        let harness = Harness::start(r#"read x; printf "got:%s" "$x"; read y"#);
+        let socket = harness.config().socket().clone();
+        let folder = socket.parent().unwrap();
+        let (mut client, _) = harness.connect(ClientRole::Attach { read_only: false });
+
+        fs::remove_dir_all(folder).unwrap();
+        wait_until("the socket to be bound again", || {
+            UnixStream::connect(&socket).is_ok()
+        });
+
+        assert_eq!(mode(folder), EXPECTED_DIR_MODE);
+        client.send(ClientMessage::Input(b"hi\n".to_vec()));
+        client.output_until("got:hi");
+        harness.finish();
+    }
+
+    /// Whatever else sits at the socket's path is left alone, and the socket
+    /// is bound again once it is gone.
+    #[test]
+    fn a_file_in_the_sockets_place_is_never_taken() {
+        let harness = Harness::start("read x");
+        let socket = harness.config().socket().clone();
+        fs::remove_file(&socket).unwrap();
+        fs::write(&socket, FOREIGN).unwrap();
+        thread::sleep(SOCKET_CHECK_INTERVAL * 2);
+        assert_eq!(fs::read(&socket).unwrap(), FOREIGN);
+
+        fs::remove_file(&socket).unwrap();
+        wait_until("the socket to be bound again", || {
+            UnixStream::connect(&socket).is_ok()
+        });
+        harness.finish();
     }
 
     #[test]

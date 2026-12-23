@@ -174,6 +174,14 @@ impl Scratch {
         pids
     }
 
+    /// The sockets the holders a test started under this scratch serve.
+    pub fn holder_sockets(&self) -> Vec<PathBuf> {
+        self.left_records()
+            .iter()
+            .map(|record| record.socket().clone())
+            .collect()
+    }
+
     /// Every holder record a test left under this scratch, in any of
     /// [`Self::used_holder_dirs`].
     fn left_records(&self) -> Vec<HolderRecord> {

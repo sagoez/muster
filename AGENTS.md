@@ -736,17 +736,15 @@ pub use state::*;
   more; only holders an earlier muster started still have their sockets in
   its `holders/sock`. A record names its socket's full path, so a holder is
   adopted wherever it bound.
-- A holder binds its socket once and never binds it again. Deleting a live
-  holder's socket, by hand or by a tmp cleaner, leaves that holder
-  unreachable for good: a supervisor already connected keeps its
-  connection and still collects the exit, but once it is gone nothing can
-  connect anew. A later service finds the child only as running
-  unsupervised and stops it by signal, and the holder itself never exits
-  on its own: it stays, holding an exit no one can collect, until it is
-  killed or the machine reboots.
+- A holder's acceptor thread owns its socket. Once a second without a client
+  it looks whether the socket is still at its path, and binds it again, its
+  folders made and checked private, when nothing is there; anything else put
+  there is never taken. Open connections carry on. A holder an earlier
+  muster started never binds again.
 - Service start reads the holder records once, as a `RecordScan`, and
   judges every holder by it with the adoption rule (`is_serving`: pid alive
-  and socket accepts); adoption and both sweeps share that one reading.
+  and socket accepts, a missing socket waited for while the child runs on,
+  since its holder binds it again); adoption and both sweeps share that one reading.
   Every sweep keeps the socket of a holder whose record cannot be read,
   named by the record file's stem, since that holder may well be running;
   such a holder is reported as unreadable, never as running.

@@ -730,6 +730,35 @@ fn a_service_exits_leaving_its_holder_running_and_a_successor_adopts_it() {
     assert!(!alive(pid));
 }
 
+/// A holder whose socket was deleted while no service ran is adopted by the
+/// next one, which starts no second copy.
+#[test]
+fn a_holder_whose_socket_was_deleted_is_adopted() {
+    let mut scratch = Scratch::new();
+    let project = scratch.api_project();
+    let service = scratch.start_service();
+    let pid = scratch.up_running(&project).pid().unwrap().into_inner();
+    let holders = scratch.holders();
+    scratch.stop_service(service);
+
+    let sockets = scratch.holder_sockets();
+    assert_eq!(sockets.len(), 1, "{sockets:?}");
+    fs::remove_file(&sockets[0]).unwrap();
+    let successor = scratch.start_service();
+    wait_until("the adoption to settle", || {
+        *scratch.api(&project).state() == ProcessState::Running
+    });
+    assert_eq!(scratch.api(&project).pid().map(Pid::into_inner), Some(pid));
+    assert_eq!(scratch.holders(), holders);
+
+    scratch.control(&project, ProcessAction::Kill);
+    wait_until("the kill to settle", || {
+        !scratch.api(&project).state().may_be_running()
+    });
+    scratch.stop_service(successor);
+    wait_until("the holder to finish", || scratch.holders().is_empty());
+}
+
 /// A child started after the service has sampled usage runs with the
 /// open-files soft limit the service started with, not the hard limit
 /// `sysinfo` raised the service's own to.

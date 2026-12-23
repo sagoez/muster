@@ -12,7 +12,7 @@ use muster_domain::{
     pty::{PtyError, SpawnRequest},
     value::{OutputCursor, Pid, PositiveDuration, ProcessName, ProjectRoot},
 };
-use muster_os::{process_identity::LocalProcessIdentity, spawn::ensure_working_dir};
+use muster_os::spawn::ensure_working_dir;
 use muster_protocol::{
     holder::{
         ABANDON_TIMEOUT, ClientMessage, ClientRole, HOLDER_READY_TIMEOUT, HolderConfig,
@@ -112,7 +112,7 @@ impl HolderRunner {
             .filter(|record| record.child_pid() == child_pid)
             .collect();
         let live = candidates.iter().position(HolderRecord::is_serving);
-        let surviving = || candidates.iter().position(child_runs);
+        let surviving = || candidates.iter().position(HolderRecord::child_runs);
         live.or_else(surviving)
             .and_then(|index| candidates.into_iter().nth(index))
     }
@@ -204,7 +204,7 @@ impl HolderPool for HolderRunner {
     /// every other such record is deleted.
     fn scan_records(&self) -> RecordScan {
         RecordScan::read(self.dirs.records()).retaining_unserved(|record| {
-            let kept = child_runs(record);
+            let kept = record.child_runs();
             if !kept {
                 let _ = record.remove(self.dirs.records());
             }
@@ -462,12 +462,6 @@ fn collect_exit(
     ClientMessage::CollectExit.write_to(stream)
 }
 
-/// Whether the child `record` names still runs as the same process, as one
-/// that ignores the hangup does after its holder died.
-fn child_runs(record: &HolderRecord) -> bool {
-    LocalProcessIdentity::is_same_process(record.child_pid(), record.child_start_token())
-}
-
 /// Whether the file at `path` was last modified before `instant`. One whose
 /// time cannot be read counts as recent, so it is kept.
 fn modified_before(path: &Path, instant: SystemTime) -> bool {
@@ -554,12 +548,14 @@ mod tests {
     };
     use muster_os::{
         private_dir::PRIVATE_DIR_MODE,
+        process_identity::LocalProcessIdentity,
         signal_target::SignalTarget,
         test_scratch::SHARED_DIR_MODE,
         test_wait::{POLL, WAIT, wait_until},
     };
     use muster_protocol::holder::{
-        LineMatcher, RECORD_EXTENSION, SOCKET_EXTENSION, SPEC_EXTENSION, ServedScreen,
+        LineMatcher, RECORD_EXTENSION, SOCKET_CHECK_INTERVAL, SOCKET_EXTENSION, SPEC_EXTENSION,
+        ServedScreen,
         client::{greet, screen_text},
         ensure_socket_folder, error_path_beside,
     };
@@ -1196,6 +1192,39 @@ mod tests {
 
         assert_eq!(probed.recv_timeout(WAIT), Ok(true));
         assert_eq!(fixture.runner().live_records(), vec![record]);
+        forget_records(&fixture);
+    }
+
+    /// A holder whose socket was deleted counts as serving once it has bound
+    /// it again, and its record is kept.
+    #[test]
+    fn a_deleted_socket_is_waited_for_while_the_child_runs() {
+        let fixture = Fixture::new();
+        fixture.dirs().prepare_sockets().unwrap();
+        let record = save_reused_pid_record(&fixture, own_pid(), own_start_token());
+        let socket = record.socket().clone();
+        let rebinding = thread::spawn(move || {
+            thread::sleep(SOCKET_CHECK_INTERVAL);
+            UnixListener::bind(socket).unwrap()
+        });
+
+        assert!(record.is_serving());
+
+        let _serving = rebinding.join().unwrap();
+        forget_records(&fixture);
+    }
+
+    /// A missing socket is not waited for once the child is gone, so a stale
+    /// record whose holder's pid was reused holds up no start.
+    #[test]
+    fn a_missing_socket_is_not_waited_for_without_the_child() {
+        let fixture = Fixture::new();
+        let record = save_reused_pid_record(&fixture, own_pid(), foreign_start_token());
+        let asked = Instant::now();
+
+        assert!(!record.is_serving());
+
+        assert!(asked.elapsed() < SOCKET_CHECK_INTERVAL);
         forget_records(&fixture);
     }
 

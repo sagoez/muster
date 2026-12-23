@@ -1,7 +1,8 @@
 use strum::Display;
 
 use crate::cli::{
-    command_line::invocation::Invocation, failure::error::CliError, present::emit::fail_command,
+    command_line::invocation::Invocation, failure::error::CliError,
+    present::answer_form::AnswerForm,
 };
 
 /// What a command acts on that no one project owns, each worded as why the
@@ -32,7 +33,7 @@ impl MachineWide {
     /// project it would otherwise ignore.
     pub(super) fn refuse_project(self, invocation: &Invocation<'_>, json: bool) {
         if invocation.project_flag().is_some() {
-            fail_command(json, &CliError::Usage(self.to_string()));
+            AnswerForm::of(json).fail(&CliError::Usage(self.to_string()));
         }
     }
 }

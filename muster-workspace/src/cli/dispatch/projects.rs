@@ -9,10 +9,7 @@ use muster_os::path::{expand_home, home_dir};
 use super::{dispatcher::Dispatcher, ending::YES_FLAG, machine_wide::MachineWide};
 use crate::cli::{
     failure::error::CliError,
-    present::{
-        emit::{fail_command, fail_framed, finish_result, print_result, written},
-        presenter::Presenter,
-    },
+    present::{answer_form::AnswerForm, or_end::OrEnd, presenter::Presenter},
     project::{
         idle_stop_override::IdleStopOverride, project_editor::ProjectEditor,
         project_listing::ProjectListing, projects_command::ProjectsCommand,
@@ -52,10 +49,10 @@ impl Dispatcher<'_> {
                     ProjectListing::every(store.as_ref(), &self.invocation.cwd()?)
                 });
                 match listed {
-                    Ok(listings) => print_result(json, &listings, |listings| {
+                    Ok(listings) => AnswerForm::of(json).print(&listings, |listings| {
                         Self::show(&ProjectListing::report(listings))
                     }),
-                    Err(error) => fail_command(json, &error),
+                    Err(error) => AnswerForm::of(json).fail(&error),
                 }
             },
             Some(ProjectsCommand::Add { folder }) => {
@@ -74,10 +71,9 @@ impl Dispatcher<'_> {
                         .add(&folder, home_dir().as_deref())
                 });
                 match added {
-                    Ok(addition) => print_result(json, &addition, |addition| {
-                        Self::show(&Report::from(addition))
-                    }),
-                    Err(error) => fail_command(json, &error),
+                    Ok(addition) => AnswerForm::of(json)
+                        .print(&addition, |addition| Self::show(&Report::from(addition))),
+                    Err(error) => AnswerForm::of(json).fail(&error),
                 }
             },
             Some(ProjectsCommand::Rm { project, yes }) => {
@@ -85,13 +81,13 @@ impl Dispatcher<'_> {
                     named.ok_or_else(|| CliError::Usage(PROJECTS_RM_UNNAMED.to_string()))
                 }) {
                     Ok(named) => self.remove_project(&named, yes, json),
-                    Err(error) => fail_command(json, &error),
+                    Err(error) => AnswerForm::of(json).fail(&error),
                 }
             },
             Some(ProjectsCommand::Set { project, idle_stop }) => {
                 match self.projects_operand(project) {
                     Ok(named) => self.set_project(named.as_deref(), idle_stop, json),
-                    Err(error) => fail_command(json, &error),
+                    Err(error) => AnswerForm::of(json).fail(&error),
                 }
             },
         }
@@ -134,10 +130,10 @@ impl Dispatcher<'_> {
                 .set_idle_stop(&project, choice)
         });
         match result {
-            Ok(view) => print_result(json, &view, |view| {
-                written(presenter.show(&Report::from(view)));
+            Ok(view) => AnswerForm::of(json).print(&view, |view| {
+                presenter.show(&Report::from(view)).or_end();
             }),
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         }
     }
 
@@ -159,18 +155,18 @@ impl Dispatcher<'_> {
         });
         let (store, target) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         };
         let title = match &target {
             Ok(project) => Title::of_words(PROJECTS_RM_WORDS, project.name()),
             Err(root) => Title::of_folder(PROJECTS_RM_WORDS, root),
         };
-        written(presenter.open(title));
+        presenter.open(title).or_end();
         if !yes {
             match presenter.confirm(REMOVE_QUESTION, false, REMOVE_ASKED, YES_FLAG) {
                 Ok(true) => {},
-                Ok(false) => return written(presenter.conclude(NOTHING_REMOVED)),
-                Err(error) => fail_framed(presenter, json, &error),
+                Ok(false) => return presenter.conclude(NOTHING_REMOVED).or_end(),
+                Err(error) => AnswerForm::of(json).fail_in(presenter, &error),
             }
         }
         let projects = self.project_editor(store.as_ref());
@@ -185,11 +181,13 @@ impl Dispatcher<'_> {
         drop(spinners);
         match result {
             Ok(removal) => {
-                finish_result(json, removal.failed(), &removal, |removal| {
-                    written(presenter.finish(&removal.report(home_dir().as_deref())));
+                AnswerForm::of(json).finish(removal.failed(), &removal, |removal| {
+                    presenter
+                        .finish(&removal.report(home_dir().as_deref()))
+                        .or_end();
                 });
             },
-            Err(error) => fail_framed(presenter, json, &error),
+            Err(error) => AnswerForm::of(json).fail_in(presenter, &error),
         }
     }
 }

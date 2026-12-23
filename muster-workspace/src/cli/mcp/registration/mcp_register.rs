@@ -22,7 +22,7 @@ use crate::cli::{
         plugin_change::PluginChange,
         plugin_commands::{MARKETPLACE, MARKETPLACE_NAME, PLUGIN, PluginCommands},
     },
-    present::emit::emit_line,
+    present::output::Output,
     rows::row::Row,
 };
 
@@ -162,7 +162,7 @@ impl McpRegister {
             "args": [MCP_SUBCOMMAND],
         });
         let entry = serde_json::to_string_pretty(&entry).unwrap_or_default();
-        emit_line(&format!("\"{MCP_CONNECTION_KEY}\": {entry}"));
+        Output::Line(&format!("\"{MCP_CONNECTION_KEY}\": {entry}")).emit();
         Row::warning(ZED_ADD_NOTE).print_on_stderr();
         Ok(())
     }

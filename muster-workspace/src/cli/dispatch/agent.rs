@@ -39,7 +39,7 @@ use crate::cli::{
         },
         session_start::session_start_input::{SESSION_INPUT_WAIT, SessionStartInput},
     },
-    present::emit::{emit_line, fail_command},
+    present::{answer_form::AnswerForm, output::Output},
 };
 
 /// What the context's deadline keeps beyond its waits, in milliseconds: the
@@ -208,7 +208,7 @@ impl Dispatcher<'_> {
     /// folder registered later is found and one entry serves every project.
     pub(super) fn serve_mcp(&self, print_config: bool, agent: Option<String>) {
         if print_config {
-            emit_line(&self.invocation.ports().mcp_config(&this_binary()));
+            Output::Line(&self.invocation.ports().mcp_config(&this_binary())).emit();
             return;
         }
         let launch = self.invocation.store().and_then(|store| {
@@ -230,7 +230,7 @@ impl Dispatcher<'_> {
         });
         let launch = match launch {
             Ok(launch) => launch,
-            Err(error) => fail_command(false, &error),
+            Err(error) => AnswerForm::Lines.fail(&error),
         };
         if let Err(error) = self.invocation.ports().serve_mcp(launch) {
             Self::fail_with(&error);
@@ -266,7 +266,7 @@ impl Dispatcher<'_> {
         match outcome {
             Ok(None) => {},
             Ok(Some(code)) => exit(code),
-            Err(error) => fail_command(false, &error),
+            Err(error) => AnswerForm::Lines.fail(&error),
         }
     }
 }

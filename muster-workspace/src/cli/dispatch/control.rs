@@ -17,11 +17,7 @@ use crate::cli::{
         wait_args::WaitArgs,
     },
     failure::error::CliError,
-    present::{
-        emit::{fail_command, fail_framed, finish_result, written},
-        next_step::NextSteps,
-        presenter::Presenter,
-    },
+    present::{answer_form::AnswerForm, next_step::NextSteps, or_end::OrEnd, presenter::Presenter},
     status::{ActionRows, FailureReason, LineFit, ReasonReader, Title},
 };
 
@@ -41,9 +37,9 @@ impl Dispatcher<'_> {
     ) {
         match result {
             Ok((report, reasons)) => {
-                finish_result(json, report.failed(), &report, |report| {
-                    written(
-                        presenter.finish(
+                AnswerForm::of(json).finish(report.failed(), &report, |report| {
+                    presenter
+                        .finish(
                             &ActionRows::builder()
                                 .done(report)
                                 .reasons(&reasons)
@@ -51,11 +47,11 @@ impl Dispatcher<'_> {
                                 .home(home_dir().as_deref())
                                 .build()
                                 .report(),
-                        ),
-                    );
+                        )
+                        .or_end();
                 });
             },
-            Err(error) => fail_framed(presenter, json, &error),
+            Err(error) => AnswerForm::of(json).fail_in(presenter, &error),
         }
     }
 
@@ -76,7 +72,9 @@ impl Dispatcher<'_> {
         ) -> Result<ActionReport, CliError>,
     ) {
         let project = self.project_or_fail(json);
-        written(presenter.open(Title::of_action(action, project.name())));
+        presenter
+            .open(Title::of_action(action, project.name()))
+            .or_end();
         let mut spinners = presenter.spinners();
         let result = self.invocation.connect().and_then(|client| {
             let report = run(presenter, &client, &project, &mut spinners)?;
@@ -202,7 +200,7 @@ impl Dispatcher<'_> {
             args.name().is_none(),
             Presenter::can_choose_process,
         );
-        let until = condition(&args).unwrap_or_else(|error| fail_command(json, &error));
+        let until = condition(&args).unwrap_or_else(|error| AnswerForm::of(json).fail(&error));
         let project = self.project_or_fail(json);
         let result = self.invocation.connect().and_then(|client| {
             let name = named_or_chosen(&project, args.name().as_ref(), presenter)(
@@ -227,16 +225,16 @@ impl Dispatcher<'_> {
         match result {
             Ok(outcome) => {
                 let failed = outcome.status() != WaitStatus::Matched;
-                finish_result(json, failed, &WaitView::from(&outcome), |_| {
+                AnswerForm::of(json).finish(failed, &WaitView::from(&outcome), |_| {
                     let rows = wait_rows(
                         &outcome,
                         NextSteps::new(project, home_dir().as_deref()),
                         Presenter::Plain.reason_fit(),
                     );
-                    written(Presenter::Plain.body(&rows));
+                    Presenter::Plain.body(&rows).or_end();
                 });
             },
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         }
     }
 

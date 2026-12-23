@@ -3,6 +3,7 @@
 #[cfg(test)]
 pub(crate) mod embedding;
 pub(crate) mod error;
+pub(crate) mod error_chain;
 #[cfg(test)]
 pub(crate) mod wrapped;
 

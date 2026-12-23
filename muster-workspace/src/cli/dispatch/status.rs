@@ -10,8 +10,7 @@ use muster_protocol::service::ProjectStatus;
 
 use super::dispatcher::Dispatcher;
 use crate::cli::{
-    diagnose::doctor::error_chain,
-    failure::error::CliError,
+    failure::{error::CliError, error_chain::ErrorChain},
     present::emit::{emit_line, fail_command, print_result},
     rows::{
         health::Health,
@@ -173,7 +172,7 @@ impl Dispatcher<'_> {
         let store = match self.invocation.store() {
             Ok(store) => store,
             Err(error) => {
-                let why = error_chain(&error);
+                let why = ErrorChain(&error).to_string();
                 return (
                     Vec::new(),
                     roots.map(|root| (root.clone(), why.clone())).collect(),
@@ -185,7 +184,7 @@ impl Dispatcher<'_> {
         for root in roots {
             match store.stack(root) {
                 Ok(stack) => stacks.extend(stack),
-                Err(error) => unread.push((root.clone(), error_chain(&error))),
+                Err(error) => unread.push((root.clone(), ErrorChain(&error).to_string())),
             }
         }
         (stacks, unread)

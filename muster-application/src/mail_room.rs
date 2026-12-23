@@ -278,7 +278,7 @@ mod tests {
 
         let refused = room.send(
             &Outgoing::builder()
-                .sender(recipient().author())
+                .sender(recipient().with_client(Some("claude-code")).author())
                 .recipient(recipient())
                 .project(None)
                 .body(MessageBody::try_new("note to self").unwrap())

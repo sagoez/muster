@@ -114,7 +114,8 @@ pub enum ConfigError {
     /// An agent would send itself a message, which its own hooks would show
     /// it as news.
     #[error(
-        "{agent} is you: a message goes to another agent; keep what you must remember in a note"
+        "{agent} is the name you write under: a message goes to another agent; keep what you \
+         must remember in a note"
     )]
     MailToSelf {
         /// The agent on both ends.

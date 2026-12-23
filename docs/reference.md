@@ -1146,7 +1146,8 @@ herdr pane, so one broadcast never raises a notice for each session of the
 day, and only for 20 seconds, so a herdr that hangs cannot hold the call;
 the rest are `queued`, and their hooks still show it.
 
-A message to its own sender is refused.
+A message to its own sender is refused, also between agents that share one
+name and so one inbox, such as a subagent and its session.
 
 A send to a recipient seen before also wakes it, so an agent sitting at
 its prompt reads its mail without you typing to it first. That

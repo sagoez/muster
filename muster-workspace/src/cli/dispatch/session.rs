@@ -1,0 +1,231 @@
+//! The commands that show a running process: `attach`, `open` and `run`.
+
+use std::process::exit;
+
+use muster_client::{Action, ClientError, this_binary};
+use muster_domain::{
+    project::Project,
+    value::{DetachKey, ProcessName, ProcessRef},
+};
+use muster_os::path::home_dir;
+
+use super::{
+    control::{crashed_runs_reasons, finish_action},
+    ending::project_to_name,
+};
+use crate::cli::{
+    command_line::{cli_exit::CliExit, invocation::Invocation},
+    control::process::running_named_or_chosen,
+    failure::error::CliError,
+    pane::{open::open_here, open_args::OpenArgs},
+    present::{
+        emit::{fail_command, fail_framed, print_result, set_exit_code, written},
+        presenter::Presenter,
+    },
+    session::{
+        attach::attach_named,
+        host::host_terminal::HostTerminal,
+        pump::{announce::Announce, attach_end::AttachEnd},
+    },
+    stack::{run::RunPlan, run_args::RunArgs},
+    status::output,
+};
+
+/// The key that detaches `muster attach`, from the settings.
+///
+/// # Errors
+/// Returns a [`CliError`] when the settings cannot be read.
+fn detach_key(invocation: &Invocation<'_>) -> Result<DetachKey, CliError> {
+    Ok(invocation.store()?.load()?.detach_key().clone())
+}
+
+/// Says an attach's opening line through `presenter`.
+fn announcer(presenter: Presenter) -> Announce {
+    Box::new(move |line: &str| presenter.step(line))
+}
+
+/// Takes over this terminal to show a running process until the detach key,
+/// the process's exit or a signal ends the session; the process is chosen
+/// at a terminal, before the session takes it over, when `name` names none.
+/// The terminal is checked first, so a command without one starts no
+/// service.
+pub(super) fn attach(
+    invocation: &Invocation<'_>,
+    name: Option<&ProcessRef>,
+    read_only: bool,
+    json: bool,
+) {
+    let presenter = Presenter::detect(json);
+    let prepared = HostTerminal::stdio().and_then(|terminal| {
+        if name.is_none() {
+            presenter.can_choose_process()?;
+        }
+        let store = invocation.store()?;
+        let project = invocation.project(store.as_ref())?;
+        Ok((terminal, project, detach_key(invocation)?))
+    });
+    let (terminal, project, detach) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => fail_command(json, &error),
+    };
+    written(presenter.open(&output::attach_title(project.name())));
+    let result = invocation.connect().and_then(|client| {
+        let name = running_named_or_chosen(&client, &project, name, presenter)?;
+        attach_named(
+            client,
+            &project,
+            name.clone(),
+            terminal,
+            read_only,
+            detach,
+            announcer(presenter),
+        )
+        .map(|end| (name, end))
+    });
+    match result {
+        Ok((name, end)) => finish_attach(presenter, &project, &name, read_only, &end),
+        Err(error) => fail_framed(presenter, json, &error),
+    }
+}
+
+/// Closes the frame of an attach to `name` of `project`, `read_only` or
+/// not, with what became of it once the terminal is back, then exits as it
+/// ended: a failed exit fails the command, and a signal that ended the
+/// session ends this process by the same signal.
+fn finish_attach(
+    presenter: Presenter,
+    project: &Project,
+    name: &ProcessName,
+    read_only: bool,
+    end: &AttachEnd,
+) {
+    let failed = match end {
+        AttachEnd::Signalled(_) => true,
+        AttachEnd::Exited(outcome) => outcome.is_failure(),
+        AttachEnd::Detached => false,
+    };
+    if failed {
+        set_exit_code(CliExit::ActionFailed);
+    }
+    if let Some(line) = output::attach_end_line(project.root(), name, read_only, end) {
+        written(presenter.conclude(&line));
+    }
+    match end {
+        AttachEnd::Signalled(signal) => {
+            let _ = signal.resend();
+            exit(CliExit::ActionFailed.code());
+        },
+        AttachEnd::Exited(outcome) if outcome.is_failure() => {
+            exit(CliExit::ActionFailed.code());
+        },
+        AttachEnd::Detached | AttachEnd::Exited(_) => {},
+    }
+}
+
+/// Shows a running process in a new pane of the terminal workspace this
+/// runs in, beside this one, and returns once the pane is open; outside a
+/// workspace, attaches to it here exactly as `muster attach` does.
+pub(super) fn open(invocation: &Invocation<'_>, args: &OpenArgs) {
+    let Some(workspace) = invocation.ports().terminal_workspace() else {
+        attach(
+            invocation,
+            args.name().as_ref(),
+            args.read_only(),
+            args.json(),
+        );
+        return;
+    };
+    let json = args.json();
+    let presenter = Presenter::detect(json);
+    let choosable = if args.name().is_none() {
+        presenter.can_choose_process()
+    } else {
+        Ok(())
+    };
+    let project = choosable.and_then(|()| {
+        let store = invocation.store()?;
+        invocation.project(store.as_ref())
+    });
+    let project = match project {
+        Ok(project) => project,
+        Err(error) => fail_command(json, &error),
+    };
+    written(presenter.open(&output::open_title(project.name())));
+    let result = invocation.connect().and_then(|client| {
+        open_here(
+            &client,
+            &project,
+            args,
+            workspace.as_ref(),
+            &this_binary(),
+            presenter,
+        )
+    });
+    match result {
+        Ok(view) => print_result(json, &view, |view| {
+            written(presenter.conclude(&output::opened_line(view)));
+        }),
+        Err(error) => fail_framed(presenter, json, &error),
+    }
+}
+
+/// Adds a command to a project, starts it under the service and attaches
+/// this terminal to it. Without a terminal, with `--json`, or when the start
+/// failed or the command already ended, it reports the start like `start`
+/// instead. Its arguments, project and the detach key are checked first and
+/// the service reached next, so neither a bad command line nor a service
+/// that cannot start leaves anything added.
+pub(super) fn run_command(invocation: &Invocation<'_>, args: &RunArgs) {
+    let json = args.json();
+    let presenter = Presenter::detect(json);
+    let prepared = invocation.store().and_then(|store| {
+        let plan = RunPlan::prepare(invocation, store.as_ref(), args)?;
+        let attach = match (json, HostTerminal::stdio()) {
+            (false, Ok(terminal)) => Some((terminal, detach_key(invocation)?)),
+            (true, _) | (false, Err(_)) => None,
+        };
+        Ok((store, plan, attach))
+    });
+    let (store, plan, attach) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => fail_command(json, &error),
+    };
+    if let Some(name) = plan.project_name() {
+        written(presenter.open(&output::action_title(Action::Run, &name)));
+    }
+    let name = plan.draft().name().clone();
+    let mut spinners = presenter.spinners();
+    let started = invocation.connect().and_then(|client| {
+        plan.carry_out(&invocation.editor(store.as_ref()), &client, &mut spinners)
+            .map(|(project, report)| (client, project, report))
+    });
+    drop(spinners);
+    let (client, project, report) = match started {
+        Ok(started) => started,
+        Err(error) => fail_framed(presenter, json, &error),
+    };
+    let reasons = if json {
+        Vec::new()
+    } else {
+        crashed_runs_reasons(&client, &project, &report, presenter.reason_width())
+    };
+    let named = project_to_name(invocation, &project);
+    let Some((terminal, detach)) = attach.filter(|_| !report.failed()) else {
+        return finish_action(presenter, json, named, Ok((report, reasons)));
+    };
+    let rows = output::action_rows(&report, &reasons, named, home_dir().as_deref());
+    written(presenter.body(&rows));
+    match attach_named(
+        client,
+        &project,
+        name.clone(),
+        terminal,
+        false,
+        detach,
+        announcer(presenter),
+    ) {
+        Ok(end) => finish_attach(presenter, &project, &name, false, &end),
+        Err(CliError::Client(ClientError::NotRunning(_))) => written(presenter.close(&rows)),
+        Err(error) => fail_framed(presenter, json, &error),
+    }
+}

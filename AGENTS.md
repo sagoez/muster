@@ -126,7 +126,10 @@ What each part does:
   the agent's hooks name it from its session and read back the name its
   server writes as (`cli/mcp/hook_agent.rs`), and the `MailFlags` port, the
   flag each send raises for its recipient (`mail/` beside the service
-  socket) so a mail hook opens the database only when mail waits.
+  socket) so a mail hook opens the database only when mail waits, and the
+  `MailImages` port, muster's own copies of the images messages carry
+  (`mail-images/` in the state directory), each named on its message's
+  last line.
   `muster mcp add|remove` is
   a passthrough to the agent's own plugin commands, with no port between
   (`cli/mcp/registration`): they install or uninstall the plugin in
@@ -230,8 +233,9 @@ What each part does:
   detection for `muster init`), `agents` (`AgentMarkerFiles` behind
   `AgentMarkers`: one marker per running agent in `agents/` of the
   runtime folder; `MailFlagFiles` behind `MailFlags`: one flag per agent
-  with mail in `mail/` of it, both folders checked owner-only through
-  `muster-os`'s `PrivateSubdir`), notifier, the mail notice
+  with mail in `mail/` of it; `MailImageFiles` behind `MailImages`: the
+  images messages carry, in `mail-images/` of the state directory; all
+  three folders checked owner-only through `muster-os`'s `PrivateSubdir`), notifier, the mail notice
   (`DesktopMailNotice`, the `MailNotice` herdr falls back to), metrics,
   listening ports.
 - **`muster-workspace/src/main.rs`** - the composition root. The only place
@@ -317,7 +321,7 @@ muster-workspace/
     cli/               # driving: dispatch.rs routes each command to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; session_start/, the input it reads; inbox/, the mail hook's answer; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, the call judged against the database, Claude Code's memory files and the refusals at the top; quoted.rs, the quoting both share; hook_agent.rs, who a hook works for; hook_run.rs, the stdin, watchdog and output the guard and the inbox share; hook_event.rs, the events they answer; hook_session.rs, the session id every hook is handed), view/, ...)
     exchange/          # the `muster export` / `muster import` file
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
-    agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail
+    agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail; MailImages via one copy per image sent
     detect/            # stack detection for `muster init`
     worktrees/         # `Worktrees` via the git binary (GitWorktrees)
     listening.rs, mail_notice.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs, sleeper.rs (cfg(test): the child every process test watches)

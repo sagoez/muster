@@ -1,4 +1,4 @@
-use std::iter;
+use std::{iter, path::Path};
 
 use getset::CopyGetters;
 use muster_application::MailRoom;
@@ -11,7 +11,7 @@ use muster_domain::{
         AGENT_AROUND_WINDOW, AgentId, Audience, Author, BROADCAST_MAX, Broadcast, BroadcastCopy,
         BroadcastSent, MESSAGE_RETENTION, Message, MessageBody, Outgoing, Reach,
     },
-    port::{LocalState, MailFlags, MailWaker},
+    port::{LocalState, MailFlags, MailImages, MailWaker},
     value::{ONE_DAY, whole},
 };
 use muster_os::clock::epoch_now;
@@ -63,6 +63,9 @@ pub struct MessageRun<'a> {
     /// The flags a send raises.
     #[getset(get_copy = "pub")]
     flags: &'a dyn MailFlags,
+    /// The copies of the images messages carry.
+    #[getset(get_copy = "pub")]
+    images: &'a dyn MailImages,
     /// What wakes the agent a send is for.
     #[getset(get_copy = "pub")]
     waker: &'a dyn MailWaker,
@@ -95,12 +98,28 @@ impl MessageRun<'_> {
         }
         match &self.command {
             None => self.list(),
-            Some(MessageCommand::Send { to, body }) => self.send(to, body),
-            Some(MessageCommand::Broadcast { body }) => {
-                let body = MessageBody::try_new(body).map_err(CliError::InvalidMessage)?;
+            Some(MessageCommand::Send { to, body, image }) => {
+                let recipient = recipient(to)?;
+                self.send(&recipient, self.body(body, image.as_deref())?)
+            },
+            Some(MessageCommand::Broadcast { body, image }) => {
+                let body = self.body(body, image.as_deref())?;
                 self.broadcast(body)
             },
             Some(MessageCommand::Agents { limit }) => self.agents(*limit),
+        }
+    }
+
+    /// The message `body` makes, carrying the image at `image` when given.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidMessage`] for a body out of form, or
+    /// [`CliError::Image`] for an image it cannot carry.
+    fn body(&self, body: &str, image: Option<&Path>) -> Result<MessageBody, CliError> {
+        let body = MessageBody::try_new(body).map_err(CliError::InvalidMessage)?;
+        match image {
+            None => Ok(body),
+            Some(image) => Ok(self.images().attach(&body, image)?),
         }
     }
 
@@ -157,15 +176,13 @@ impl MessageRun<'_> {
     /// when the agent was seen.
     ///
     /// # Errors
-    /// Returns [`CliError::InvalidRecipient`] or [`CliError::InvalidMessage`]
-    /// for a recipient or body out of form, or a store write failure.
-    fn send(&self, to: &str, body: &str) -> Result<Answer, CliError> {
-        let recipient = recipient(to)?;
+    /// Returns a store write failure.
+    fn send(&self, recipient: &AgentId, body: MessageBody) -> Result<Answer, CliError> {
         let message = Outgoing::builder()
             .sender(Author::human())
             .recipient(recipient.clone())
             .project(None)
-            .body(MessageBody::try_new(body).map_err(CliError::InvalidMessage)?)
+            .body(body)
             .audience(Audience::One)
             .build();
         let dispatched = MailRoom::builder()
@@ -187,7 +204,7 @@ impl MessageRun<'_> {
                 MessageWords::NeverSeen.to_string(),
             ));
         }
-        Answer::of(rows, &MessageSent::of(&recipient, &dispatched))
+        Answer::of(rows, &MessageSent::of(recipient, &dispatched))
     }
 
     /// Sends `body` from the CLI to every agent seen lately in the
@@ -367,10 +384,12 @@ fn sender(author: &Author) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use muster_domain::{
         coordination::{
             MailArrival,
-            testing::{FakeMailFlags, RecordingWaker},
+            testing::{FakeMailFlags, FakeMailImages, RecordingWaker},
         },
         port::{Mailbox, StackStore},
         terminal_workspace::PaneAddress,
@@ -408,6 +427,7 @@ mod tests {
             .cursor(None)
             .state(store)
             .flags(flags)
+            .images(&FakeMailImages)
             .waker(waker)
             .project_named(false)
             .target(elsewhere())
@@ -439,6 +459,7 @@ mod tests {
         let command = MessageCommand::Send {
             to: to.to_string(),
             body: body.to_string(),
+            image: None,
         };
         run(Some(command), None, store, flags, waker)
     }
@@ -509,6 +530,7 @@ mod tests {
         let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
         let command = MessageCommand::Broadcast {
             body: "main is red".to_string(),
+            image: None,
         };
 
         let answer = MessageRun::builder()
@@ -518,6 +540,7 @@ mod tests {
             .cursor(None)
             .state(&store)
             .flags(&flags)
+            .images(&FakeMailImages)
             .waker(&waker)
             .project_named(true)
             .target(Ok(ProjectTarget::Unregistered(root)))
@@ -535,9 +558,32 @@ mod tests {
         assert!(listed.shown().contains(&marker), "{}", listed.shown());
         let command = MessageCommand::Broadcast {
             body: "main is red".to_string(),
+            image: None,
         };
         let outside = run(Some(command), None, &store, &flags, &waker);
         assert!(outside.is_err(), "{outside:?}");
+    }
+
+    /// An image's copy is named at the end of the message, and a file that
+    /// is no image sends nothing.
+    #[test]
+    fn a_send_carries_its_image() {
+        let (store, _scratch) = fresh_store();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        for image in ["/shots/a.png", "/shots/secret.env"] {
+            let command = MessageCommand::Send {
+                to: BOB.to_string(),
+                body: "look".to_string(),
+                image: Some(PathBuf::from(image)),
+            };
+            let sent = run(Some(command), None, &store, &flags, &waker);
+            assert_eq!(sent.is_ok(), image.ends_with("png"), "{sent:?}");
+        }
+
+        let listed = run(None, None, &store, &flags, &waker).unwrap();
+        let messages = listed["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["body"], "look\n\n[image: /kept/a.png]");
     }
 
     /// `muster message agents` with a default page.
@@ -584,6 +630,7 @@ mod tests {
             .cursor(None)
             .state(&store)
             .flags(&flags)
+            .images(&FakeMailImages)
             .waker(&waker)
             .project_named(true)
             .target(elsewhere())
@@ -695,6 +742,7 @@ mod tests {
             Some(MessageCommand::Send {
                 to: BOB.to_string(),
                 body: "deploy is done".to_string(),
+                image: None,
             }),
             None,
             None,

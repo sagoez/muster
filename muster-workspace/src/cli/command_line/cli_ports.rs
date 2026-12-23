@@ -4,7 +4,7 @@ use muster_client::{OpenedState, ServiceAccess};
 use muster_domain::{
     config::ConfigError,
     port::{
-        AgentMarkers, LocalState, MailFlags, MailWaker, PaneOccupant, SettingsReader,
+        AgentMarkers, LocalState, MailFlags, MailImages, MailWaker, PaneOccupant, SettingsReader,
         ShellRegistry, StateChangeNotifier, TerminalWorkspace, Worktrees,
     },
     value::{Pid, ProjectRoot},
@@ -66,6 +66,12 @@ pub trait CliPorts: Sync {
 
     /// The flags telling an agent's hooks that mail waits for it.
     fn mail_flags(&self) -> Arc<dyn MailFlags>;
+
+    /// The copies of the images messages carry.
+    ///
+    /// # Errors
+    /// Returns [`NoStateDir`] when no state directory can be resolved.
+    fn mail_images(&self) -> Result<Arc<dyn MailImages>, NoStateDir>;
 
     /// What wakes an agent mail was sent to, telling the user instead when
     /// it cannot and `settings` allow desktop notifications.

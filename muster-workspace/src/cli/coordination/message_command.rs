@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::Subcommand;
 use muster_client::PageSize;
 
@@ -14,6 +16,9 @@ pub enum MessageCommand {
         to: String,
         /// What to tell it.
         body: String,
+        /// An image to go with it: a PNG, JPEG, GIF or WebP file, copied.
+        #[arg(long, value_name = "FILE")]
+        image: Option<PathBuf>,
     },
     /// Send every agent seen lately in the project a message.
     ///
@@ -23,6 +28,9 @@ pub enum MessageCommand {
     Broadcast {
         /// What to tell them.
         body: String,
+        /// An image to go with it: a PNG, JPEG, GIF or WebP file, copied.
+        #[arg(long, value_name = "FILE")]
+        image: Option<PathBuf>,
     },
     /// List the agents seen lately, the most recently seen first.
     Agents {

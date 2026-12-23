@@ -98,7 +98,8 @@ pub fn agent_message(error: &ToolError) -> String {
         ToolError::UnknownTodo { .. } => format!("{error}; {}", AgentHint::ListTodos),
         ToolError::UnknownValue { .. } => format!("{error}; {}", AgentHint::ListValues),
         ToolError::UnknownProject { .. } => format!("{error}; {}", AgentHint::PassProject),
-        ToolError::NoProjectHere { .. }
+        ToolError::Image(_)
+        | ToolError::NoProjectHere { .. }
         | ToolError::Unregistrable { .. }
         | ToolError::InvalidProject(_)
         | ToolError::OutsideBase { .. }

@@ -71,7 +71,8 @@ impl MusterMcp {
             next tool call, prompt or stop; it is not interrupted mid-call, and an agent without \
             those hooks only reads it with message_list. An agent idle at an empty prompt in a \
             herdr pane is prompted to read it; one that cannot be prompted may get the user a \
-            desktop notice instead. Takes to, the agent's name as message_agents lists it, and body, at most <message-body-max-bytes> bytes. Messages \
+            desktop notice instead. Takes to, the agent's name as message_agents lists it, and body, at most <message-body-max-bytes> bytes, and \
+            image, the absolute path of a picture to show it. Messages \
             reach agents of any project on this machine and are kept for \
             <message-retention-days> days. A send to an agent with <mail-waiting-max> messages \
             it has not read is refused until it reads some. Returns {sent_to, seen, reached, reason}, with you (the label your \
@@ -92,6 +93,7 @@ impl MusterMcp {
         let me = self.identity.author();
         let sent = self
             .blocking(move |deps| {
+                let body = deps.with_image(body, arg.image().as_deref())?;
                 let message = Outgoing::builder()
                     .sender(me)
                     .recipient(to)
@@ -113,8 +115,8 @@ impl MusterMcp {
             <agent-around-hours> hours a copy of one message, at most <broadcast-max> agents, the \
             most recently seen first. For what they all must know now, such as a broken main \
             branch or a freed port; tell one agent with message_send, and keep what should last \
-            in a note. Takes body, at most <message-body-max-bytes> bytes, and project, this one \
-            by default. Each copy arrives as message_send's does, though \
+            in a note. Takes body, at most <message-body-max-bytes> bytes, image, the absolute \
+            path of a picture to show them, and project, this one by default. Each copy arrives as message_send's does, though \
             only an agent in a herdr pane is woken, marked as a broadcast that \
             needs a reply only from an agent it concerns. Returns {sent: [{sent_to, seen, \
             reached, reason}], refused: [{to, error}], not_tried, more}: refused names the \
@@ -129,11 +131,12 @@ impl MusterMcp {
         let since = epoch_now().before(AGENT_AROUND_WINDOW);
         let report = self
             .blocking(move |deps| {
+                let target = deps.project(arg.project().as_deref())?.root().clone();
                 let broadcast = Broadcast::builder()
                     .sender(me)
                     .origin(home(deps))
-                    .target(deps.project(arg.project().as_deref())?.root().clone())
-                    .body(body)
+                    .target(target)
+                    .body(deps.with_image(body, arg.image().as_deref())?)
                     .build();
                 let waker = deps.mail_waker();
                 let sent = deps.mail_room().broadcast(

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use muster_client::{ClientError, FailureKind, RefusedFolder, ResolveError, open::attach_hint};
 use muster_domain::{
     config::{ConfigError, McpStackEdits, SettingKey},
+    coordination::MailImageError,
     value::{NameProblem, ProcessName, ProjectRoot, ValueParseError, printable},
 };
 use muster_protocol::holder::PatternError;
@@ -46,6 +47,9 @@ pub enum ToolError {
     /// Stored state refused or could not be used.
     #[error(transparent)]
     Config(#[from] ConfigError),
+    /// A message cannot carry the image it was given.
+    #[error(transparent)]
+    Image(#[from] MailImageError),
     /// No registered project contains the folder a call resolved from.
     #[error(
         "no muster project contains {}; pass project, or register this folder with \
@@ -250,6 +254,8 @@ impl ToolError {
             Self::UnknownNote { .. } => FailureKind::UnknownNote,
             Self::UnknownTodo { .. } => FailureKind::UnknownTodo,
             Self::UnknownValue { .. } => FailureKind::UnknownKey,
+            Self::Image(MailImageError::NotKept(_)) => FailureKind::Io,
+            Self::Image(_) => FailureKind::InvalidInput,
             Self::NothingToChange(_) => FailureKind::Usage,
             Self::Unregistrable {
                 why: RefusedFolder::HoldsProject(_) | RefusedFolder::InsideProject(_),
@@ -298,6 +304,7 @@ impl ToolError {
             | Self::UnknownTodo { valid, .. }
             | Self::UnknownValue { valid, .. } => valid.clone(),
             Self::Config(_)
+            | Self::Image(_)
             | Self::NoProjectHere { .. }
             | Self::Unregistrable { .. }
             | Self::InvalidProject(_)

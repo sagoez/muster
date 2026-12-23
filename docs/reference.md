@@ -272,8 +272,8 @@ settings.
 | `muster note` / `todo` / `kv` | Read and write the project's shared notes, todos and key-value state, paged with `--limit` (50 by default, at most 200) and `--cursor` |
 | `muster lock` / `lock release <name>` | List agents' locks, or clear one left behind |
 | `muster message [--to AGENT]` | List the messages agents sent each other on this machine, oldest first, paged with `--limit` and `--cursor` (see [Mail](#mail)) |
-| `muster message send <agent> <body>` | Send an agent a message, which its hooks show it, credited to the muster CLI |
-| `muster message broadcast <body>` | Send every agent seen in the project in the last 24 hours a copy of one message, at most 20 agents; the one `message` command that takes `--project` |
+| `muster message send <agent> <body> [--image FILE]` | Send an agent a message, which its hooks show it, credited to the muster CLI; `--image` sends a picture with it (see [Mail](#mail)) |
+| `muster message broadcast <body> [--image FILE]` | Send every agent seen in the project in the last 24 hours a copy of one message, at most 20 agents; the one `message` command that takes `--project` |
 | `muster message agents` | List the agents seen in the last 24 hours, the most recently seen first |
 | `muster wakes [--limit N]` | List how the newest wakes of agents' mail went: prompted, mid-turn or the user told and why, each marked as a send's wake or the service's retry; the newest 500 are kept |
 | `muster worktrees [--remove]` | List the project's git worktrees, each marked main, safe (clean, every commit on a remote), dirty, unpushed, locked (git refuses to remove it), missing (its folder is gone; `git worktree prune` clears it) or in use (a process runs inside it); `--remove` removes every safe one and never any other, goes on past one git refuses (listed as `failed` in the JSON), and deletes the ignored files of a safe worktree, such as a `.env` |
@@ -1199,6 +1199,15 @@ it sent them over an hour ago, by name and nothing of the bodies.
 `muster wakes` lists the newest 500 wakes: each send's wake and the retry that
 ended a wait, with how far it got. Retries that still find the agent working
 are not logged.
+
+A message can carry one image, `message_send`'s and `message_broadcast`'s
+`image` or `--image`: a PNG, JPEG, GIF or WebP file of at most 10 MiB, told by
+what it holds and never by its name, so no other file goes along by mistake.
+muster copies it into `mail-images/` in its state directory, for you alone to
+read, and names the copy on the message's last line, `[image: <path>]`, which
+counts towards the message's 2000 bytes. The recipient opens that path with
+its own tools. A copy is dropped after 7 days, as the message is, and past the
+newest 100.
 
 A reply wakes its recipient like any other message, so two agents can keep
 each other going. muster does not cap that: the letter tells each agent to

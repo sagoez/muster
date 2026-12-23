@@ -1,7 +1,7 @@
 use std::{env, ffi::c_int, panic, path::Path, process, sync::Arc};
 
 use muster::{
-    agents::{AgentMarkerFiles, MailFlagFiles},
+    agents::{AgentMarkerFiles, MailFlagFiles, MailImageFiles},
     cli::{self, CliPorts, EndingSignal, McpLaunch, ViewLaunch, ViewStarted},
     error::MusterError,
     listening::OsListeningPorts,
@@ -19,9 +19,9 @@ use muster_client::{
 use muster_domain::{
     config::ConfigError,
     port::{
-        AgentMarkers, LocalState, MailFlags, MailWaker, NoWakeRetry, Notifier, PaneOccupant,
-        PortOccupants, SettingsReader, ShellRegistry, StateChangeNotifier, TerminalWorkspace,
-        WakeRetry, Worktrees,
+        AgentMarkers, LocalState, MailFlags, MailImages, MailWaker, NoWakeRetry, Notifier,
+        PaneOccupant, PortOccupants, SettingsReader, ShellRegistry, StateChangeNotifier,
+        TerminalWorkspace, WakeRetry, Worktrees,
     },
     value::{Pid, ProjectRoot},
 };
@@ -128,6 +128,10 @@ impl CliPorts for LocalPorts {
         mail_flags()
     }
 
+    fn mail_images(&self) -> Result<Arc<dyn MailImages>, NoStateDir> {
+        Ok(Arc::new(MailImageFiles::under(&state_dir()?)))
+    }
+
     fn mail_waker(&self, settings: Arc<dyn SettingsReader + Send + Sync>) -> Arc<dyn MailWaker> {
         Arc::new(mail_waker(
             settings,
@@ -207,6 +211,7 @@ fn serve_mcp(launch: McpLaunch) -> Result<(), MusterError> {
         .mailbox(Arc::new(store.clone()))
         .ledger(Arc::new(store.clone()))
         .mail_flags(mail_flags())
+        .mail_images(Arc::new(MailImageFiles::under(&state_dir()?)))
         .mail_waker(Arc::new(mail_waker(
             Arc::new(store.clone()),
             Arc::new(ServiceWakeRetry::new(service.clone())),

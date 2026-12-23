@@ -37,7 +37,7 @@ mod tests {
     use muster_domain::coordination::AgentId;
 
     use super::CONTEXT_MAX_BYTES;
-    use crate::cli::mcp::context::{agent_line::AgentLine, session_context::printed_lines};
+    use crate::cli::mcp::context::{agent_line::AgentLine, printed_lines::PrintedLines};
 
     /// The least an empty pipe holds: one page, on every system muster
     /// runs on.
@@ -52,10 +52,11 @@ mod tests {
     #[test]
     fn the_context_fits_an_empty_pipe() {
         let longest = AgentId::parse(&LONG_PART.repeat(LONG_REPEAT)).unwrap();
-        let printed = printed_lines(&[
+        let printed = PrintedLines(&[
             AgentLine::naming(&longest),
             LONG_PART.repeat(CONTEXT_MAX_BYTES),
-        ]);
+        ])
+        .to_string();
 
         assert!(printed.len() <= SMALLEST_PIPE_BYTES, "{}", printed.len());
     }

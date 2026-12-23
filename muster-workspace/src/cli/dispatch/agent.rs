@@ -22,7 +22,8 @@ use crate::cli::{
         context::{
             agent_line::AgentLine,
             fence::Fence,
-            session_context::{CONTEXT_DEADLINE, NOT_A_PROJECT, printed_lines, session_context},
+            printed_lines::PrintedLines,
+            session_context::{CONTEXT_DEADLINE, NOT_A_PROJECT, SessionContext},
         },
         guard::{
             hook_answer::HookAnswer,
@@ -89,7 +90,7 @@ impl Dispatcher<'_> {
         if !printed.is_empty() {
             let _ = io::stdout()
                 .lock()
-                .write_all(printed_lines(&printed).as_bytes());
+                .write_all(PrintedLines(&printed).to_string().as_bytes());
         }
     }
 
@@ -127,9 +128,14 @@ impl Dispatcher<'_> {
             .ok()
             .and_then(OpenedState::current)?;
         match self.invocation.project(store.as_ref()) {
-            Ok(project) => {
-                session_context(store.as_ref(), &project, epoch_now(), &Fence::fresh()).ok()
-            },
+            Ok(project) => SessionContext::builder()
+                .store(store.as_ref())
+                .project(&project)
+                .now(epoch_now())
+                .fence(&Fence::fresh())
+                .build()
+                .text()
+                .ok(),
             Err(CliError::NotAProject { .. }) => self
                 .invocation
                 .target(store.as_ref())

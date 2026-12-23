@@ -450,9 +450,9 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
         Some(Command::Wakes { limit, json }) => print_answer(
             json,
             CommandName::Wakes,
-            invocation
-                .store()
-                .and_then(|store| WakesRun::new(store.as_ref(), limit).run()),
+            invocation.store().and_then(|store| {
+                WakesRun::new(store.as_ref(), limit, invocation.project_flag()).run()
+            }),
         ),
         Some(Command::Worktrees { remove, json }) => {
             let mode = if remove {

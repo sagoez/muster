@@ -355,8 +355,11 @@ mod tests {
         let ledger = str::from_utf8(ledger).unwrap();
         let kinds = LedgerKind::iter().map(|kind| kind.to_string());
         let statuses = TodoStatus::iter().map(|status| status.to_string());
-        let trackers = TrackerKind::iter().map(|kind| kind.to_string());
-        for name in kinds.chain(statuses).chain(trackers) {
+        for kind in TrackerKind::iter() {
+            let entry = format!("\n  \"{kind}\": \"{}\",", kind.name());
+            assert!(ledger.contains(&entry), "{LEDGER_MODULE} lacks {kind}");
+        }
+        for name in kinds.chain(statuses) {
             let entry = format!("\n  \"{name}\": \"");
             assert!(ledger.contains(&entry), "{LEDGER_MODULE} lacks {name}");
         }

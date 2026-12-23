@@ -27,6 +27,9 @@ pub(crate) enum TrackerWords {
     /// Answers a resume of a project that was not paused.
     #[strum(serialize = "the tracker is not paused")]
     NotPaused,
+    /// Refuses a site out of form.
+    #[strum(serialize = "not a Jira Cloud site, such as acme.atlassian.net:")]
+    NotASite,
     /// Refuses a team key out of form.
     #[strum(serialize = "not a team key, such as ENG:")]
     NotATeam,

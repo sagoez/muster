@@ -87,7 +87,7 @@ client; `muster-workspace` uses all thirteen.
 | `muster-mcp` | the MCP server | tokio, rmcp and schemars stay inside it. |
 | `muster-web` | `muster view`: the floor model, the live hub and its pollers, its HTTP server, gate and token, routes, the embedded page | httparse and the embedded front end stay inside it. |
 | `muster-herdr` | `HerdrWorkspace`, `HerdrMailWaker` | An outside system's adapter that knows only domain ports; stands alone. |
-| `muster-tracker` | `Linear`, the `IssueTracker` over its GraphQL API; `ShellToken`, which runs a token command | The TLS stack stays inside it, and it knows only domain ports. |
+| `muster-tracker` | `PublicTrackers`, the `Trackers` over Linear's GraphQL API and Jira Cloud's REST API, which share one HTTP client; `ShellToken`, which runs a token command | The TLS stack stays inside it, and it knows only domain ports. |
 | `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, the mail notice, metrics, listening ports, git worktrees | It ships. |
 
 **Crate or module?** Default to a module. A new crate needs one of: its
@@ -208,7 +208,7 @@ What each part does:
   whether mail still waits, tries the wake of an agent that was mid-turn
   again and logs the retry that ends the wait (`wake_log`, newest 500), and
   on start resumes the retries that log shows unfinished; through
-  `DeliveryQueue`, `IssueTracker` and `TokenSource`, the `LedgerSender` thread
+  `DeliveryQueue`, `Trackers` and `TokenSource`, the `LedgerSender` thread
   posts what waits in `ledger_deliveries` as comments on the issues todos are
   linked to, looking for a comment whose answer was lost before it posts it
   again, and pauses a project whose token is rejected twice or may not
@@ -228,7 +228,7 @@ What each part does:
   `ShellFiles`, the shell records and pending notes kept under `shells/` in
   the state directory, behind the `ShellRegistry` port.
   `muster __shell-report` is the hidden command the hook runs.
-- **Driven adapters** - `muster-tracker` (`IssueTracker` over Linear's API and
+- **Driven adapters** - `muster-tracker` (`Trackers` over Linear's and Jira Cloud's APIs and
   `TokenSource` over the shell), `muster-store` (one `SqliteStore` implements
   every store port; its schema holds the `process_ports` table of declared
   ports, the `process_after` table of each process's start order and the
@@ -284,7 +284,7 @@ muster-domain/src/
   occupancy/           # which shell is in which project: Occupancy; shells/ (ShellRecord), projects/
   pty/                 # SpawnRequest, PtySize, process output and exit outcomes
   terminal_workspace/  # SplitDirection, PaneFocus, PaneCommand, PaneRequest, OpenedPane, PaneLeft, WorkspaceProbe, WorkspaceError, ...: what a pane beside the caller needs
-  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), tracking/ (TrackerStore, DeliveryQueue, IssueTracker, TokenSource), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker, MailNotice, PauseNotice, WakeRetry)
+  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), tracking/ (TrackerStore, DeliveryQueue, IssueTracker, Trackers, TokenSource), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker, MailNotice, PauseNotice, WakeRetry)
   text/                # ValueList, ListForm, Mark: values listed in a sentence, never joined by hand
   value/               # validated newtypes: naming/ (ProcessName, ...), definition/ (EnvName, ...), terminal/, log/, time/, ids/ (ProjectRoot, Pid, ...)
   project.rs, settings.rs, color_scheme.rs, notification.rs
@@ -294,7 +294,7 @@ muster-os/src/         # clock, sanitize; process/ (child groups, bounded helper
 muster-terminal/src/   # parser/ (the bounded vte parser), emulation/ (the VT emulator), snapshot/, keys/ (keyboard tracker), log/ and drawing/ (log line renderer)
 muster-store/src/      # SqliteStore; its row modules in state/, coordination/ and history/
   migrations/          # the numbered schema migrations
-muster-tracker/src/    # IssueTracker via Linear's GraphQL API (linear/), TokenSource via a shell command
+muster-tracker/src/    # Trackers via Linear's GraphQL API (linear/) and Jira Cloud's REST API (jira/) over one HTTP client (http.rs), TokenSource via a shell command
 muster-herdr/src/      # TerminalWorkspace and MailWaker via the herdr CLI; the code that runs the herdr binary
 muster-protocol/src/
   wire/                # the DTOs domain values travel as: encoding/ (WireForm, the serde with-modules), coordination/ (the export file's entries), process/, project/, shell/
@@ -378,6 +378,8 @@ Chosen libraries (extend deliberately, same rules apply):
 | Readiness and wait HTTP probes; the tracker's API, over `rustls` in `muster-tracker` alone | `ureq` |
 | `muster view`'s request heads, on its own std `TcpListener` server (no async runtime, no HTTP framework) | `httparse` |
 | Opening the view in the default browser | std `Command` over a non-empty `$BROWSER` alone (its failure is reported), and only when it is unset or empty `xdg-open`, `wslview`, `sensible-browser` and `x-www-browser` (`open` on macOS) until one works, in a process group of its own, which no crate offers |
+| The basic authorization Jira takes | `base64` |
+| Reading when a Jira comment was created | `chrono` |
 | Decoding the view's log query values, exactly once | `percent-encoding` |
 | The view's page | Preact, htm and @preact/signals, vendored as ES modules under `muster-web/assets` with each licence beside it, embedded in the binary; no build step, no bundler, no Node at install |
 | The view's page tests (dev only, `muster-web/page-tests`) | `@playwright/test` on Node through mise |
@@ -531,7 +533,8 @@ uses, its case attribute is kebab-case: `#[strum(serialize_all =
 outside muster fixes, spelled on each variant with `#[strum(serialize =
 "...")]`: `muster_mcp::ToolName`, MCP tool names agents call in snake_case,
 muster-mcp's `ArgField`, the snake_case argument names agents pass them,
-muster-tracker's `LinearErrorType`, the types Linear gives its errors, the
+muster-tracker's `LinearErrorType`, the types Linear gives its errors, and
+`InternalProjectType`, the types Jira gives its projects, the
 guard's `HookTool`, the tool names agents send its hook, the hooks'
 `HookEvent`, the hook event names agents send them, and the store's column
 enums (`ProcessColumn`, `SettingsColumn`), the column names a shipped

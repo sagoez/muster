@@ -1,6 +1,6 @@
 use std::iter;
 
-use muster_domain::coordination::LedgerEntry;
+use muster_domain::{coordination::LedgerEntry, value::printable};
 
 /// Keeps the character after it from formatting anything.
 const ESCAPE: char = '\\';
@@ -39,8 +39,10 @@ fn plain(text: &str) -> String {
         .join(LINE_BREAK)
 }
 
-/// `line` as Markdown that shows it as it is.
+/// `line` as Markdown that shows it as it is, each character that shows as
+/// nothing or reorders the rest written out.
 fn plain_line(line: &str) -> String {
+    let line = printable(line);
     let words = line.trim_start();
     let indent = line.chars().count() - words.chars().count();
     let mut plain: String = iter::repeat_n(HARD_SPACE, indent).collect();
@@ -75,6 +77,7 @@ mod tests {
         );
         assert_eq!(plain("a\r\r    b"), plain("a\n\n    b"));
         assert_eq!(plain("a\r\nb"), plain("a\nb"));
+        assert_eq!(plain("a\u{202e}b"), "a\\\\u\\{202e\\}b");
     }
 
     /// Linear's own address never stays whole, in any case.

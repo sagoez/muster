@@ -281,6 +281,7 @@ settings.
 | `muster ledger [--todo ID] [--agent A] [--kind K]` | List what agents recorded about their work in this project, oldest first, paged with `--limit` and `--cursor` |
 | `muster tracker` | Show the issue tracker this project's ledger is sent to, and each linked todo with how many of its entries were sent, wait or were refused (see [Sending the ledger to a tracker](#sending-the-ledger-to-a-tracker)) |
 | `muster tracker connect linear --team KEY --token-command CMD` | Send the ledger of linked todos to that team's issues |
+| `muster tracker connect jira --site HOST --team KEY --token-command CMD` | The same, to the issues of a Jira Cloud project |
 | `muster tracker resume` / `disconnect` | Send again after a pause, or stop sending and unlink every todo |
 | `muster todo link <id> <issue>` / `todo unlink <id>` | Link a todo to an existing issue, or unlink it |
 | `muster coordination export\|import` | Move the coordination state as YAML |
@@ -1251,48 +1252,67 @@ The page fits a phone's width too.
 ### Sending the ledger to a tracker
 
 A ledger stays on this machine unless you connect its project to an issue
-tracker. Linear is the one supported:
+tracker, Linear or Jira Cloud:
 
 ```bash
 muster tracker connect linear --team ENG --token-command 'op read op://dev/linear/token'
 muster todo link <todo-id> ENG-123
 ```
 
+```bash
+muster tracker connect jira --site acme.atlassian.net --team SHOP \
+  --token-command 'printf "%s:%s" you@example.com "$(op read op://dev/jira/token)"'
+muster todo link <todo-id> SHOP-123
+```
+
 From then on each `intent`, `decision` and `handover` on a linked todo is
 posted as a comment on its issue, in ledger order, those recorded before the
 link included. A `status` entry is never sent. Everyone who can read the issue
-can read them, as text only: muster escapes what would format it, and breaks
-up `@` names and Linear's own addresses so they mention no one. It goes one way. muster reads nothing back, creates no issue, and
-sends nothing for a todo that is not linked.
+can read them, as text only, mentioning no one: Jira gets it as plain text
+nodes, and for Linear muster escapes what would format it and breaks up `@`
+names and Linear's own addresses. It goes one way: muster reads nothing back,
+creates no issue, and sends nothing for a todo that is not linked.
 
-- **The token** is a Linear API key, and needs to read issues and create
-  comments. muster stores the command that prints it, never the token, so
-  do not write the token into the command. The service runs the command
-  through `sh` with no input, for at most 60 seconds, when it first needs the
-  token and again when Linear rejects it, and keeps the token in memory only.
-  Only the CLI sets the command; no MCP tool does, and no output shows it
-  back. While it runs it stands in the process list, as any shell command does.
-  Requests go through the proxy that `ALL_PROXY` or `HTTPS_PROXY` named in the
-  shell that started the service.
-- **One team.** A todo links only to issues of the team you named. An issue
-  that moves to another team later takes no more entries; connect that team
-  and link the issue's new key, and what it was sent before is not sent again.
-  A key that names an issue in another Linear workspace too counts as the same
-  issue, so what the first one was sent does not go to the second.
+- **The token** needs to read issues and create comments. For Linear it is an
+  API key. For Jira the command prints `email:token`, the account's email and
+  an API token made without scopes; one made with scopes works only through
+  another address, which muster does not use. Jira tokens expire within a
+  year. muster stores the command that prints it, never the token, so do not
+  write the token into the command. The service runs the command through `sh`
+  with no input, for at most 60 seconds, when it first needs the token and
+  again when the tracker rejects it, and keeps the token in memory only. Only
+  the CLI sets the command; no MCP tool does, and no output shows it back.
+  While it runs it stands in the process list, as any shell command does.
+  Requests go through the proxy that `ALL_PROXY`, `HTTPS_PROXY` or
+  `HTTP_PROXY` named in the shell that started the service.
+- **One team**, or one Jira project. A todo links only to issues of the one
+  you named. An issue that moves to another team later takes no more entries;
+  connect that team and link the issue's new key, and what it was sent before
+  is not sent again. A key that names an issue in another Linear workspace,
+  Jira site or tracker too counts as the same issue, so what the first one was
+  sent does not go to the second.
+- **Customers.** Only Jira's software, business and product discovery projects
+  are sent to, since customers may read the comments of any other type, such
+  as a service project. Moving an issue into one later may show them what it
+  was sent before; it is sent nothing more.
 - **Delivery** is the service's, in the background, and waits in the database
-  while the service is stopped. An entry Linear does not answer for is tried
-  again after 30 seconds, then at growing intervals up to an hour, holding
-  only its own issue; before trying again muster looks for the comment, so a
-  lost answer never posts one twice. One Linear refuses is marked with the
-  reason and passed over; unlink the todo and link it again to try it once
-  more. `muster tracker` shows why the newest entry that failed did.
+  while the service is stopped. An entry the tracker does not answer for is
+  tried again after 30 seconds, then at growing intervals up to an hour,
+  holding only its own issue; before trying again muster looks for the
+  comment, so a lost answer does not post one twice. One the tracker refuses
+  is marked with the reason and passed over; unlink the todo and link it again
+  to try it once more. Jira says the same of an issue that is gone and of one
+  the token may not see, so those entries are tried again rather than refused.
+  `muster tracker` shows why the newest entry that failed did.
 - **Stopping.** `muster todo unlink`, `muster tracker disconnect` and deleting
   the todo drop what was not sent, a handover recorded just before included.
-  Only a comment already on its way to Linear may still appear.
-- **A pause.** When the command prints no token, Linear rejects a fresh one,
-  or it does not let the token comment, nothing more is sent, and a desktop
-  notification and `muster notices` say so once. Fix it, then run `muster
-  tracker resume`.
+  Only a comment already on its way to the tracker may still appear.
+- **A pause.** When the command prints no token or one of another form, the
+  tracker rejects a fresh one, or it does not let the token comment anywhere
+  in the project, nothing more is sent, and a desktop notification and `muster
+  notices` say so once. Fix it, then run `muster tracker resume`. A Jira issue
+  that alone takes no comments, as a closed one may not, holds back only its
+  own entries, and `muster tracker` says so.
 
 Agents link and unlink todos with `todo_link` and `todo_unlink`, and read how
 delivery stands with `tracker_status`.

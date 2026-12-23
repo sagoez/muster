@@ -142,6 +142,11 @@ impl FakeQueue {
         self.0.locked()[0].queue(issue, text);
     }
 
+    /// Lets the first project send again after a pause.
+    pub(in crate::tracking) fn resume(&self) {
+        self.0.locked()[0].paused = false;
+    }
+
     /// Unlinks every todo of the first project.
     pub(in crate::tracking) fn unlink(&self) {
         self.0.locked()[0].waiting.clear();

@@ -1,27 +1,21 @@
-use std::time::Duration;
-
 use muster_domain::{
     coordination::{
-        CommentId, FoundIssue, IssueReference, IssueUrl, NewComment, TeamKey, TrackedIssue,
-        TrackerFailure, TrackerIssueId, TrackerToken,
+        CommentId, IssueReference, NewComment, SoughtComments, TrackedIssue, TrackerFailure,
+        TrackerIssueId, TrackerToken,
     },
     port::IssueTracker,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ureq::{
-    Agent, Error as HttpError,
-    http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER},
-};
 
-use super::{answer::RawAnswer, markdown::comment_body};
+use super::{answer::LinearAnswer, markdown::comment_body};
+use crate::{
+    described_issue::{DescribedIssue, ODD_ISSUE},
+    http::HttpClient,
+};
 
 /// Where Linear's API answers.
 const ENDPOINT: &str = "https://api.linear.app/graphql";
-/// What every request body is.
-const JSON: &str = "application/json";
-/// Longest one request may take, its answer read.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most bytes read of an answer.
 const ANSWER_MAX_BYTES: u64 = 256 * 1024;
 /// What the address of every issue of Linear's starts with.
@@ -34,20 +28,15 @@ const COMMENT_QUERY: &str = "query Comment($id: String!) { comment(id: $id) { id
 /// Adds a comment.
 const COMMENT_MUTATION: &str = "\
 mutation Comment($input: CommentCreateInput!) { commentCreate(input: $input) { success } }";
-/// Why an issue whose id, team or address is out of form is refused.
-const ODD_ISSUE: &str = "it described the issue in a form muster does not read";
 /// Why a comment Linear says it did not add is refused.
 const NOT_ADDED: &str = "it did not add the comment";
-/// Why a request that got no answer failed, when nothing more is known.
-const NO_ANSWER: &str = "the request failed";
 
-/// Linear, asked over HTTPS alone and following no redirect, so a token goes
-/// nowhere else.
-pub struct Linear {
+/// Linear.
+pub(crate) struct Linear {
     /// Where it answers.
     endpoint: String,
     /// What sends the requests.
-    agent: Agent,
+    http: HttpClient,
 }
 
 /// An answered [`ISSUE_QUERY`].
@@ -112,19 +101,9 @@ impl Default for Linear {
     fn default() -> Self {
         Self {
             endpoint: ENDPOINT.to_string(),
-            agent: Self::agent(Transport::HttpsOnly),
+            http: HttpClient::new(ANSWER_MAX_BYTES),
         }
     }
-}
-
-/// What a request may travel over.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Transport {
-    /// HTTPS and nothing else.
-    HttpsOnly,
-    /// Plain HTTP too, for a stand-in on this machine.
-    #[cfg(test)]
-    Loopback,
 }
 
 impl Linear {
@@ -133,19 +112,8 @@ impl Linear {
     pub(super) fn at(endpoint: String) -> Self {
         Self {
             endpoint,
-            agent: Self::agent(Transport::Loopback),
+            http: HttpClient::loopback(ANSWER_MAX_BYTES),
         }
-    }
-
-    /// What sends the requests, over `transport`.
-    fn agent(transport: Transport) -> Agent {
-        Agent::config_builder()
-            .https_only(transport == Transport::HttpsOnly)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .build()
-            .into()
     }
 
     /// What Linear answers `query` with `variables`.
@@ -158,49 +126,30 @@ impl Linear {
         query: &str,
         variables: &Value,
     ) -> Result<T, TrackerFailure> {
-        self.send(token, &json!({ "query": query, "variables": variables }))
-            .map_err(|error| TrackerFailure::Unanswered(unanswered(&error).to_string()))?
-            .data()
-    }
-
-    /// Sends `body` and reads the whole answer.
-    ///
-    /// # Errors
-    /// Returns an [`HttpError`] when it is not sent or not answered in full.
-    fn send(&self, token: &TrackerToken, body: &Value) -> Result<RawAnswer, HttpError> {
-        let mut answer = self
-            .agent
-            .post(&self.endpoint)
-            .header(AUTHORIZATION, token.as_ref())
-            .header(CONTENT_TYPE, JSON)
-            .send(body.to_string())?;
-        Ok(RawAnswer {
-            status: answer.status().as_u16(),
-            retry_after: answer
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|seconds| seconds.trim().parse().ok())
-                .map(Duration::from_secs),
-            body: answer
-                .body_mut()
-                .with_config()
-                .limit(ANSWER_MAX_BYTES)
-                .read_to_vec()?,
-        })
+        let body = json!({ "query": query, "variables": variables });
+        LinearAnswer(self.http.post(&self.endpoint, token.as_ref(), &body)?).data()
     }
 }
 
-/// What a request that failed with `error` met, in words that quote nothing
-/// of the request.
-fn unanswered(error: &HttpError) -> &'static str {
-    match error {
-        HttpError::Timeout(_) => "it took too long",
-        HttpError::HostNotFound => "its address was not found",
-        HttpError::ConnectionFailed | HttpError::Io(_) => "the connection failed",
-        HttpError::Tls(_) | HttpError::Rustls(_) => "the connection could not be secured",
-        HttpError::BodyExceedsLimit(_) => "its answer was too long",
-        _ => NO_ANSWER,
+impl Linear {
+    /// Whether the comment `id` is on `issue`. Linear answers an id no
+    /// comment has with an error, so a refusal means there is none.
+    ///
+    /// # Errors
+    /// Returns a [`TrackerFailure`] when Linear cannot say.
+    fn holds(
+        &self,
+        token: &TrackerToken,
+        issue: &TrackerIssueId,
+        id: &CommentId,
+    ) -> Result<bool, TrackerFailure> {
+        match self.ask::<CommentData>(token, COMMENT_QUERY, &json!({ "id": id.as_ref() })) {
+            Ok(found) => Ok(found.comment.is_some_and(|comment| {
+                comment.id == id.as_ref() && comment.issue_id.as_deref() == Some(issue.as_ref())
+            })),
+            Err(TrackerFailure::Refused(_)) => Ok(false),
+            Err(failure) => Err(failure),
+        }
     }
 }
 
@@ -210,25 +159,19 @@ impl TryFrom<IssueAnswer> for TrackedIssue {
     /// Refuses an id, a team or an address out of form, and an address that
     /// is not Linear's own.
     fn try_from(answer: IssueAnswer) -> Result<Self, TrackerFailure> {
-        let odd = TrackerFailure::Refused(ODD_ISSUE.to_string());
         if !answer.url.starts_with(ISSUE_ADDRESS) {
-            return Err(odd);
+            return Err(TrackerFailure::Refused(ODD_ISSUE.to_string()));
         }
-        match (
-            TrackerIssueId::try_new(answer.id),
-            IssueUrl::try_new(answer.url),
-            TeamKey::try_new(answer.team.key),
-        ) {
-            (Ok(id), Ok(url), Ok(team)) => Ok(TrackedIssue::builder()
-                .found(FoundIssue::builder().id(id).url(url).build())
-                .team(team)
-                .build()),
-            _ => Err(odd),
-        }
+        DescribedIssue::builder()
+            .id(answer.id)
+            .url(answer.url)
+            .team(answer.team.key)
+            .build()
+            .try_into()
     }
 }
 
-impl IssueTracker for Linear {
+impl IssueTracker for &Linear {
     fn issue(
         &self,
         token: &TrackerToken,
@@ -255,21 +198,17 @@ impl IssueTracker for Linear {
         }
     }
 
-    /// Linear answers an id no comment has with an error, so a refusal means
-    /// there is none.
-    fn has_comment(
+    fn has_any(
         &self,
         token: &TrackerToken,
-        issue: &TrackerIssueId,
-        id: &CommentId,
+        sought: &SoughtComments,
     ) -> Result<bool, TrackerFailure> {
-        match self.ask::<CommentData>(token, COMMENT_QUERY, &json!({ "id": id.as_ref() })) {
-            Ok(found) => Ok(found.comment.is_some_and(|comment| {
-                comment.id == id.as_ref() && comment.issue_id.as_deref() == Some(issue.as_ref())
-            })),
-            Err(TrackerFailure::Refused(_)) => Ok(false),
-            Err(failure) => Err(failure),
+        for id in sought.ids() {
+            if self.holds(token, sought.issue(), id)? {
+                return Ok(true);
+            }
         }
+        Ok(false)
     }
 }
 
@@ -279,11 +218,11 @@ mod tests {
 
     use muster_domain::{
         coordination::{IssueKey, testing::decision},
-        value::ProjectRoot,
+        value::{EpochSeconds, ProjectRoot},
     };
 
     use super::*;
-    use crate::linear::fake_linear::FakeLinear;
+    use crate::fake_server::FakeServer;
 
     /// A token.
     fn token() -> TrackerToken {
@@ -298,6 +237,15 @@ mod tests {
     /// The issue comments are looked for on.
     fn issue() -> TrackerIssueId {
         TrackerIssueId::try_new("issue-uuid").unwrap()
+    }
+
+    /// The comment `id`, looked for on the issue.
+    fn sought(id: &CommentId) -> SoughtComments {
+        SoughtComments::builder()
+            .issue(issue())
+            .ids(vec![id.clone()])
+            .since(EpochSeconds::new(1))
+            .build()
     }
 
     /// A comment carrying a decision that says `text`.
@@ -315,11 +263,11 @@ mod tests {
     /// An issue is asked for by its key with the bare token, and read whole.
     #[test]
     fn an_issue_is_looked_up_by_its_key() {
-        let fake = FakeLinear::answering(
+        let fake = FakeServer::answering(
             200,
             r#"{"data":{"issue":{"id":"u","url":"https://linear.app/x/issue/ENG-1","team":{"key":"ENG"}}}}"#,
         );
-        let issue = Linear::at(fake.endpoint())
+        let issue = (&Linear::at(fake.endpoint()))
             .issue(&token(), IssueReference::Key(&key()))
             .unwrap();
         assert_eq!(
@@ -351,8 +299,9 @@ mod tests {
             let answer = json!({ "data": { "issue": {
                 "id": "u", "url": url, "team": { "key": "ENG" }
             } } });
-            let fake = FakeLinear::answering(200, &answer.to_string());
-            let refused = Linear::at(fake.endpoint()).issue(&token(), IssueReference::Key(&key()));
+            let fake = FakeServer::answering(200, &answer.to_string());
+            let refused =
+                (&Linear::at(fake.endpoint())).issue(&token(), IssueReference::Key(&key()));
             assert_eq!(refused, Err(TrackerFailure::Refused(ODD_ISSUE.to_string())));
         }
     }
@@ -360,9 +309,9 @@ mod tests {
     /// A comment goes out under the id it was given, subscribing no one.
     #[test]
     fn a_comment_carries_its_own_id() {
-        let fake = FakeLinear::answering(200, r#"{"data":{"commentCreate":{"success":true}}}"#);
+        let fake = FakeServer::answering(200, r#"{"data":{"commentCreate":{"success":true}}}"#);
         let comment = comment("use @x");
-        Linear::at(fake.endpoint())
+        (&Linear::at(fake.endpoint()))
             .comment(&token(), &comment)
             .unwrap();
 
@@ -387,9 +336,9 @@ mod tests {
         ] {
             let answer =
                 json!({ "data": { "comment": { "id": id.as_ref(), "issueId": held_by } } });
-            let fake = FakeLinear::answering(200, &answer.to_string());
+            let fake = FakeServer::answering(200, &answer.to_string());
             assert_eq!(
-                Linear::at(fake.endpoint()).has_comment(&token(), &issue(), &id),
+                (&Linear::at(fake.endpoint())).has_any(&token(), &sought(&id)),
                 Ok(found)
             );
         }
@@ -399,20 +348,20 @@ mod tests {
     #[test]
     fn a_comment_is_missing_only_when_linear_says_so() {
         let id = CommentId::generate().unwrap();
-        let missing = FakeLinear::answering(
+        let missing = FakeServer::answering(
             200,
             r#"{"errors":[{"message":"Entity not found","extensions":{"type":"invalid input"}}]}"#,
         );
         assert_eq!(
-            Linear::at(missing.endpoint()).has_comment(&token(), &issue(), &id),
+            (&Linear::at(missing.endpoint())).has_any(&token(), &sought(&id)),
             Ok(false)
         );
         let forbidden = r#"{"errors":[{"message":"no","extensions":{"type":"forbidden"}}]}"#;
         for (status, body) in [(503, ""), (403, "<html>"), (200, forbidden)] {
-            let fake = FakeLinear::answering(status, body);
+            let fake = FakeServer::answering(status, body);
             assert!(
-                Linear::at(fake.endpoint())
-                    .has_comment(&token(), &issue(), &id)
+                (&Linear::at(fake.endpoint()))
+                    .has_any(&token(), &sought(&id))
                     .is_err(),
                 "{status} {body}"
             );
@@ -422,12 +371,16 @@ mod tests {
     /// The public client refuses plain HTTP before anything is sent.
     #[test]
     fn a_token_never_travels_in_the_clear() {
-        let fake = FakeLinear::answering(200, "{}");
+        let fake = FakeServer::answering(200, "{}");
         let linear = Linear {
             endpoint: fake.endpoint(),
             ..Linear::default()
         };
-        assert!(linear.issue(&token(), IssueReference::Key(&key())).is_err());
+        assert!(
+            (&linear)
+                .issue(&token(), IssueReference::Key(&key()))
+                .is_err()
+        );
         assert!(!fake.was_asked());
     }
 }

@@ -1356,11 +1356,15 @@ dependencies = [
 name = "muster-tracker"
 version = "0.21.0"
 dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "getset",
  "muster-domain",
  "muster-os",
  "serde",
  "serde_json",
  "strum",
+ "typed-builder",
  "ureq",
 ]
 

@@ -10,6 +10,9 @@ pub enum TrackerFailure {
     /// It did not accept the token.
     #[error("the tracker rejected the token")]
     TokenRejected,
+    /// The token is not of the form it takes, so nothing was asked.
+    #[error("the token is not of the form the tracker takes: {0}")]
+    OddToken(String),
     /// It takes no more requests for now.
     #[error("the tracker is taking no more requests for now")]
     RateLimited {
@@ -18,7 +21,7 @@ pub enum TrackerFailure {
     },
     /// It could not be reached, failed, or its answer was lost: the request
     /// may have been carried out.
-    #[error("the tracker did not answer: {0}")]
+    #[error("the tracker gave no usable answer: {0}")]
     Unanswered(String),
     /// It does not let the token do this, or the workspace has reached a
     /// limit: every entry would meet the same until the user changes it.

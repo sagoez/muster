@@ -7,8 +7,8 @@ use muster_domain::{
     config::ConfigError,
     coordination::{
         CommentId, DeliveryOutcome, DeliveryState, DueDelivery, FoundIssue, IssueKey, IssueLink,
-        IssueUrl, LedgerEntry, LedgerKind, LinkedThread, PauseReason, TeamKey, TodoId,
-        TokenCommand, TrackerConnection, TrackerIssueId, TrackerKind, TrackerRefusal,
+        IssueUrl, JiraSite, LedgerEntry, LedgerKind, LinkedThread, PauseReason, TeamKey, TodoId,
+        TokenCommand, Tracker, TrackerConnection, TrackerIssueId, TrackerKind, TrackerRefusal,
     },
     port::{DeliveryQueue, TrackerStore},
     value::{EpochSeconds, ProjectRoot, printable},
@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 use crate::{
     coordination::ledger_rows::ENTRY_KIND,
-    sql::{BindInteger, Field, FromRow, ReadRows},
+    sql::{BindInteger, Field, FromRow, OUT_OF_FORM, ReadRows},
     sqlite_store::SqliteStore,
     state::project_rows::ProjectRows,
     store_error::StoreError,
@@ -26,7 +26,7 @@ use crate::{
 
 /// Selects the columns a [`TrackerConnection`] is read from, of `:project`.
 const SELECT_TRACKER: &str = "\
-SELECT kind, team, token_command, paused FROM trackers WHERE project_id = :project";
+SELECT kind, site, team, token_command, paused FROM trackers WHERE project_id = :project";
 /// Selects the root of each project that sends.
 const SELECT_SENDING: &str = "\
 SELECT p.root \
@@ -34,9 +34,9 @@ FROM trackers t JOIN projects p ON p.id = t.project_id \
 WHERE t.paused IS NULL ORDER BY t.project_id";
 /// Connects `:project`, in place of its earlier connection.
 const UPSERT_TRACKER: &str = "\
-INSERT INTO trackers (project_id, kind, team, token_command, paused) \
-VALUES (:project, :kind, :team, :command, :paused) \
-ON CONFLICT (project_id) DO UPDATE SET kind = excluded.kind, team = excluded.team, \
+INSERT INTO trackers (project_id, kind, site, team, token_command, paused) \
+VALUES (:project, :kind, :site, :team, :command, :paused) \
+ON CONFLICT (project_id) DO UPDATE SET kind = excluded.kind, site = excluded.site, team = excluded.team, \
     token_command = excluded.token_command, paused = excluded.paused";
 /// Disconnects `:project`; its links go with it.
 const DELETE_TRACKER: &str = "DELETE FROM trackers WHERE project_id = :project";
@@ -47,7 +47,7 @@ UPDATE trackers SET paused = NULL WHERE project_id = :project AND paused IS NOT 
 /// connection given.
 const PAUSE_TRACKER: &str = "\
 UPDATE trackers SET paused = :reason WHERE project_id = :project AND paused IS NULL \
-  AND kind = :kind AND team = :team AND token_command = :command";
+  AND kind = :kind AND site IS :site AND team = :team AND token_command = :command";
 /// Whether `:project` links any todo.
 const HAS_LINKS: &str = "SELECT EXISTS (SELECT 1 FROM issue_links WHERE project_id = :project)";
 /// Whether `:project` has the todo `:todo`.
@@ -62,10 +62,13 @@ INSERT INTO issue_links (project_id, todo_id, issue) VALUES (:project, :todo, :i
 /// Unlinks `:todo` of `:project`.
 const DELETE_LINK: &str = "\
 DELETE FROM issue_links WHERE project_id = :project AND todo_id = :todo";
-/// Keeps what looking an issue up gave, on the link that names it.
+/// Keeps what looking an issue up gave, on the link that names it, while its
+/// project still has the connection it was looked up over.
 const KEEP_ISSUE: &str = "\
 UPDATE issue_links SET issue_id = :id, url = :url \
-WHERE project_id = :project AND todo_id = :todo AND issue = :issue";
+WHERE project_id = :project AND todo_id = :todo AND issue = :issue AND EXISTS (\
+    SELECT 1 FROM trackers t WHERE t.project_id = :project \
+      AND t.kind = :kind AND t.site IS :site AND t.team = :team AND t.token_command = :command)";
 /// The entries of `:todo` of `:project` with no delivery to `:issue`.
 const SELECT_UNQUEUED: &str = "\
 SELECT l.id, l.kind FROM ledger l WHERE l.project_id = :project AND l.todo_id = :todo \
@@ -123,7 +126,7 @@ SELECT EXISTS (SELECT 1 FROM ledger_deliveries d JOIN ledger e ON e.id = d.entry
         AND k.issue = d.issue \
     JOIN trackers t ON t.project_id = e.project_id \
     WHERE d.comment = :comment AND d.state = :state AND t.paused IS NULL \
-      AND t.kind = :kind AND t.team = :team AND t.token_command = :command)";
+      AND t.kind = :kind AND t.site IS :site AND t.team = :team AND t.token_command = :command)";
 /// Counts a try of the delivery `:comment` names.
 const COUNT_TRY: &str = "\
 UPDATE ledger_deliveries SET tries = tries + 1 WHERE comment = :comment";
@@ -157,6 +160,8 @@ LEFT JOIN ledger_deliveries d ON d.entry_id = l.id AND d.issue = k.issue \
 WHERE k.project_id = :project GROUP BY k.todo_id ORDER BY k.todo_id";
 /// What a stored tracker kind is called in a refusal.
 const TRACKER_KIND: &str = "tracker kind";
+/// What a stored site is called in a refusal.
+const TRACKER_SITE: &str = "tracker site";
 /// What a stored team key is called in a refusal.
 const TEAM_KEY: &str = "tracker team";
 /// What a stored token command is called in a refusal.
@@ -175,8 +180,6 @@ const DELIVERY_COUNT: &str = "delivery count";
 const ISSUE_ID: &str = "linked issue id";
 /// What a stored issue address is called in a refusal.
 const ISSUE_URL: &str = "linked issue address";
-/// Why a stored value that does not read as its type is refused.
-const OUT_OF_FORM: &str = "it is not in the form muster writes";
 
 /// What the row of the oldest due entry holds.
 enum DueRow {
@@ -422,31 +425,25 @@ impl<'a> TrackerRows<'a> {
 }
 
 impl FromRow for TrackerConnection {
-    /// Reads a [`SELECT_TRACKER`] row. A team or command that is not stored
+    /// Reads a [`SELECT_TRACKER`] row. A site, team or command that is not stored
     /// just as muster writes it is refused, since statements compare the
     /// stored text.
     fn from_row(row: &Row) -> Result<Self, ConfigError> {
         let kind: String = row.get("kind").map_err(StoreError::sqlite)?;
+        let kind = kind
+            .parse::<TrackerKind>()
+            .map_err(|error| Field(TRACKER_KIND).corrupt(error))?;
+        let site: Option<String> = row.get("site").map_err(StoreError::sqlite)?;
+        let site = site
+            .map(|site| Field(TRACKER_SITE).as_written(&site, JiraSite::try_new))
+            .transpose()?;
         let team: String = row.get("team").map_err(StoreError::sqlite)?;
         let command: String = row.get("token_command").map_err(StoreError::sqlite)?;
         let paused: Option<String> = row.get("paused").map_err(StoreError::sqlite)?;
         Ok(TrackerConnection::builder()
-            .kind(
-                kind.parse::<TrackerKind>()
-                    .map_err(|error| Field(TRACKER_KIND).corrupt(error))?,
-            )
-            .team(
-                TeamKey::try_new(team.as_str())
-                    .ok()
-                    .filter(|read| read.as_ref() == team)
-                    .ok_or_else(|| Field(TEAM_KEY).corrupt(OUT_OF_FORM))?,
-            )
-            .token_command(
-                TokenCommand::try_new(command.as_str())
-                    .ok()
-                    .filter(|read| read.as_ref() == command)
-                    .ok_or_else(|| Field(TOKEN_COMMAND).corrupt(OUT_OF_FORM))?,
-            )
+            .tracker(Tracker::at(kind, site).map_err(|_| Field(TRACKER_SITE).corrupt(OUT_OF_FORM))?)
+            .team(Field(TEAM_KEY).as_written(&team, TeamKey::try_new)?)
+            .token_command(Field(TOKEN_COMMAND).as_written(&command, TokenCommand::try_new)?)
             .paused(
                 paused
                     .map(|reason| reason.parse::<PauseReason>())
@@ -518,7 +515,8 @@ impl SqliteStore {
             named_params! {
                 ":comment": delivery.comment().as_ref(),
                 ":state": DeliveryState::Waiting.to_string(),
-                ":kind": connection.kind().to_string(),
+                ":kind": connection.tracker().kind().to_string(),
+                ":site": connection.tracker().site().map(AsRef::<str>::as_ref),
                 ":team": connection.team().as_ref(),
                 ":command": connection.token_command().as_ref(),
             },
@@ -541,14 +539,15 @@ impl TrackerStore for SqliteStore {
         self.write(|conn| {
             let rows = TrackerRows::of(conn, root)?;
             if let Some(earlier) = rows.connection()?
-                && (earlier.kind(), earlier.team()) != (connection.kind(), connection.team())
+                && (earlier.tracker(), earlier.team()) != (connection.tracker(), connection.team())
                 && rows.has_links()?
             {
                 return Err(TrackerRefusal::HasLinks(earlier.team().clone()).into());
             }
             conn.execute(UPSERT_TRACKER, named_params! {
                 ":project": rows.project,
-                ":kind": connection.kind().to_string(),
+                ":kind": connection.tracker().kind().to_string(),
+                ":site": connection.tracker().site().map(AsRef::<str>::as_ref),
                 ":team": connection.team().as_ref(),
                 ":command": connection.token_command().as_ref(),
                 ":paused": connection.paused().map(|reason| reason.to_string()),
@@ -767,7 +766,12 @@ impl DeliveryQueue for SqliteStore {
 
     fn keep_issue(&self, delivery: &DueDelivery, found: &FoundIssue) -> Result<(), ConfigError> {
         self.write(|conn| {
+            let connection = delivery.connection();
             conn.execute(KEEP_ISSUE, named_params! {
+                ":kind": connection.tracker().kind().to_string(),
+                ":site": connection.tracker().site().map(AsRef::<str>::as_ref),
+                ":team": connection.team().as_ref(),
+                ":command": connection.token_command().as_ref(),
                 ":project": TrackerRows::of(conn, delivery.entry().project())?.project,
                 ":todo": delivery.link().todo().as_ref(),
                 ":issue": delivery.link().issue().as_ref(),
@@ -789,7 +793,8 @@ impl DeliveryQueue for SqliteStore {
             conn.execute(PAUSE_TRACKER, named_params! {
                 ":project": TrackerRows::of(conn, root)?.project,
                 ":reason": reason.to_string(),
-                ":kind": connection.kind().to_string(),
+                ":kind": connection.tracker().kind().to_string(),
+                ":site": connection.tracker().site().map(AsRef::<str>::as_ref),
                 ":team": connection.team().as_ref(),
                 ":command": connection.token_command().as_ref(),
             })
@@ -806,7 +811,7 @@ mod tests {
     use muster_domain::{
         coordination::{
             AgentId, Author, LedgerDetail, NewLedgerEntry, NewTodoTitle, TodoDeps,
-            testing::linear_connection,
+            testing::{jira_connection, linear_connection},
         },
         port::{CoordinationStore, Ledger, StackStore},
     };
@@ -1292,6 +1297,47 @@ mod tests {
         }
     }
 
+    /// A Jira connection keeps its site, and another site is another
+    /// connection: nothing read under the first is wanted or paused by it.
+    #[test]
+    fn another_site_is_another_connection() {
+        let shop = Shop::new();
+        let first = jira_connection("acme.atlassian.net", "SHOP");
+        shop.store.connect_tracker(&shop.root, &first).unwrap();
+        assert_eq!(shop.connection(), first);
+        let id = shop.todo();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("SHOP-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Intent, "one");
+        let old = shop.due().unwrap();
+        assert!(shop.store.is_wanted(&old).unwrap());
+
+        let second = jira_connection("other.atlassian.net", "SHOP");
+        assert!(matches!(
+            shop.store.connect_tracker(&shop.root, &second),
+            Err(ConfigError::Tracker(TrackerRefusal::HasLinks(_)))
+        ));
+        shop.store.disconnect_tracker(&shop.root).unwrap();
+        shop.store.connect_tracker(&shop.root, &second).unwrap();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("SHOP-1"))
+            .unwrap();
+        assert!(!shop.store.is_wanted(&old).unwrap());
+        let found = FoundIssue::builder()
+            .id(issue_id())
+            .url(IssueUrl::try_new("https://acme.atlassian.net/browse/SHOP-1").unwrap())
+            .build();
+        shop.store.keep_issue(&old, &found).unwrap();
+        assert_eq!(*shop.due().unwrap().link().found(), None);
+        assert!(
+            !shop
+                .store
+                .pause(&shop.root, &first, PauseReason::NoToken)
+                .unwrap()
+        );
+    }
+
     /// A connection stored in another form than muster writes does not read,
     /// so no entry is offered that would never count as wanted.
     #[test]
@@ -1312,6 +1358,16 @@ mod tests {
                 .unwrap();
             assert!(shop.store.due_delivery(&shop.root, epoch_now()).is_err());
         }
+
+        let shop = Shop::new();
+        shop.store
+            .connect_tracker(&shop.root, &jira_connection("acme.atlassian.net", "SHOP"))
+            .unwrap();
+        Connection::open(database(&shop.scratch))
+            .unwrap()
+            .execute("UPDATE trackers SET site = 'ACME.atlassian.net'", [])
+            .unwrap();
+        assert!(shop.store.tracker(&shop.root).is_err());
     }
 
     /// An issue that came under another key is known by the tracker's id for

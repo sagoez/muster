@@ -11,6 +11,8 @@ use typed_builder::TypedBuilder;
 pub struct TrackerView {
     /// Which tracker it is.
     kind: String,
+    /// The site it answers at, for one that has several.
+    site: Option<String>,
     /// The team whose issues its todos may be linked to.
     team: String,
     /// Why nothing is sent until the user resumes it, when it is paused.
@@ -21,7 +23,8 @@ pub struct TrackerView {
 impl From<&TrackerConnection> for TrackerView {
     fn from(connection: &TrackerConnection) -> Self {
         Self {
-            kind: connection.kind().to_string(),
+            kind: connection.tracker().kind().to_string(),
+            site: connection.tracker().site().map(ToString::to_string),
             team: connection.team().to_string(),
             paused: connection
                 .paused()

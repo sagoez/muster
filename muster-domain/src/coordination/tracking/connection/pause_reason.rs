@@ -11,6 +11,12 @@ pub enum PauseReason {
     /// The token command failed, ran too long or printed no token.
     #[strum(message = "the token command gave no token")]
     NoToken,
+    /// The token command printed something the tracker takes for no token.
+    #[strum(
+        message = "the token command printed no token of the form the tracker takes, which for \
+                   Jira is email:token"
+    )]
+    OddToken,
     /// The tracker rejected the token, a freshly printed one included.
     #[strum(message = "the tracker rejected the token")]
     TokenRejected,

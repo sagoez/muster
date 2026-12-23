@@ -16,8 +16,11 @@ pub enum TrackerCommand {
         /// The tracker.
         #[arg(value_parser = one_of::<TrackerKind>(&TRACKER_KINDS))]
         kind: TrackerKind,
-        /// The team whose issues todos may be linked to, by the key its
-        /// issues start with, such as ENG.
+        /// The Jira Cloud site, such as acme.atlassian.net. Only Jira takes it.
+        #[arg(long)]
+        site: Option<String>,
+        /// The Linear team or Jira project whose issues todos may be linked
+        /// to, by the key its issues start with, such as ENG.
         #[arg(long)]
         team: String,
         /// The shell command that prints the tracker's API token.
@@ -25,7 +28,7 @@ pub enum TrackerCommand {
         /// Such as `op read op://dev/linear/token`. The service runs it when it
         /// first needs the token and again once the token is rejected. muster
         /// keeps the command, never the token, so do not write the token itself
-        /// into it.
+        /// into it. For Jira it prints `email:token`.
         #[arg(long)]
         token_command: String,
     },

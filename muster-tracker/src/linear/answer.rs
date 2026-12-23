@@ -1,33 +1,14 @@
-use std::time::Duration;
-
-use muster_domain::{coordination::TrackerFailure, value::printable};
+use muster_domain::coordination::TrackerFailure;
 use serde::Deserialize;
 
 use super::error_type::LinearErrorType;
+use crate::http::{RawAnswer, UNREADABLE, said};
 
-/// The status Linear answers a token it does not accept with.
-const UNAUTHORIZED: u16 = 401;
-/// The status Linear answers one request too many with.
-const TOO_MANY_REQUESTS: u16 = 429;
-/// The first status that is not a success.
-const NOT_SUCCESS: u16 = 300;
 /// The code Linear gives one request too many in `extensions.code`.
 const RATE_LIMITED_CODE: &str = "RATELIMITED";
-/// Most characters kept of what Linear says about a failure.
-const MESSAGE_MAX_CHARS: usize = 200;
-/// Why an answer that is not the JSON asked for is no answer.
-const UNREADABLE: &str = "its answer could not be read";
 
-/// What Linear answered: its status, how long it asked to be left alone and
-/// its body.
-pub(super) struct RawAnswer {
-    /// The HTTP status.
-    pub(super) status: u16,
-    /// What `Retry-After` said, in seconds.
-    pub(super) retry_after: Option<Duration>,
-    /// The body.
-    pub(super) body: Vec<u8>,
-}
+/// What Linear answered.
+pub(super) struct LinearAnswer(pub(super) RawAnswer);
 
 /// A GraphQL answer: data, errors, or both.
 #[derive(Deserialize)]
@@ -59,7 +40,7 @@ struct ErrorExtensions {
     user_presentable_message: Option<String>,
 }
 
-impl RawAnswer {
+impl LinearAnswer {
     /// The data asked for. Errors are read whatever the status, since Linear
     /// may send them with a success. Only an error Linear itself describes is
     /// a refusal: a bare status may come from anything in between.
@@ -67,12 +48,8 @@ impl RawAnswer {
     /// # Errors
     /// Returns the [`TrackerFailure`] the status or the first error means.
     pub(super) fn data<T: for<'de> Deserialize<'de>>(self) -> Result<T, TrackerFailure> {
-        match self.status {
-            UNAUTHORIZED => return Err(TrackerFailure::TokenRejected),
-            TOO_MANY_REQUESTS => return Err(self.rate_limited()),
-            _ => {},
-        }
-        let read = serde_json::from_slice::<GraphQlAnswer<T>>(&self.body);
+        self.0.admitted()?;
+        let read = self.0.json::<GraphQlAnswer<T>>();
         if let Ok(GraphQlAnswer {
             errors: Some(errors),
             ..
@@ -81,14 +58,11 @@ impl RawAnswer {
         {
             return Err(self.failure(error));
         }
-        if self.status >= NOT_SUCCESS {
-            return Err(TrackerFailure::Unanswered(format!(
-                "status {}",
-                self.status
-            )));
+        if !self.0.is_success() {
+            return Err(self.0.unexplained());
         }
-        read.ok()
-            .and_then(|answer| answer.data)
+        read?
+            .data
             .ok_or_else(|| TrackerFailure::Unanswered(UNREADABLE.to_string()))
     }
 
@@ -96,14 +70,14 @@ impl RawAnswer {
     fn failure(&self, error: &GraphQlError) -> TrackerFailure {
         let extensions = error.extensions.as_ref();
         if extensions.and_then(|more| more.code.as_deref()) == Some(RATE_LIMITED_CODE) {
-            return self.rate_limited();
+            return self.0.rate_limited();
         }
         let kind = extensions
             .and_then(|more| more.r#type.as_deref())
             .and_then(|kind| kind.parse::<LinearErrorType>().ok());
         match kind {
             Some(LinearErrorType::Authentication) => TrackerFailure::TokenRejected,
-            Some(LinearErrorType::RateLimited) => self.rate_limited(),
+            Some(LinearErrorType::RateLimited) => self.0.rate_limited(),
             Some(
                 LinearErrorType::Forbidden
                 | LinearErrorType::FeatureNotAccessible
@@ -115,41 +89,38 @@ impl RawAnswer {
             None => TrackerFailure::Unanswered(error.words()),
         }
     }
-
-    /// One request too many, and how long to wait.
-    fn rate_limited(&self) -> TrackerFailure {
-        TrackerFailure::RateLimited {
-            retry_after: self.retry_after,
-        }
-    }
 }
 
 impl GraphQlError {
     /// What it says, made printable and short.
     fn words(&self) -> String {
-        let said = self
+        let message = self
             .extensions
             .as_ref()
             .and_then(|more| more.user_presentable_message.as_deref())
             .or(self.message.as_deref())
             .unwrap_or(UNREADABLE);
-        printable(&said.chars().take(MESSAGE_MAX_CHARS).collect::<String>())
+        said(message)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::Value;
 
     use super::*;
 
     /// What an answer of `status` with `body` fails as.
     fn failure(status: u16, body: &str) -> TrackerFailure {
-        RawAnswer {
-            status,
-            retry_after: Some(Duration::from_secs(7)),
-            body: body.as_bytes().to_vec(),
-        }
+        LinearAnswer(
+            RawAnswer::builder()
+                .status(status)
+                .retry_after(Some(Duration::from_secs(7)))
+                .body(body.as_bytes().to_vec())
+                .build(),
+        )
         .data::<Value>()
         .unwrap_err()
     }

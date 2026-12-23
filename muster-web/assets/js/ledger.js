@@ -32,6 +32,7 @@ const STATUSES = {
 /** What each tracker is called. */
 const TRACKERS = {
   "linear": "Linear",
+  "jira": "Jira",
 };
 /** The list's line for the tracker the ledger is sent to. */
 const CONNECTION = "connection";
@@ -76,12 +77,13 @@ function Delivery({ link, paused }) {
   </div>`;
 }
 
-/** The connection, whole: why it is paused, and each linked todo with its issue. */
+/** The connection, whole: its site, why it is paused, and each linked todo with its issue. */
 function Connection({ tracker, links }) {
   return html`<article class="page">
     <h3>${trackerTitle(tracker)}</h3>
     <div class="meta">
       ${tracker.paused && html`<span class="tag" data-tag="paused">${PAUSED.word}</span>`}
+      ${tracker.site && html`<span>${tracker.site}</span>`}
       <span>${counted(links.length, LINKED)}</span>
     </div>
     ${tracker.paused && html`<p class="said">${`${tracker.paused}. `}<${Prose} text=${PAUSED.next} /></p>`}

@@ -81,8 +81,9 @@ impl MusterMcp {
 
     /// Shows the project's tracker and its linked todos.
     #[tool(
-        description = "Show where this project's ledger is sent: {tracker: {kind, team, paused}, \
-            links: [{todo, issue, url, sent, waiting, refused, failure}]}. tracker is null when \
+        description = "Show where this project's ledger is sent: {tracker: {kind, site, team, \
+            paused}, links: [{todo, issue, url, sent, waiting, refused, failure}]}. site is null for a \
+            tracker with one address. tracker is null when \
             the ledger stays on this machine; only the user connects one, with `muster tracker \
             connect`. paused says why nothing is sent until the user fixes it and runs `muster \
             tracker resume`."

@@ -932,11 +932,12 @@ Send this project's ledger to a tracker, for the todos linked to its issues
 Usage: muster tracker connect [OPTIONS] --team <TEAM> --token-command <TOKEN_COMMAND> <KIND>
 
 Arguments:
-  <KIND>  The tracker [possible values: linear]
+  <KIND>  The tracker [possible values: linear, jira]
 
 Options:
   -p, --project <PROJECT>              The project to act on, by name or folder
-      --team <TEAM>                    The team whose issues todos may be linked to, by the key its issues start with, such as ENG
+      --site <SITE>                    The Jira Cloud site, such as acme.atlassian.net. Only Jira takes it
+      --team <TEAM>                    The Linear team or Jira project whose issues todos may be linked to, by the key its issues start with, such as ENG
       --token-command <TOKEN_COMMAND>  The shell command that prints the tracker's API token
       --json                           Print the result as JSON
   -h, --help                           Print help (see more with '--help')

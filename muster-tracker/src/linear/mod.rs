@@ -3,8 +3,6 @@
 mod answer;
 mod client;
 mod error_type;
-#[cfg(test)]
-mod fake_linear;
 mod markdown;
 
-pub use client::Linear;
+pub(crate) use client::Linear;

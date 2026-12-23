@@ -380,6 +380,15 @@ test("a connected floor shows its tracker before anything is recorded", async ({
   await expect(page.locator("section#ledger article")).toContainText("No todo is linked");
 });
 
+test("a Jira connection shows its site", async ({ page }) => {
+  const tracker = { kind: "jira", site: "acme.atlassian.net", team: "SHOP" };
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { ledgers: { demo: { entries: [], more: false, tracker, links: [] } } })];
+  await page.goto(fake.url);
+  await page.locator("button#ledger-chip").click();
+  await expect(page.locator("section#ledger .row b")).toHaveText(["Jira SHOP"]);
+  await expect(page.locator("section#ledger article")).toContainText("acme.atlassian.net");
+});
+
 test("a note is drawn from its Markdown and never as markup", async ({ page }) => {
   const body = ["# Plan", "Do **this** with `just ci`:", "", "- one", "  - deeper", "", "```", "# kept", "```", "", MARKUP_LINE].join("\n");
   const note = { key: "plan", body, author: "claude", label: "claude", at: 1 };

@@ -26,7 +26,7 @@ use crate::cli::{
     project::{
         idle_stop_override::IdleStopOverride, idle_stop_source::IdleStopSource,
         idle_stop_view::IdleStopView, project_addition::ProjectAddition,
-        project_removal::ProjectRemoval, registration::registered_row,
+        project_removal::ProjectRemoval, registration::Registration,
     },
     rows::{report::Report, row::Row, row_kind::RowKind},
     status::{ActionRows, COLUMN_GAP, TextTable},
@@ -294,7 +294,7 @@ pub fn add_project(
 /// folder was one already, each a done line as an action already done is.
 pub fn addition_rows(addition: &ProjectAddition) -> Report {
     let row = match addition.registered() {
-        Some(registered) => registered_row(registered),
+        Some(registered) => Registration::Done.row(registered),
         None => Row::unlabeled(
             RowKind::Ok,
             format!(

@@ -19,7 +19,7 @@ use crate::cli::{
     },
     hook::shell_report::shell_report,
     status::PsShape,
-    transfer::{export::export, import::import_mode},
+    transfer::{export::export, import::ImportFlags},
 };
 
 impl Dispatcher<'_> {
@@ -95,7 +95,16 @@ impl Dispatcher<'_> {
                 replace,
                 dry_run,
                 json,
-            }) => self.import(file.as_deref(), import_mode(merge, replace), dry_run, json),
+            }) => self.import(
+                file.as_deref(),
+                ImportFlags::builder()
+                    .merge(merge)
+                    .replace(replace)
+                    .build()
+                    .into(),
+                dry_run,
+                json,
+            ),
             Some(Command::Init { yes, json }) => self.init(yes, json),
             Some(Command::Run(args)) => self.run_command(&args),
             Some(Command::View { port, no_open }) => self.view(port, no_open),

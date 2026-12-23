@@ -168,7 +168,7 @@ mod tests {
                 connection_slot::MAX_CONNECTIONS,
                 head_read::{HEAD_TIMEOUT, MAX_HEAD_BYTES},
             },
-            reply::http_reply::{HttpReply, exchange, get},
+            reply::http_reply::{HttpReply, exchange},
         },
         routes::testing::live_site,
     };
@@ -208,6 +208,14 @@ mod tests {
         stream.set_read_timeout(Some(CUT_BOUND)).unwrap();
         let mut byte = [0; 1];
         matches!(stream.read(&mut byte), Ok(0) | Err(_))
+    }
+
+    /// Whether a request to the server on `port` is answered. One closed at
+    /// accept is not, even when the close resets it before it is all sent.
+    fn is_answered(port: u16) -> bool {
+        let mut stream = connect(port);
+        let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        stream.write_all(request.as_bytes()).is_ok() && !closed_unanswered(&mut stream)
     }
 
     /// A head over 8 KiB is answered 431, and the response survives the
@@ -290,9 +298,7 @@ mod tests {
         );
 
         held.clear();
-        wait_until("a freed place to answer", || {
-            get(port, "/", &[]).status() == &403
-        });
+        wait_until("a freed place to answer", || is_answered(port));
     }
 
     /// A client that keeps trickling bytes after its response, each well

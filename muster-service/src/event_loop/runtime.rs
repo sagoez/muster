@@ -1985,8 +1985,7 @@ mod tests {
     /// Longest the loop may take to answer a request while a holder read,
     /// launch or adoption is stalled, far below the holder timeouts.
     const PROMPT_ANSWER: Duration = Duration::from_secs(2);
-    /// A readiness timeout a test waits out, long enough for a child that
-    /// prints its ready line at once to pass.
+    /// A readiness timeout a test waits out.
     const SHORT_READY_TIMEOUT: Duration = Duration::from_secs(2);
     /// How long a gated holder waits after the service is told to stop,
     /// well inside the holder ready timeout.

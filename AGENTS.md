@@ -961,7 +961,8 @@ before the release that first includes the crate is merged:
    https://crates.io/api/v1/crates/<crate>` answers 404.
 2. Outside the repository, make a library crate of that name at 0.0.1 with
    no dependencies, a description saying it reserves the name, the license
-   and the repository, and `cargo publish` it.
+   and the repository, and `cargo publish` it with a login or a short-lived
+   token that has the `publish-new` scope. Revoke a token made for this.
 3. On its crate page: Settings -> Trusted Publishing -> Add: GitHub, owner
    `sagoez`, repository `muster`, workflow `release.yml`; then require
    Trusted Publishing for it.

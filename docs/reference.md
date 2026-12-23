@@ -137,9 +137,9 @@ that value. `muster add` never starts anything.
 command after `--`, `--env` and `--unset-env`, `--icon NAME`, and
 `--no-cwd`, `--no-description`, `--no-icon`, `--no-ready`, `--no-ports` and
 `--no-after` to clear. `--port` and `--after` replace the stored list. A
-running process keeps its
-current run until `muster restart`, and `set` says when one is needed. A
-`set` that changes nothing succeeds and says so (`"changed": false`).
+running process keeps its current run until `muster restart`, and `set` says
+when one is needed; a log check set on it counts from that restart. A `set`
+that changes nothing succeeds and says so (`"changed": false`).
 `muster rm` stops each process it removes and waits for it. A name cannot
 be changed; remove and add again.
 

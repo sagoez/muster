@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use getset::{CopyGetters, Getters};
 use muster_domain::{
-    coordination::{Audience, Message},
+    coordination::{Audience, BROADCAST_MAX, Message},
     value::printable,
 };
 use serde::Serialize;
@@ -60,10 +60,13 @@ impl MailView {
         })
     }
 
-    /// Whether this is a broadcast whose copies go back to the message `id`,
-    /// so more of them may lie before it.
-    pub(crate) fn may_go_back_past(&self, id: i64) -> bool {
-        self.broadcast && self.id == id
+    /// Whether this is a broadcast that may have more copies before a
+    /// message sent at `sent_at`: one not at the most a broadcast reaches,
+    /// whose span goes back that far, whatever was stored between its copies.
+    pub(crate) fn may_go_back_past(&self, sent_at: u64) -> bool {
+        self.broadcast
+            && self.to.len() < BROADCAST_MAX
+            && self.at.saturating_sub(sent_at) <= BROADCAST_SPAN.as_secs()
     }
 
     /// Whether `copy`, no newer than this letter, is another copy of the

@@ -423,6 +423,26 @@ test("a block of code ends only at its own fence", async ({ page }) => {
   await expect(prose.locator("p strong code")).toHaveText("just ci");
 });
 
+test("typing in the filter on a phone brings the list back and keeps focus", async ({ page }) => {
+  const note = (key, at) => ({ key, body: "later", author: "claude", label: "claude", at });
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { notes: { demo: [note("trap", 2), note("plan", 1)] } })];
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(fake.url);
+  await page.locator("button#notes-chip").click();
+  const panel = page.locator("section#notes");
+  await panel.locator(".row", { hasText: "trap" }).click();
+  await expect(panel.locator(".list")).toBeHidden();
+
+  await panel.locator("input").fill("plan");
+  await expect(panel.locator(".row")).toHaveCount(1);
+  await expect(panel.locator(".row")).toBeVisible();
+  await panel.locator("input").fill("");
+
+  await expect(panel.locator(".row")).toHaveCount(2);
+  await expect(panel.locator(".list")).toBeVisible();
+  await expect(panel.locator("input")).toBeFocused();
+});
+
 test("a filter goes with its tab, however the tab is changed", async ({ page }) => {
   const note = { key: "plan", body: "later", author: "claude", label: "claude", at: 1 };
   fake.script = [

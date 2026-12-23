@@ -71,8 +71,9 @@ function Tabs({ panel, counts, onTab }) {
  * The reader open on `panel`, holding the `notes` and `ledger` of `project`
  * and the `mail` of every floor. It reads the entry picked, and the first
  * one, which follows the newest, until one is. A pick lasts while its tab
- * and floor stay open and it is still there; the filter as long as its tab. Focus moves into the reader as
- * it opens and back to its chip as it closes.
+ * and floor stay open, it is still there and the filter is not typed in; the
+ * filter as long as its tab. Focus moves into the reader as it opens and back
+ * to its chip as it closes.
  */
 export function Reader({ project, panel, notes, ledger, mail, counts, onTab, onClose }) {
   const ref = useRef(null);
@@ -80,6 +81,7 @@ export function Reader({ project, panel, notes, ledger, mail, counts, onTab, onC
   const listRef = useRef(null);
   const opener = useRef(null);
   const returning = useRef(false);
+  const arriving = useRef(false);
   const [typed, setTyped] = useState({ panel, words: "" });
   const [picked, setPicked] = useState(null);
   const time = now.value;
@@ -108,8 +110,16 @@ export function Reader({ project, panel, notes, ledger, mail, counts, onTab, onC
 
   // With room for one at a time, picking a row hides the list it was on.
   useEffect(() => {
-    if (chosen && !listRef.current?.offsetParent) pageRef.current?.focus({ preventScroll: true });
-  }, [chosen?.id]);
+    if (!arriving.current) return;
+    arriving.current = false;
+    if (!listRef.current?.offsetParent) pageRef.current?.focus({ preventScroll: true });
+  }, [picked]);
+
+  /** Filters by `words`, showing the list they narrow. */
+  function filterBy(words) {
+    setTyped({ panel, words });
+    setPicked(null);
+  }
 
   /** Shows the list again, with focus on the row that was picked. */
   function goBack() {
@@ -144,7 +154,7 @@ export function Reader({ project, panel, notes, ledger, mail, counts, onTab, onC
         placeholder=${FILTER}
         aria-label=${`${FILTER} ${tab.title.toLowerCase()}`}
         value=${filter}
-        onInput=${(event) => setTyped({ panel, words: event.currentTarget.value })}
+        onInput=${(event) => filterBy(event.currentTarget.value)}
       />
       <button type="button" class="close" aria-label=${CLOSE} onClick=${onClose}><${Icon} name=${CLOSE_ICON} /></button>
     </header>
@@ -161,6 +171,7 @@ export function Reader({ project, panel, notes, ledger, mail, counts, onTab, onC
                   time=${time}
                   onOpen=${(event) => {
                     opener.current = event.currentTarget;
+                    arriving.current = true;
                     setPicked({ scope, id: entry.id });
                   }}
                 />`,

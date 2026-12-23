@@ -455,7 +455,7 @@ impl Floor {
         let mut mail = MailView::letters(read);
         let cut = messages.len() > read.len();
         if let Some(oldest) = read.last().filter(|_| cut) {
-            let oldest = oldest.id().into_inner();
+            let oldest = oldest.sent_at().into_inner();
             mail.retain(|letter| !letter.may_go_back_past(oldest));
         }
         let more = cut || mail.len() > VIEW_MAIL_MAX;
@@ -750,8 +750,9 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Audience, Author, EntryPosition, LedgerDetail, LedgerEntry, LedgerKind,
-            MessageBody, MessageKind, ScratchpadKey, Todo, TodoId, TodoStatus, TodoTitle,
+            AgentId, Audience, Author, BROADCAST_MAX, EntryPosition, LedgerDetail, LedgerEntry,
+            LedgerKind, MessageBody, MessageKind, ScratchpadKey, Todo, TodoId, TodoStatus,
+            TodoTitle,
         },
         process::{ProcessIcon, ProcessState, Readiness},
         project::Project,
@@ -772,7 +773,7 @@ mod tests {
     };
 
     /// How many agents each broadcast of a cut read reaches.
-    const COPIES: usize = 20;
+    const COPIES: usize = BROADCAST_MAX;
 
     /// The project most tests watch.
     const SHOP: &str = "shop";
@@ -1428,20 +1429,30 @@ mod tests {
     }
 
     /// A broadcast the read cuts is left out, as it would name too few
-    /// agents; whole ones before it stay.
+    /// agents, also when the read ends on a message stored between its
+    /// copies; whole ones stay.
     #[test]
     fn a_broadcast_cut_by_the_read_is_left_out() {
         let mut floor = settled(vec![web(ProcessState::Running, Readiness::None)]);
         let newest = i64::try_from(VIEW_MAIL_READ_MAX).unwrap() + 1;
-        let read: Vec<Message> = (1..=newest).rev().map(copy).collect();
+        let read: Vec<Message> = (3..=newest)
+            .rev()
+            .map(copy)
+            .chain([letter(2), copy(1)])
+            .collect();
 
         let sent = floor.read_mail(&read);
 
         let mail = json_of(&sent[0]);
-        let letters = mail["messages"].as_array().unwrap();
+        let (broadcasts, direct): (Vec<&Value>, Vec<&Value>) = mail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .partition(|letter| letter["broadcast"] == true);
         assert_eq!(mail["more"], true);
-        assert_eq!(letters.len(), VIEW_MAIL_READ_MAX / COPIES - 1);
-        for letter in letters {
+        assert_eq!(direct.len(), 1);
+        assert_eq!(broadcasts.len(), VIEW_MAIL_READ_MAX / COPIES - 1);
+        for letter in broadcasts {
             assert_eq!(letter["to"].as_array().unwrap().len(), COPIES);
         }
     }

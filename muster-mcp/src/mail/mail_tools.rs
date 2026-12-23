@@ -342,6 +342,20 @@ mod tests {
         assert_eq!(own["messages"].as_array().unwrap().len(), 0);
     }
 
+    /// An agent naming itself is refused, and nothing waits for it.
+    #[test]
+    fn a_message_to_oneself_is_refused() {
+        let fixture = fixture();
+        let alice = server_as(&fixture, SENDER);
+
+        let refused = refusal(send(&alice, SENDER, "note to self"));
+
+        assert!(refused.contains("another agent"), "{refused}");
+        let own =
+            content(runtime().block_on(alice.message_list(Parameters(MessageListArg::default()))));
+        assert_eq!(own["messages"].as_array().unwrap().len(), 0);
+    }
+
     /// A sender is seen, so it lists among the agents around and a reply to
     /// it says its recipient was seen.
     #[test]

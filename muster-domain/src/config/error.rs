@@ -111,6 +111,15 @@ pub enum ConfigError {
         /// The agent the message was for.
         recipient: AgentId,
     },
+    /// An agent would send itself a message, which its own hooks would show
+    /// it as news.
+    #[error(
+        "{agent} is you: a message goes to another agent; keep what you must remember in a note"
+    )]
+    MailToSelf {
+        /// The agent on both ends.
+        agent: AgentId,
+    },
     /// A process of that name, by NFC key, already exists in the project.
     #[error("a process named '{name}' already exists in this project")]
     DuplicateProcessName {

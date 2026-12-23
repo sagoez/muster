@@ -40,12 +40,18 @@ impl MailRoom<'_> {
     /// files go with them.
     ///
     /// # Errors
-    /// Returns a [`ConfigError`] if the message cannot be stored.
+    /// Returns [`ConfigError::MailToSelf`] for a message to its own sender,
+    /// and a [`ConfigError`] if the message cannot be stored.
     pub fn send(
         &self,
         message: &Outgoing,
         waker: &dyn MailWaker,
     ) -> Result<Dispatched, ConfigError> {
+        if message.recipient().is(message.sender()) {
+            return Err(ConfigError::MailToSelf {
+                agent: message.recipient().clone(),
+            });
+        }
         let sent = self.mailbox.send(message)?;
         for agent in sent.forgotten() {
             self.flags.lower(agent);
@@ -261,6 +267,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(bodies(&delivery), ["hi"]);
+    }
+
+    /// A message to its own sender is refused and stored nowhere, whatever
+    /// client the sender writes under.
+    #[test]
+    fn a_message_to_its_own_sender_is_refused() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+
+        let refused = room.send(
+            &Outgoing::builder()
+                .sender(recipient().author())
+                .recipient(recipient())
+                .project(None)
+                .body(MessageBody::try_new("note to self").unwrap())
+                .audience(Audience::One)
+                .build(),
+            &RecordingWaker::default(),
+        );
+
+        assert!(
+            matches!(&refused, Err(ConfigError::MailToSelf { agent }) if *agent == recipient()),
+            "{:?}",
+            refused.err()
+        );
+        assert!(!flags.is_raised(&recipient()));
+        let waiting = room
+            .collect(&recipient(), None, 4, MailCheck::Always)
+            .unwrap()
+            .unwrap();
+        assert!(bodies(&waiting).is_empty());
     }
 
     /// Sends `text` to the recipient from the human, waking no one.

@@ -11,14 +11,17 @@ use muster_domain::{
     config::{ConfigError, Stack},
     occupancy::{Occupancy, OccupancyChange, PendingIdleStop, ShellId, ShellRecord},
     port::{
-        PendingIdleStops, ProcessHandle, RaisedEdits, RunHistory, SettingsReader, ShellRegistry,
-        StackEditLog, StackReader,
+        PendingIdleStops, PortOccupant, ProcessHandle, RaisedEdits, RunHistory, SettingsReader,
+        ShellRegistry, StackEditLog, StackReader,
     },
     project::Project,
     pty::PtyError,
     settings::Settings,
     text::{ListForm, ValueList},
-    value::{EditId, IdleStop, PaneId, Pid, ProcessName, ProjectName, ProjectRoot, StackRevision},
+    value::{
+        EditId, IdleStop, LocalPort, PaneId, Pid, ProcessName, ProjectName, ProjectRoot,
+        StackRevision,
+    },
 };
 use muster_os::locked::Locked;
 use muster_protocol::{
@@ -27,7 +30,7 @@ use muster_protocol::{
         BatchOutcome, EventKind, EventSeq, LaunchEnvironment, Located, Notice, NoticeLevel,
         PortBlock, PortHolder, PortOwner, ProcessAction, ProjectStatus, Refusal,
         SERVICE_EXIT_BOUND, ServiceErrorBody, ServiceErrorKind, ServiceRequest, ServiceResponse,
-        ServiceVersion, ShellNote, StatusAnswer, endpoint,
+        ServiceVersion, ShellNote, StatusAnswer, WaitSpec, endpoint,
     },
     workspace_request::WorkspaceRequest,
 };
@@ -38,8 +41,8 @@ use signal_hook::{
 
 use crate::{
     event_loop::{
-        event::ServiceEvent, flow::Flow, project_ports::ProjectPorts, reply::Reply,
-        service_deps::ServiceDeps,
+        control_order::ControlOrder, event::ServiceEvent, flow::Flow, project_ports::ProjectPorts,
+        reply::Reply, service_deps::ServiceDeps,
     },
     events::{
         event_draft::EventDraft, event_log::EventLog, event_waiter::EventWaiter,
@@ -63,6 +66,7 @@ use crate::{
     },
     service_error::ServiceError,
     shells::{
+        entered_launch::EnteredLaunch,
         entering_launches::EnteringLaunches,
         shell_notes::ShellNotes,
         shell_sweeper::{SHELL_SWEEP_INTERVAL, ShellSweeper},
@@ -631,18 +635,18 @@ impl ServiceRuntime {
                 generation,
                 output,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_output(pane, generation, output);
-                }
+                });
             },
             ServiceEvent::Respawn {
                 project,
                 pane,
                 generation,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_respawn(pane, generation);
-                }
+                });
             },
             ServiceEvent::ForceStop {
                 project,
@@ -650,9 +654,9 @@ impl ServiceRuntime {
                 spawn_generation,
                 shutdown_generation,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_force_stop(pane, spawn_generation, shutdown_generation);
-                }
+                });
             },
             ServiceEvent::Spawned {
                 project,
@@ -673,37 +677,16 @@ impl ServiceRuntime {
                 port,
                 occupant,
             } => {
-                let lineage = occupant.lineage();
-                let holder = self
-                    .supervisors
-                    .values()
-                    .find_map(|supervisor| supervisor.holder_of_pids(&lineage))
-                    .map_or(PortOwner::Other(occupant), PortOwner::Supervised);
-                let block = PortBlock::builder().port(port).holder(holder).build();
+                let block = self.port_block(port, occupant);
                 let entering = self.settle_entering(&project, pane, generation);
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_launch_blocked(pane, generation, block.clone());
-                }
-                if let Some((shell, project, name)) = entering {
-                    let refusal = Refusal::builder()
-                        .name(name)
-                        .reason(block.to_string())
-                        .block(Some(block))
-                        .build();
-                    self.shell_notes
-                        .queue(shell, ShellNote::Refused { project, refusal });
+                });
+                if let Some(launch) = entering {
+                    self.note_refusal(&launch, block);
                 }
             },
-            ServiceEvent::ShellsGone { shells } => {
-                let mut changes = Vec::new();
-                for shell in shells {
-                    self.shell_notes.forget(&shell);
-                    self.entering.forget_shell(&shell);
-                    self.shell_environments.remove(&shell);
-                    changes.extend(self.occupancy.remove(&shell));
-                }
-                self.occupancy_changed(&changes, Instant::now());
-            },
+            ServiceEvent::ShellsGone { shells } => self.shells_gone(shells),
             ServiceEvent::Adopted {
                 project,
                 pane,
@@ -719,9 +702,9 @@ impl ServiceRuntime {
                 pane,
                 attempt,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_adoption_retry_due(pane, attempt);
-                }
+                });
             },
             ServiceEvent::ReconnectLocated {
                 project,
@@ -729,13 +712,13 @@ impl ServiceRuntime {
                 generation,
                 record,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_reconnect_located(
                         pane,
                         generation,
                         record.map(|record| *record),
                     );
-                }
+                });
             },
             ServiceEvent::LogRead {
                 project,
@@ -743,9 +726,9 @@ impl ServiceRuntime {
                 read,
                 result,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_log_read(pane, read, *result);
-                }
+                });
             },
             ServiceEvent::AdoptionProbed {
                 project,
@@ -754,14 +737,14 @@ impl ServiceRuntime {
                 asked,
                 record,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_adoption_probed(
                         pane,
                         attempt,
                         asked,
                         record.map(|record| *record),
                     );
-                }
+                });
             },
             ServiceEvent::ProbePassed {
                 project,
@@ -769,9 +752,9 @@ impl ServiceRuntime {
                 generation,
                 probe,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_probe_passed(pane, generation, &probe);
-                }
+                });
             },
             ServiceEvent::PortsSampled { ports } => {
                 for supervisor in self.supervisors.values_mut() {
@@ -789,6 +772,52 @@ impl ServiceRuntime {
             },
         }
         Flow::Continue
+    }
+
+    /// Has the supervisor of `project` do `act`, when the project is loaded:
+    /// an event of one unloaded since is dropped.
+    fn on_supervisor(&mut self, project: &ProjectRoot, act: impl FnOnce(&mut Supervisor)) {
+        if let Some(supervisor) = self.supervisors.get_mut(project) {
+            act(supervisor);
+        }
+    }
+
+    /// What holds `port`, whose `occupant` a launch found: a supervised
+    /// process when its lineage leads to one.
+    fn port_block(&self, port: LocalPort, occupant: PortOccupant) -> PortBlock {
+        let lineage = occupant.lineage();
+        let holder = self
+            .supervisors
+            .values()
+            .find_map(|supervisor| supervisor.holder_of_pids(&lineage))
+            .map_or(PortOwner::Other(occupant), PortOwner::Supervised);
+        PortBlock::builder().port(port).holder(holder).build()
+    }
+
+    /// Queues for the shell whose entering began `launch` the note that
+    /// `block` refused it.
+    fn note_refusal(&mut self, launch: &EnteredLaunch, block: PortBlock) {
+        let refusal = Refusal::builder()
+            .name(launch.name().clone())
+            .reason(block.to_string())
+            .block(Some(block))
+            .build();
+        self.shell_notes.queue(*launch.shell(), ShellNote::Refused {
+            project: launch.project().clone(),
+            refusal,
+        });
+    }
+
+    /// Forgets the ended `shells`, each no longer in its project.
+    fn shells_gone(&mut self, shells: Vec<ShellId>) {
+        let mut changes = Vec::new();
+        for shell in shells {
+            self.shell_notes.forget(&shell);
+            self.entering.forget_shell(&shell);
+            self.shell_environments.remove(&shell);
+            changes.extend(self.occupancy.remove(&shell));
+        }
+        self.occupancy_changed(&changes, Instant::now());
     }
 
     /// Answers one client request on `reply`: at once, once a worker has read
@@ -820,65 +849,15 @@ impl ServiceRuntime {
         request: ServiceRequest,
         reply: &Sender<ServiceResponse>,
     ) -> Result<Reply, ServiceErrorBody> {
-        match &request {
-            ServiceRequest::Up { project, .. } | ServiceRequest::Control { project, .. } => {
-                self.refresh_stack(project)?;
-                self.supervisor(project)?;
-                self.share_held_ports();
-            },
-            ServiceRequest::Ps {
-                project: Some(project),
-            }
-            | ServiceRequest::Events {
-                project: Some(project),
-                ..
-            } => self.refresh_stack(project)?,
-            ServiceRequest::Ps { project: None } => {
-                let loaded: Vec<ProjectRoot> = self.supervisors.keys().cloned().collect();
-                for project in &loaded {
-                    self.refresh_stack(project)?;
-                }
-            },
-            ServiceRequest::Events { project: None, .. }
-            | ServiceRequest::Hello { .. }
-            | ServiceRequest::Down { .. }
-            | ServiceRequest::Wait { .. }
-            | ServiceRequest::Locate { .. }
-            | ServiceRequest::Log { .. }
-            | ServiceRequest::Screen { .. }
-            | ServiceRequest::Notices { .. }
-            | ServiceRequest::Workspace { .. }
-            | ServiceRequest::StackChanged { .. }
-            | ServiceRequest::SettingsChanged
-            | ServiceRequest::ShellReport { .. }
-            | ServiceRequest::RetryWake { .. }
-            | ServiceRequest::Replace
-            | ServiceRequest::Stop => {},
-        }
+        self.refresh_for(&request)?;
         let response = match request {
             ServiceRequest::Replace | ServiceRequest::Stop => return Ok(Reply::Exit),
-            ServiceRequest::Screen { project, name } => {
-                let screen = self.process(&project, &name)?.screen(&name);
-                return screen.map(Reply::Screen).ok_or_else(|| {
-                    refused(
-                        ServiceErrorKind::UnknownProcess,
-                        format!("{UNKNOWN_PROCESS}: {name}"),
-                    )
-                });
-            },
+            ServiceRequest::Screen { project, name } => return self.screen(&project, &name),
             ServiceRequest::Workspace {
                 project,
                 request: WorkspaceRequest::SendInput { name, data },
             } => {
-                if !self
-                    .process(&project, &name)?
-                    .send_input(&name, data.as_bytes())
-                {
-                    return Err(refused(
-                        ServiceErrorKind::NotRunning,
-                        NOT_RUNNING.to_string(),
-                    ));
-                }
+                self.send_input(&project, &name, data.as_bytes())?;
                 ServiceResponse::Ok
             },
             ServiceRequest::Hello { .. } => ServiceResponse::Hello {
@@ -888,24 +867,8 @@ impl ServiceRuntime {
             ServiceRequest::Up {
                 project,
                 environment,
-                wait: None,
-            } => {
-                let outcome = self.supervisor(&project)?.up(&environment);
-                self.client_acts_on(&project);
-                self.hold_up(&project);
-                ServiceResponse::Batch(outcome)
-            },
-            ServiceRequest::Up {
-                project,
-                environment,
-                wait: Some(wait),
-            } => {
-                self.supervisor(&project)?
-                    .up_waiting(&environment, &wait, reply.clone())?;
-                self.client_acts_on(&project);
-                self.hold_up(&project);
-                return Ok(Reply::Held);
-            },
+                wait,
+            } => return self.up(&project, &environment, wait.as_ref(), reply),
             ServiceRequest::Wait {
                 project,
                 name,
@@ -943,52 +906,15 @@ impl ServiceRuntime {
                 name,
                 action,
                 environment,
-                wait: None,
+                wait,
             } => {
-                let supervisor = self.process(&project, &name)?;
-                let held = brings_up(action);
-                if held {
-                    supervisor.hold_up();
-                }
-                control(supervisor, &name, action, &environment);
-                if held {
-                    self.entering.forget_project(&project);
-                }
-                self.client_acts_on(&project);
-                ServiceResponse::Ok
-            },
-            ServiceRequest::Control {
-                project,
-                name,
-                action,
-                environment,
-                wait: Some(wait),
-            } => {
-                let supervisor = self.process(&project, &name)?;
-                let mut prepared = supervisor.prepare_wait(&name, &wait)?;
-                let held = brings_up(action);
-                if held {
-                    supervisor.hold_up();
-                }
-                let fresh = match action {
-                    ProcessAction::Start if supervisor.runs_or_starts(&name) => {
-                        prepared = prepared.on_a_running_process();
-                        false
-                    },
-                    ProcessAction::Start | ProcessAction::Restart => true,
-                    ProcessAction::Stop
-                    | ProcessAction::Pause
-                    | ProcessAction::Resume
-                    | ProcessAction::Kill => false,
-                };
-                let before = supervisor.generation_of(&name);
-                control(supervisor, &name, action, &environment);
-                supervisor.begin_wait(prepared, fresh.then_some(before), reply.clone());
-                if held {
-                    self.entering.forget_project(&project);
-                }
-                self.client_acts_on(&project);
-                return Ok(Reply::Held);
+                let order = ControlOrder::builder()
+                    .project(project)
+                    .name(name)
+                    .action(action)
+                    .environment(environment)
+                    .build();
+                return self.carry_out(&order, wait.as_ref(), reply);
             },
             ServiceRequest::Locate { project, name } => {
                 self.locate(&project, &name, reply.clone())?;
@@ -1017,6 +943,165 @@ impl ServiceRuntime {
             },
         };
         Ok(Reply::Now(response))
+    }
+
+    /// Reads the stored stack again for a request whose answer depends on it,
+    /// and shares the held ports before one that launches.
+    ///
+    /// # Errors
+    /// Returns the refusal when a project cannot be loaded or read.
+    fn refresh_for(&mut self, request: &ServiceRequest) -> Result<(), ServiceErrorBody> {
+        match request {
+            ServiceRequest::Up { project, .. } | ServiceRequest::Control { project, .. } => {
+                self.refresh_stack(project)?;
+                self.supervisor(project)?;
+                self.share_held_ports();
+            },
+            ServiceRequest::Ps {
+                project: Some(project),
+            }
+            | ServiceRequest::Events {
+                project: Some(project),
+                ..
+            } => self.refresh_stack(project)?,
+            ServiceRequest::Ps { project: None } => {
+                let loaded: Vec<ProjectRoot> = self.supervisors.keys().cloned().collect();
+                for project in &loaded {
+                    self.refresh_stack(project)?;
+                }
+            },
+            ServiceRequest::Events { project: None, .. }
+            | ServiceRequest::Hello { .. }
+            | ServiceRequest::Down { .. }
+            | ServiceRequest::Wait { .. }
+            | ServiceRequest::Locate { .. }
+            | ServiceRequest::Log { .. }
+            | ServiceRequest::Screen { .. }
+            | ServiceRequest::Notices { .. }
+            | ServiceRequest::Workspace { .. }
+            | ServiceRequest::StackChanged { .. }
+            | ServiceRequest::SettingsChanged
+            | ServiceRequest::ShellReport { .. }
+            | ServiceRequest::RetryWake { .. }
+            | ServiceRequest::Replace
+            | ServiceRequest::Stop => {},
+        }
+        Ok(())
+    }
+
+    /// The screen of the process `name` of `project`.
+    ///
+    /// # Errors
+    /// Returns the refusal when the project or process is unknown.
+    fn screen(
+        &mut self,
+        project: &ProjectRoot,
+        name: &ProcessName,
+    ) -> Result<Reply, ServiceErrorBody> {
+        self.process(project, name)?
+            .screen(name)
+            .map(Reply::Screen)
+            .ok_or_else(|| {
+                refused(
+                    ServiceErrorKind::UnknownProcess,
+                    format!("{UNKNOWN_PROCESS}: {name}"),
+                )
+            })
+    }
+
+    /// Types `bytes` into the process `name` of `project`.
+    ///
+    /// # Errors
+    /// Returns the refusal when the project or process is unknown, or the
+    /// process does not run.
+    fn send_input(
+        &mut self,
+        project: &ProjectRoot,
+        name: &ProcessName,
+        bytes: &[u8],
+    ) -> Result<(), ServiceErrorBody> {
+        if self.process(project, name)?.send_input(name, bytes) {
+            return Ok(());
+        }
+        Err(refused(
+            ServiceErrorKind::NotRunning,
+            NOT_RUNNING.to_string(),
+        ))
+    }
+
+    /// Starts the autostart set of `project` with `environment`, answering
+    /// at once with what it did, or on `reply` once `wait` ends when given.
+    ///
+    /// # Errors
+    /// Returns the refusal when the project is unknown or the wait cannot be
+    /// taken.
+    fn up(
+        &mut self,
+        project: &ProjectRoot,
+        environment: &LaunchEnvironment,
+        wait: Option<&WaitSpec>,
+        reply: &Sender<ServiceResponse>,
+    ) -> Result<Reply, ServiceErrorBody> {
+        let supervisor = self.supervisor(project)?;
+        let answer = match wait {
+            None => Reply::Now(ServiceResponse::Batch(supervisor.up(environment))),
+            Some(wait) => {
+                supervisor.up_waiting(environment, wait, reply.clone())?;
+                Reply::Held
+            },
+        };
+        self.client_acts_on(project);
+        self.hold_up(project);
+        Ok(answer)
+    }
+
+    /// Carries out `order`, answering at once, or on `reply` once `wait` on
+    /// the run it leaves ends when given.
+    ///
+    /// # Errors
+    /// Returns the refusal when the project or process is unknown or the
+    /// wait cannot be taken, the action then not applied.
+    fn carry_out(
+        &mut self,
+        order: &ControlOrder,
+        wait: Option<&WaitSpec>,
+        reply: &Sender<ServiceResponse>,
+    ) -> Result<Reply, ServiceErrorBody> {
+        let (name, action) = (order.name(), order.action());
+        let supervisor = self.process(order.project(), name)?;
+        let prepared = wait
+            .map(|wait| supervisor.prepare_wait(name, wait))
+            .transpose()?;
+        let held = brings_up(action);
+        if held {
+            supervisor.hold_up();
+        }
+        let already_up = action == ProcessAction::Start && supervisor.runs_or_starts(name);
+        let begins_run = match action {
+            ProcessAction::Start | ProcessAction::Restart => !already_up,
+            ProcessAction::Stop
+            | ProcessAction::Pause
+            | ProcessAction::Resume
+            | ProcessAction::Kill => false,
+        };
+        let before = supervisor.generation_of(name);
+        control(supervisor, name, action, order.environment());
+        let answer = match prepared {
+            None => Reply::Now(ServiceResponse::Ok),
+            Some(prepared) if already_up => {
+                supervisor.begin_wait(prepared.on_a_running_process(), None, reply.clone());
+                Reply::Held
+            },
+            Some(prepared) => {
+                supervisor.begin_wait(prepared, begins_run.then_some(before), reply.clone());
+                Reply::Held
+            },
+        };
+        if held {
+            self.entering.forget_project(order.project());
+        }
+        self.client_acts_on(order.project());
+        Ok(answer)
     }
 
     /// Applies `record`, a shell's report that its folder is in its project:
@@ -1186,12 +1271,17 @@ impl ServiceRuntime {
         project: &ProjectRoot,
         pane: PaneId,
         generation: SpawnGeneration,
-    ) -> Option<(ShellId, ProjectName, ProcessName)> {
+    ) -> Option<EnteredLaunch> {
         let supervisor = self.supervisors.get(project)?;
         let name = supervisor.workspace().process(pane)?.name().clone();
         let shell = self.entering.settle(project, &name)?;
-        (supervisor.generations().get(&pane) == Some(&generation))
-            .then(|| (shell, supervisor.project().name().clone(), name))
+        (supervisor.generations().get(&pane) == Some(&generation)).then(|| {
+            EnteredLaunch::builder()
+                .shell(shell)
+                .project(supervisor.project().name().clone())
+                .name(name)
+                .build()
+        })
     }
 
     /// Asks the sweeper which known shells ended once the sweep interval

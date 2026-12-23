@@ -1,6 +1,7 @@
 //! Hooked shells: their notes, the sweep for gone ones, and what entering a
 //! project starts.
 
+pub(crate) mod entered_launch;
 pub(crate) mod entering_launches;
 #[cfg(test)]
 pub(crate) mod fake_shells;

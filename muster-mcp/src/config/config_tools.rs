@@ -6,23 +6,12 @@ use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 
 use crate::{
     config::{config_get_arg::ConfigGetArg, config_set_arg::ConfigSetArg},
-    process::definition::process_fields::choice,
-    result::{tool_error::ToolError, tool_result::ToolResult},
-    runtime::{
-        ToolName,
-        arg_field::ArgField,
-        server::{MusterMcp, structured},
+    result::{
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
     },
+    runtime::{ToolName, arg_field::ArgField, server::MusterMcp},
 };
-
-/// The setting key an agent typed as `raw`.
-///
-/// # Errors
-/// Returns the caller's mistake for a key that names no setting, listing
-/// every key.
-fn setting_key(raw: &str) -> Result<SettingKey, ToolError> {
-    choice(ArgField::Key, raw)
-}
 
 #[tool_router(router = config_router, vis = "pub(crate)")]
 impl MusterMcp {
@@ -34,11 +23,15 @@ impl MusterMcp {
             isError that lists the valid keys."
     )]
     pub(super) async fn config_get(&self, Parameters(arg): Parameters<ConfigGetArg>) -> ToolResult {
-        let key = arg.key().as_deref().map(setting_key).transpose()?;
+        let key = arg
+            .key()
+            .as_deref()
+            .map(|raw| ArgField::Key.choice::<SettingKey>(raw))
+            .transpose()?;
         let settings = self.deps.settings().load()?;
         match key {
-            Some(key) => structured(&SettingView::of(&settings, key), false),
-            None => structured(&SettingsView::from(&settings), false),
+            Some(key) => structured(&SettingView::of(&settings, key)),
+            None => structured(&SettingsView::from(&settings)),
         }
     }
 
@@ -53,7 +46,7 @@ impl MusterMcp {
             any change while the user's mcp-stack-edits setting is read-only."
     )]
     pub(crate) async fn config_set(&self, Parameters(arg): Parameters<ConfigSetArg>) -> ToolResult {
-        let key = setting_key(arg.key())?;
+        let key = ArgField::Key.choice::<SettingKey>(arg.key())?;
         if !key.agent_may_set() {
             return Err(ToolError::SettingNotForAgents(key).into());
         }
@@ -65,7 +58,7 @@ impl MusterMcp {
                 Ok(deps.editor().configure(&change, &author)?)
             })
             .await?;
-        structured(&SettingView::of(&settings, key), false)
+        structured(&SettingView::of(&settings, key))
     }
 }
 

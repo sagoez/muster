@@ -45,14 +45,16 @@ use crate::{
         },
     },
     ledger::ledger_form::LedgerForm,
-    process::definition::process_fields::{invalid, too_long},
-    result::{tool_error::ToolError, tool_result::ToolResult},
+    result::{
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
+    },
     runtime::{
         ToolName,
         arg_field::ArgField,
-        bounds::{entry_cursor, page_size, wait_bound},
+        bounds::{entry_cursor, page_size},
         progress::with_progress,
-        server::{MusterMcp, structured},
+        server::MusterMcp,
     },
 };
 
@@ -89,29 +91,9 @@ fn note_key(key: &str) -> Result<ScratchpadKey, ToolError> {
     ScratchpadKey::try_new(key.to_string()).map_err(|error| match error {
         ScratchpadKeyError::NotEmptyViolated => ToolError::InvalidNoteKey(key.to_string()),
         ScratchpadKeyError::LenCharMaxViolated => {
-            too_long(ArgField::Key, NOTE_KEY_MAX_CHARS, key.trim())
+            ArgField::Key.too_long(NOTE_KEY_MAX_CHARS, key.trim())
         },
     })
-}
-
-/// The todo id an agent typed as `id` in `field`.
-///
-/// # Errors
-/// Returns the caller's mistake for a blank id or one past
-/// [`TODO_ID_MAX_CHARS`].
-pub(crate) fn todo_id_in(field: ArgField, id: &str) -> Result<TodoId, ToolError> {
-    TodoId::try_new(id.to_string()).map_err(|error| match error {
-        TodoIdError::NotEmptyViolated => ToolError::InvalidTodoId(id.to_string()),
-        TodoIdError::LenCharMaxViolated => too_long(field, TODO_ID_MAX_CHARS, id.trim()),
-    })
-}
-
-/// The todo id an agent typed as `id`.
-///
-/// # Errors
-/// Returns the caller's mistake for a blank or overlong id.
-fn todo_id(id: &str) -> Result<TodoId, ToolError> {
-    todo_id_in(ArgField::Id, id)
 }
 
 /// The dependencies an agent typed as `deps`.
@@ -122,11 +104,10 @@ fn todo_id(id: &str) -> Result<TodoId, ToolError> {
 fn todo_deps(deps: &[String]) -> Result<TodoDeps, ToolError> {
     let ids = deps
         .iter()
-        .map(|dep| todo_id_in(ArgField::Deps, dep))
+        .map(|dep| ArgField::Deps.todo_id(dep))
         .collect::<Result<Vec<_>, _>>()?;
     TodoDeps::try_new(ids).map_err(|_| {
-        invalid(
-            ArgField::Deps,
+        ArgField::Deps.invalid(
             &format!("{COUNT_FORM}{TODO_DEPS_MAX} ids"),
             &format!("{} ids", deps.len()),
         )
@@ -141,7 +122,7 @@ fn todo_deps(deps: &[String]) -> Result<TodoDeps, ToolError> {
 fn kv_key(key: &str) -> Result<KvKey, ToolError> {
     KvKey::try_new(key.to_string()).map_err(|error| match error {
         KvKeyError::NotEmptyViolated => ToolError::InvalidKvKey(key.to_string()),
-        KvKeyError::LenCharMaxViolated => too_long(ArgField::Key, KV_KEY_MAX_CHARS, key.trim()),
+        KvKeyError::LenCharMaxViolated => ArgField::Key.too_long(KV_KEY_MAX_CHARS, key.trim()),
     })
 }
 
@@ -150,7 +131,7 @@ fn kv_key(key: &str) -> Result<KvKey, ToolError> {
 /// # Errors
 /// Returns the caller's mistake for a body past [`NOTE_BODY_MAX_CHARS`].
 fn note_body(body: &str) -> Result<NoteBody, ToolError> {
-    NoteBody::try_new(body).map_err(|_| too_long(ArgField::Body, NOTE_BODY_MAX_CHARS, body))
+    NoteBody::try_new(body).map_err(|_| ArgField::Body.too_long(NOTE_BODY_MAX_CHARS, body))
 }
 
 /// The key-value value an agent typed as `value`.
@@ -158,7 +139,7 @@ fn note_body(body: &str) -> Result<NoteBody, ToolError> {
 /// # Errors
 /// Returns the caller's mistake for a value past [`KV_VALUE_MAX_CHARS`].
 fn kv_value(value: &str) -> Result<KvValue, ToolError> {
-    KvValue::try_new(value).map_err(|_| too_long(ArgField::Value, KV_VALUE_MAX_CHARS, value))
+    KvValue::try_new(value).map_err(|_| ArgField::Value.too_long(KV_VALUE_MAX_CHARS, value))
 }
 
 /// The todo title an agent typed as `title`.
@@ -168,7 +149,7 @@ fn kv_value(value: &str) -> Result<KvValue, ToolError> {
 /// [`TODO_TITLE_MAX_CHARS`].
 fn todo_title(title: &str) -> Result<NewTodoTitle, ToolError> {
     NewTodoTitle::try_new(title).map_err(|error| match error {
-        NewTodoTitleError::TooLong => too_long(ArgField::Title, TODO_TITLE_MAX_CHARS, title),
+        NewTodoTitleError::TooLong => ArgField::Title.too_long(TODO_TITLE_MAX_CHARS, title),
         NewTodoTitleError::Blank => ToolError::InvalidTodoTitle(title.to_string()),
     })
 }
@@ -178,7 +159,7 @@ fn todo_title(title: &str) -> Result<NewTodoTitle, ToolError> {
 /// # Errors
 /// Returns the caller's mistake for a name out of form.
 fn lock_name(name: &str) -> Result<LockName, ToolError> {
-    LockName::try_new(name).map_err(|_| invalid(ArgField::Name, &lock_name_form(), name))
+    LockName::try_new(name).map_err(|_| ArgField::Name.invalid(&lock_name_form(), name))
 }
 
 /// The todo status an agent typed as `raw`.
@@ -187,8 +168,7 @@ fn lock_name(name: &str) -> Result<LockName, ToolError> {
 /// Returns the caller's mistake for a status out of form.
 fn todo_status(raw: &str) -> Result<TodoStatus, ToolError> {
     raw.trim().parse().map_err(|_| {
-        invalid(
-            ArgField::Status,
+        ArgField::Status.invalid(
             &ValueList::of::<TodoStatus>().written(ListForm::Either),
             raw,
         )
@@ -201,8 +181,7 @@ fn todo_status(raw: &str) -> Result<TodoStatus, ToolError> {
 /// Returns the caller's mistake for a blank, multi-line or overlong note.
 fn lock_note(note: &str) -> Result<LockNote, ToolError> {
     LockNote::try_new(note).map_err(|_| {
-        invalid(
-            ArgField::Note,
+        ArgField::Note.invalid(
             &format!("{LOCK_NOTE_FORM_HEAD}{LOCK_NOTE_MAX_CHARS}{LOCK_NOTE_FORM_TAIL}"),
             note,
         )
@@ -216,8 +195,7 @@ fn lock_note(note: &str) -> Result<LockNote, ToolError> {
 fn todo_lease(seconds: Option<u64>) -> Result<TodoLease, ToolError> {
     seconds.map_or(Ok(TodoLease::DEFAULT), |seconds| {
         TodoLease::try_new(Duration::from_secs(seconds)).map_err(|_| {
-            invalid(
-                ArgField::LeaseS,
+            ArgField::LeaseS.invalid(
                 &format!("{SECONDS_FORM}{}", TODO_LEASE_MAX.as_secs()),
                 &seconds.to_string(),
             )
@@ -232,8 +210,7 @@ fn todo_lease(seconds: Option<u64>) -> Result<TodoLease, ToolError> {
 fn lock_ttl(seconds: Option<u64>) -> Result<LockTtl, ToolError> {
     seconds.map_or(Ok(LockTtl::DEFAULT), |seconds| {
         LockTtl::try_new(Duration::from_secs(seconds)).map_err(|_| {
-            invalid(
-                ArgField::TtlS,
+            ArgField::TtlS.invalid(
                 &format!("{SECONDS_FORM}{}", LOCK_TTL_MAX.as_secs()),
                 &seconds.to_string(),
             )
@@ -253,6 +230,20 @@ pub(crate) fn unknown_todo(
             .todos(root)
             .map(|todos| todos.iter().map(|todo| todo.id().to_string()).collect())
             .unwrap_or_default(),
+    }
+}
+
+impl ArgField {
+    /// The todo id an agent typed as `id` in `field`.
+    ///
+    /// # Errors
+    /// Returns the caller's mistake for a blank id or one past
+    /// [`TODO_ID_MAX_CHARS`].
+    pub(crate) fn todo_id(self, id: &str) -> Result<TodoId, ToolError> {
+        TodoId::try_new(id.to_string()).map_err(|error| match error {
+            TodoIdError::NotEmptyViolated => ToolError::InvalidTodoId(id.to_string()),
+            TodoIdError::LenCharMaxViolated => self.too_long(TODO_ID_MAX_CHARS, id.trim()),
+        })
     }
 }
 
@@ -308,7 +299,7 @@ impl MusterMcp {
                         .is_some_and(|held| held.label() == owner)
                 })
             });
-        structured(&TodoPage::of(matching, limit), false)
+        structured(&TodoPage::of(matching, limit))
     }
 
     /// Adds a todo.
@@ -330,7 +321,7 @@ impl MusterMcp {
                     .add_todo(project.root(), &me, &title, &deps)?)
             })
             .await?;
-        structured(&self.introduced(TodoView::at(&created, epoch_now())), false)
+        structured(&self.introduced(TodoView::at(&created, epoch_now())))
     }
 
     /// Claims a todo.
@@ -343,7 +334,11 @@ impl MusterMcp {
             holds it, or {claimed: false} when nothing is claimable."
     )]
     pub(super) async fn todo_claim(&self, Parameters(arg): Parameters<TodoClaimArg>) -> ToolResult {
-        let id = arg.id().as_deref().map(todo_id).transpose()?;
+        let id = arg
+            .id()
+            .as_deref()
+            .map(|id| ArgField::Id.todo_id(id))
+            .transpose()?;
         let lease = todo_lease(arg.lease_s())?;
         let intent = arg
             .intent()
@@ -371,7 +366,7 @@ impl MusterMcp {
                 }
             })
             .await?;
-        structured(&self.introduced(ClaimView::of(&claim, epoch_now())), false)
+        structured(&self.introduced(ClaimView::of(&claim, epoch_now())))
     }
 
     /// Changes a todo.
@@ -384,14 +379,16 @@ impl MusterMcp {
         &self,
         Parameters(arg): Parameters<TodoUpdateArg>,
     ) -> ToolResult {
-        let id = todo_id(arg.id())?;
+        let id = ArgField::Id.todo_id(arg.id())?;
         let status = arg.status().as_deref().map(todo_status).transpose()?;
         let title = arg.title().as_deref().map(todo_title).transpose()?;
         let status = match (arg.release().unwrap_or(false), status) {
             (false, status) => status,
             (true, None | Some(TodoStatus::Pending)) => Some(TodoStatus::Pending),
             (true, Some(other)) => {
-                return Err(invalid(ArgField::Release, RELEASE_FORM, &other.to_string()).into());
+                return Err(ArgField::Release
+                    .invalid(RELEASE_FORM, &other.to_string())
+                    .into());
             },
         };
         if status.is_none() && title.is_none() {
@@ -422,7 +419,7 @@ impl MusterMcp {
                 }
             })
             .await?;
-        structured(&self.introduced(TodoView::at(&updated, epoch_now())), false)
+        structured(&self.introduced(TodoView::at(&updated, epoch_now())))
     }
 
     /// Deletes a todo.
@@ -430,7 +427,7 @@ impl MusterMcp {
         description = "Delete a todo. Returns {id, deleted}; deleted is false when there was none."
     )]
     pub(super) async fn todo_delete(&self, Parameters(arg): Parameters<TodoIdArg>) -> ToolResult {
-        let id = todo_id(arg.id())?;
+        let id = ArgField::Id.todo_id(arg.id())?;
         let me = self.identity.author();
         let deleted = {
             let id = id.clone();
@@ -448,7 +445,6 @@ impl MusterMcp {
                 .id(id.to_string())
                 .deleted(deleted)
                 .build(),
-            false,
         )
     }
 
@@ -490,7 +486,7 @@ impl MusterMcp {
                     .release_lock(project.root(), &me, &name)?)
             })
             .await?;
-        structured(&ReleaseView::from(&release), false)
+        structured(&ReleaseView::from(&release))
     }
 
     /// Reads one note, or lists them.
@@ -518,7 +514,7 @@ impl MusterMcp {
                 })
                 .await?;
             let entries: Vec<NoteEntry> = page.entries().iter().map(NoteEntry::from).collect();
-            return structured(&NotePageView::of(entries, *page.next()), false);
+            return structured(&NotePageView::of(entries, *page.next()));
         };
         let wanted = key.clone();
         let found = self
@@ -532,7 +528,7 @@ impl MusterMcp {
             })
             .await?;
         match found {
-            Ok(note) => structured(&shown_note(&note).to_wire(), false),
+            Ok(note) => structured(&shown_note(&note).to_wire()),
             Err(keys) => Err(ToolError::UnknownNote {
                 key: key.to_string(),
                 valid: keys.iter().map(ToString::to_string).collect(),
@@ -564,10 +560,7 @@ impl MusterMcp {
                 .set_scratchpad(project.root(), &me, &key, &body)?)
         })
         .await?;
-        structured(
-            &self.introduced(SavedView::builder().saved(saved).build()),
-            false,
-        )
+        structured(&self.introduced(SavedView::builder().saved(saved).build()))
     }
 
     /// Deletes a note.
@@ -590,7 +583,6 @@ impl MusterMcp {
                 .key(named)
                 .deleted(deleted)
                 .build(),
-            false,
         )
     }
 
@@ -617,7 +609,7 @@ impl MusterMcp {
                 })
                 .await?;
             let entries: Vec<ListedValue> = page.entries().iter().map(ListedValue::from).collect();
-            return structured(&ValuePageView::of(entries, *page.next()), false);
+            return structured(&ValuePageView::of(entries, *page.next()));
         };
         let wanted = key.clone();
         let found = self
@@ -631,7 +623,7 @@ impl MusterMcp {
             })
             .await?;
         match found {
-            Ok(entry) => structured(&entry.to_wire(), false),
+            Ok(entry) => structured(&entry.to_wire()),
             Err(keys) => Err(ToolError::UnknownValue {
                 key: key.to_string(),
                 valid: keys.iter().map(ToString::to_string).collect(),
@@ -659,10 +651,7 @@ impl MusterMcp {
                 .set_value(project.root(), &me, &key, &value)?)
         })
         .await?;
-        structured(
-            &self.introduced(SavedView::builder().saved(saved).build()),
-            false,
-        )
+        structured(&self.introduced(SavedView::builder().saved(saved).build()))
     }
 
     /// Deletes a key-value entry.
@@ -683,7 +672,6 @@ impl MusterMcp {
                 .key(named)
                 .deleted(deleted)
                 .build(),
-            false,
         )
     }
 }
@@ -699,7 +687,7 @@ impl MusterMcp {
         let name = lock_name(arg.name())?;
         let ttl = lock_ttl(arg.ttl_s())?;
         let note = arg.note().as_deref().map(lock_note).transpose()?;
-        let deadline = Instant::now() + wait_bound(ArgField::WaitS, arg.wait_s(), Duration::ZERO)?;
+        let deadline = Instant::now() + ArgField::WaitS.wait_bound(arg.wait_s(), Duration::ZERO)?;
         let me = self.identity.lock_holder();
         let project = arg.project().clone();
         loop {
@@ -720,11 +708,11 @@ impl MusterMcp {
             let view = AttemptView::from(&attempt);
             match attempt {
                 LockAttempt::Acquired { .. } => {
-                    return structured(&self.introduced(view), false);
+                    return structured(&self.introduced(view));
                 },
-                LockAttempt::SessionEnded => return structured(&view, false),
+                LockAttempt::SessionEnded => return structured(&view),
                 LockAttempt::HeldBy { .. } if Instant::now() + LOCK_RETRY > deadline => {
-                    return structured(&view, false);
+                    return structured(&view);
                 },
                 LockAttempt::HeldBy { .. } => {},
             }
@@ -745,11 +733,8 @@ mod tests {
     use super::*;
     use crate::{
         project::project_register_arg::ProjectRegisterArg,
-        runtime::{
-            server::release_session_locks,
-            test_support::{
-                AGENT, content, fixture, refusal, register, result_text, runtime, server_as,
-            },
+        runtime::test_support::{
+            AGENT, content, fixture, refusal, register, result_text, runtime, server_as,
         },
     };
 
@@ -1242,12 +1227,12 @@ mod tests {
             let not_shared = content(fixture.server().lock_release(release()).await);
             assert_eq!(not_shared[RELEASED], false);
 
-            release_session_locks(&earlier.deps, &earlier.identity);
+            earlier.deps.release_session_locks(&earlier.identity);
             assert_eq!(
                 content(fixture.server().acquire(acquire()).await)[ACQUIRED],
                 true
             );
-            release_session_locks(&earlier.deps, &earlier.identity);
+            earlier.deps.release_session_locks(&earlier.identity);
         });
         assert_eq!(fixture.store().locks(fixture.root()).unwrap().len(), 1);
     }
@@ -1259,7 +1244,7 @@ mod tests {
         let fixture = fixture();
         register(&fixture);
         let server = fixture.server();
-        release_session_locks(&server.deps, &server.identity);
+        server.deps.release_session_locks(&server.identity);
 
         let attempt = runtime().block_on(async {
             content(

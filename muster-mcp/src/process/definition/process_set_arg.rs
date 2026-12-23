@@ -15,10 +15,7 @@ use serde_json::{Map, Number, Value};
 use typed_builder::TypedBuilder;
 
 use super::{
-    process_fields::{
-        choice, command, description, env_name, env_vars, ports, start_after, stop_grace,
-        working_dir,
-    },
+    process_fields::{command, description, ports, start_after, working_dir},
     ready_arg::ReadyArg,
     seconds_arg::SecondsArg,
 };
@@ -161,10 +158,10 @@ impl ProcessSetArg {
             .environment_unset
             .iter()
             .flatten()
-            .map(|name| env_name(ArgField::EnvironmentUnset, name))
+            .map(|name| ArgField::EnvironmentUnset.env_name(name))
             .collect::<Result<Vec<_>, _>>()?;
         let set_env = match &self.environment_set {
-            Some(vars) => env_vars(ArgField::EnvironmentSet, vars)?,
+            Some(vars) => ArgField::EnvironmentSet.env_vars(vars)?,
             None => Vec::new(),
         };
         Ok(ProcessChange::builder()
@@ -178,16 +175,21 @@ impl ProcessSetArg {
             .restart(
                 self.restart
                     .as_deref()
-                    .map(|raw| choice(ArgField::Restart, raw))
+                    .map(|raw| ArgField::Restart.choice(raw))
                     .transpose()?,
             )
             .stop_signal(
                 self.stop_signal
                     .as_deref()
-                    .map(|raw| choice(ArgField::StopSignal, raw))
+                    .map(|raw| ArgField::StopSignal.choice(raw))
                     .transpose()?,
             )
-            .stop_grace(self.stop_grace.as_ref().map(stop_grace).transpose()?)
+            .stop_grace(
+                self.stop_grace
+                    .as_ref()
+                    .map(SecondsArg::stop_grace)
+                    .transpose()?,
+            )
             .ready(self.ready_edit()?)
             .ports(self.ports.as_deref().map(ports).transpose()?)
             .after(self.after.as_deref().map(start_after).transpose()?)
@@ -229,7 +231,7 @@ impl ProcessSetArg {
         Ok(match &self.icon {
             None => FieldEdit::Keep,
             Some(None) => FieldEdit::Clear,
-            Some(Some(raw)) => FieldEdit::Set(choice(ArgField::Icon, raw)?),
+            Some(Some(raw)) => FieldEdit::Set(ArgField::Icon.choice(raw)?),
         })
     }
 

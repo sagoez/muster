@@ -9,10 +9,7 @@ use serde::Deserialize;
 use typed_builder::TypedBuilder;
 
 use crate::{
-    process::{
-        definition::{process_fields::invalid, ready_field::ReadyField, seconds_arg::SecondsArg},
-        lifecycle::condition_arg::{local_port, local_url, log_pattern},
-    },
+    process::definition::{ready_field::ReadyField, seconds_arg::SecondsArg},
     result::tool_error::ToolError,
     runtime::arg_field::ArgField,
 };
@@ -68,23 +65,21 @@ impl ReadyArg {
             return Err(Self::not_one_probe(named));
         }
         if let Some(regex) = self.regex.filter(|_| self.log.is_none()) {
-            return Err(invalid(ArgField::Ready, REGEX_FORM, &regex.to_string()));
+            return Err(ArgField::Ready.invalid(REGEX_FORM, &regex.to_string()));
         }
         let probe = match (&self.log, self.port, &self.http) {
-            (Some(text), ..) => ReadyProbe::Log(log_pattern(
-                ArgField::Ready,
-                text,
-                self.regex.unwrap_or(false),
-            )?),
-            (_, Some(port), _) => ReadyProbe::Port(local_port(ArgField::Ready, port)?),
-            (_, _, Some(url)) => ReadyProbe::Http(local_url(ArgField::Ready, url)?),
+            (Some(text), ..) => {
+                ReadyProbe::Log(ArgField::Ready.log_pattern(text, self.regex.unwrap_or(false))?)
+            },
+            (_, Some(port), _) => ReadyProbe::Port(ArgField::Ready.local_port(port)?),
+            (_, _, Some(url)) => ReadyProbe::Http(ArgField::Ready.local_url(url)?),
             (None, None, None) => return Err(Self::not_one_probe(Vec::new())),
         };
         let timeout = self
             .timeout
             .duration()
             .and_then(|timeout| PositiveDuration::try_new(timeout).ok())
-            .ok_or_else(|| invalid(ArgField::Ready, TIMEOUT_FORM, &self.timeout.written()))?;
+            .ok_or_else(|| ArgField::Ready.invalid(TIMEOUT_FORM, &self.timeout.written()))?;
         Ok(ReadyCheck::builder().probe(probe).timeout(timeout).build())
     }
 
@@ -102,8 +97,7 @@ impl ReadyArg {
 
     /// The refusal of a check that names the probes `named`, not exactly one.
     fn not_one_probe(named: Vec<ReadyField>) -> ToolError {
-        invalid(
-            ArgField::Ready,
+        ArgField::Ready.invalid(
             &format!(
                 "{}{AND_A_TIMEOUT}",
                 ValueList::of_values(ReadyField::probes()).written(ListForm::ExactlyOne)

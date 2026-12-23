@@ -8,10 +8,7 @@ use muster_domain::{
 };
 use strum::Display;
 
-use crate::{
-    coordination::todo_id_in, process::definition::process_fields::invalid,
-    result::tool_error::ToolError, runtime::arg_field::ArgField,
-};
+use crate::{result::tool_error::ToolError, runtime::arg_field::ArgField};
 
 /// The words a refused ledger argument is told in: the form it must take,
 /// and what was found instead.
@@ -60,7 +57,7 @@ impl LedgerForm {
     /// Returns the caller's mistake for a kind no entry has.
     pub(crate) fn parse_kind(kind: &str) -> Result<LedgerKind, ToolError> {
         LedgerKind::from_str(kind.trim())
-            .map_err(|_| invalid(ArgField::Kind, &Self::kind_form(), kind))
+            .map_err(|_| ArgField::Kind.invalid(&Self::kind_form(), kind))
     }
 
     /// The detail an agent typed as `detail`.
@@ -74,7 +71,7 @@ impl LedgerForm {
                 LedgerDetailError::Blank => Self::Blank.to_string(),
                 LedgerDetailError::TooLong => Self::bytes(detail.trim().len()),
             };
-            invalid(field, &Self::detail_form(), &found)
+            field.invalid(&Self::detail_form(), &found)
         })
     }
 
@@ -84,7 +81,7 @@ impl LedgerForm {
     /// Returns the caller's mistake for a name no agent could have.
     pub(crate) fn parse_agent(name: &str) -> Result<AgentId, ToolError> {
         AgentId::exactly(name)
-            .ok_or_else(|| invalid(ArgField::Agent, &Self::Agent.to_string(), name))
+            .ok_or_else(|| ArgField::Agent.invalid(&Self::Agent.to_string(), name))
     }
 
     /// The thread an agent typed as `todo`, when it typed one.
@@ -92,6 +89,6 @@ impl LedgerForm {
     /// # Errors
     /// Returns the caller's mistake for a blank or overlong id.
     pub(crate) fn parse_thread(todo: Option<&str>) -> Result<Option<TodoId>, ToolError> {
-        todo.map(|id| todo_id_in(ArgField::Todo, id)).transpose()
+        todo.map(|id| ArgField::Todo.todo_id(id)).transpose()
     }
 }

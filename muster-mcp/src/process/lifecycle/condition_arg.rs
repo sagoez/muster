@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
 use crate::{
-    process::{definition::process_fields::invalid, lifecycle::condition_field::ConditionField},
-    result::tool_error::ToolError,
+    process::lifecycle::condition_field::ConditionField, result::tool_error::ToolError,
     runtime::arg_field::ArgField,
 };
 
@@ -90,37 +89,37 @@ impl ConditionArg {
             .filter(|kind| self.gives(*kind))
             .collect();
         if named.len() != 1 {
-            return Err(invalid(
-                field,
+            return Err(field.invalid(
                 &ValueList::of_values(ConditionField::kinds()).written(ListForm::ExactlyOne),
                 &ValueList::of_values(named).written_or_none(ListForm::Commas),
             ));
         }
         if let Some(regex) = self.regex.filter(|_| self.log.is_none()) {
-            return Err(invalid(field, REGEX_FORM, &regex.to_string()));
+            return Err(field.invalid(REGEX_FORM, &regex.to_string()));
         }
         if let Some(status) = self.status.filter(|_| self.http.is_none()) {
-            return Err(invalid(field, STATUS_FORM, &status.to_string()));
+            return Err(field.invalid(STATUS_FORM, &status.to_string()));
         }
         if let Some(text) = &self.log {
-            return log_pattern(field, text, self.regex.unwrap_or(false)).map(WaitCondition::Log);
+            return field
+                .log_pattern(text, self.regex.unwrap_or(false))
+                .map(WaitCondition::Log);
         }
         if let Some(port) = self.port {
-            return local_port(field, port).map(WaitCondition::Port);
+            return field.local_port(port).map(WaitCondition::Port);
         }
         if let Some(url) = &self.http {
             return Ok(WaitCondition::Http {
-                url: local_url(field, url)?,
+                url: field.local_url(url)?,
                 status: self.status,
             });
         }
         if let Some(state) = &self.state {
-            return state_goal(field, state).map(WaitCondition::State);
+            return field.state_goal(state).map(WaitCondition::State);
         }
         match self.ready {
             Some(true) => Ok(WaitCondition::Ready),
-            other => Err(invalid(
-                field,
+            other => Err(field.invalid(
                 READY_FORM,
                 &other.map(|ready| ready.to_string()).unwrap_or_default(),
             )),
@@ -141,44 +140,46 @@ impl ConditionArg {
     }
 }
 
-/// The log pattern `text`, a regex when `regex`, checked by compiling it.
-///
-/// # Errors
-/// Returns the refusal of a blank, overlong or uncompilable pattern.
-pub fn log_pattern(field: ArgField, text: &str, regex: bool) -> Result<LogPattern, ToolError> {
-    LineMatcher::checked(text, PatternKind::of_regex(regex))
-        .map_err(|source| ToolError::InvalidPattern { field, source })
-}
+impl ArgField {
+    /// The log pattern `text`, a regex when `regex`, checked by compiling it.
+    ///
+    /// # Errors
+    /// Returns the refusal of a blank, overlong or uncompilable pattern.
+    pub(crate) fn log_pattern(self, text: &str, regex: bool) -> Result<LogPattern, ToolError> {
+        LineMatcher::checked(text, PatternKind::of_regex(regex)).map_err(|source| {
+            ToolError::InvalidPattern {
+                field: self,
+                source,
+            }
+        })
+    }
 
-/// The localhost port `port`.
-///
-/// # Errors
-/// Returns the refusal of port 0.
-pub fn local_port(field: ArgField, port: u16) -> Result<LocalPort, ToolError> {
-    LocalPort::try_new(port).map_err(|_| invalid(field, PORT_FORM, &port.to_string()))
-}
+    /// The localhost port `port`.
+    ///
+    /// # Errors
+    /// Returns the refusal of port 0.
+    pub(crate) fn local_port(self, port: u16) -> Result<LocalPort, ToolError> {
+        LocalPort::try_new(port).map_err(|_| self.invalid(PORT_FORM, &port.to_string()))
+    }
 
-/// The loopback URL `url`.
-///
-/// # Errors
-/// Returns the refusal of a URL whose host is not loopback.
-pub fn local_url(field: ArgField, url: &str) -> Result<LocalUrl, ToolError> {
-    url.parse()
-        .map_err(|_| invalid(field, &LoopbackHost::url_form(), url))
-}
+    /// The loopback URL `url`.
+    ///
+    /// # Errors
+    /// Returns the refusal of a URL whose host is not loopback.
+    pub(crate) fn local_url(self, url: &str) -> Result<LocalUrl, ToolError> {
+        url.parse()
+            .map_err(|_| self.invalid(&LoopbackHost::url_form(), url))
+    }
 
-/// The state goal `raw`.
-///
-/// # Errors
-/// Returns the refusal of anything else, listing the states.
-fn state_goal(field: ArgField, raw: &str) -> Result<StateGoal, ToolError> {
-    raw.trim().parse().map_err(|_| {
-        invalid(
-            field,
-            &ValueList::of::<StateGoal>().written(ListForm::Either),
-            raw,
-        )
-    })
+    /// The state goal `raw`.
+    ///
+    /// # Errors
+    /// Returns the refusal of anything else, listing the states.
+    pub(crate) fn state_goal(self, raw: &str) -> Result<StateGoal, ToolError> {
+        raw.trim()
+            .parse()
+            .map_err(|_| self.invalid(&ValueList::of::<StateGoal>().written(ListForm::Either), raw))
+    }
 }
 
 #[cfg(test)]

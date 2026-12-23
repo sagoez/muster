@@ -35,8 +35,8 @@ pub(super) struct MemoryStore {
     edits: Arc<Mutex<Vec<(ProjectRoot, RecordedEdit)>>>,
     /// How each process last ended on its own, by project and process.
     runs: Arc<Mutex<HashMap<(ProjectRoot, ProcessName), EndedRun>>>,
-    /// The run of each process that missed its readiness check, by project
-    /// and process.
+    /// The run of each process that has not passed its readiness check, by
+    /// project and process.
     unready: Arc<Mutex<HashMap<(ProjectRoot, ProcessName), UnreadyRun>>>,
     /// The newest agent edit of each project a service raised.
     raised: Arc<Mutex<HashMap<ProjectRoot, EditId>>>,

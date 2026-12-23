@@ -24,7 +24,7 @@ pub enum StoreRecord {
         /// The process.
         process: ProcessName,
     },
-    /// A process's run missed its readiness check.
+    /// A process's run has not passed its readiness check.
     Unready {
         /// The process's project.
         project: ProjectRoot,

@@ -203,9 +203,10 @@ impl Dispatcher<'_> {
 
     /// Serves muster to agents as an MCP server over stdio, blocking until the
     /// connecting agent disconnects or a signal ends it; with `print_config`,
-    /// prints the paste-in config snippet, which names no project, instead. Each call resolves its
-    /// project from the folder `--project` names, or else the current one, so a
-    /// folder registered later is found and one entry serves every project.
+    /// prints the paste-in config snippet, which names no project, instead.
+    /// Each call resolves its project from the folder `--project` names, or
+    /// else the current one, so a folder registered later is found and one
+    /// entry serves every project.
     pub(super) fn serve_mcp(&self, print_config: bool, agent: Option<String>) {
         if print_config {
             Output::Line(&self.invocation.ports().mcp_config(&this_binary())).emit();

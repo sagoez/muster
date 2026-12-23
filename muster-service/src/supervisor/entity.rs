@@ -101,12 +101,12 @@ pub struct Supervisor {
     pub(super) readiness: HashMap<PaneId, RunReadiness>,
     /// The launches held until the processes their pane starts after are up.
     pub(super) waiting: HashMap<PaneId, WaitingStart>,
-    /// Stores how each run ends and which missed its readiness check, so a
+    /// Stores how each run ends and which has not passed its check, so a
     /// later service shows it; absent where
     /// nothing is stored.
     pub(super) runs: Option<StoreRecorder>,
-    /// The child of each process's run that missed its readiness check, as
-    /// this service or an earlier one saw it.
+    /// The child of each process's run that has not passed its log
+    /// readiness check, as this service or an earlier one saw it.
     pub(super) unready_runs: HashMap<ProcessName, Pid>,
     /// Live shells whose folder is in the project.
     pub(super) occupants: u32,

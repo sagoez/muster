@@ -27,9 +27,9 @@ use crate::{
 /// Prefix of the notice for a run end the store was too busy to take yet;
 /// the store's error follows.
 const RUN_BUSY_NOTICE: &str = "could not record how the process last ended yet, retrying";
-/// Prefix of the notice for a missed readiness check the store was too busy
-/// to take yet; the store's error follows.
-const UNREADY_BUSY_NOTICE: &str = "could not record that a readiness check timed out yet, retrying";
+/// Prefix of the notice for a run not ready yet the store was too busy to
+/// take yet; the store's error follows.
+const UNREADY_BUSY_NOTICE: &str = "could not record that a process is not ready yet, retrying";
 /// Prefix of the notice for a raised edit mark the store was too busy to take
 /// yet; the store's error follows.
 const RAISED_BUSY_NOTICE: &str = "could not record which agent edits were raised yet, retrying";
@@ -49,8 +49,8 @@ const UNCONFIRMED_NOTICE: &str = "the service stopped before these records were 
 const ENDED_RECORD: &str = "how a run ended for";
 /// What a cleared run end was, before the process.
 const CLEARED_RECORD: &str = "that a run ended on request for";
-/// What a missed readiness check was, before the process.
-const UNREADY_RECORD: &str = "that a readiness check timed out for";
+/// What a run not ready yet was, before the process.
+const UNREADY_RECORD: &str = "that a readiness check has not passed for";
 /// What a raised edit mark was, before the newest edit.
 const RAISED_RECORD: &str = "agent edits raised through";
 /// Prefix of the notice for a pending idle stop the store was too busy to
@@ -62,7 +62,7 @@ const IDLE_ARMED_RECORD: &str = "the project's pending idle stop";
 const IDLE_CLEARED_RECORD: &str = "that the project's idle stop is no longer pending";
 
 /// Stores what the service keeps across restarts, how each process's runs
-/// end, which missed their readiness check, which agent edits it raised and
+/// end, which have not passed their readiness check, which agent edits it raised and
 /// which idle stops are pending, on a thread of its own, so a slow or locked
 /// database never stalls the loop. Writes land in the order they are
 /// sent. One the store is only too busy for is retried under a
@@ -126,7 +126,7 @@ impl StoreRecorder {
         });
     }
 
-    /// Records that `run` of `project` missed its readiness check.
+    /// Records that `run` of `project` has not passed its readiness check.
     pub fn unready(&self, project: &ProjectRoot, run: UnreadyRun) {
         self.send(StoreRecord::Unready {
             project: project.clone(),

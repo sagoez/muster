@@ -3128,11 +3128,11 @@ mod tests {
         adopting.stop();
     }
 
-    /// A run that missed its readiness check still shows it timed out to the
-    /// next service, which does not warn again, while one that passed is
-    /// ready there although its log no longer shows the ready line.
+    /// A run whose readiness timeout passed while no service ran times out
+    /// under the next one, while one that passed its check is ready there
+    /// although its log no longer shows the ready line.
     #[test]
-    fn a_missed_readiness_check_stays_missed_for_the_next_service() {
+    fn only_a_run_that_passed_its_check_is_ready_for_the_next_service() {
         let fixture = Fixture::new();
         let check = ReadyCheck::builder()
             .probe(ReadyProbe::from_stored("log", "READY").unwrap())
@@ -3151,23 +3151,25 @@ mod tests {
         let service = fixture.start(Arc::new(fixture.runner()));
         service.control(&project, "redrawn", ProcessAction::Start);
         service.control(&project, "silent", ProcessAction::Start);
-        wait_until("the check to time out", || {
-            *process(&service.status(&project), "silent").ready() == Readiness::TimedOut
+        wait_until("the check to pass", || {
+            *process(&service.status(&project), "redrawn").ready() == Readiness::Ready
         });
-        assert_eq!(
-            *process(&service.status(&project), "redrawn").ready(),
-            Readiness::Ready
-        );
+        service.wait_for(&project, "silent", ProcessState::Running);
         service.stop();
+        thread::sleep(SHORT_READY_TIMEOUT);
 
         let adopting = fixture.start(Arc::new(fixture.runner()));
         for name in ["silent", "redrawn"] {
             adopting.wait_for(&project, name, ProcessState::Running);
         }
 
-        let status = adopting.status(&project);
-        assert_eq!(*process(&status, "silent").ready(), Readiness::TimedOut);
-        assert_eq!(*process(&status, "redrawn").ready(), Readiness::Ready);
+        wait_until("the check to time out", || {
+            *process(&adopting.status(&project), "silent").ready() == Readiness::TimedOut
+        });
+        assert_eq!(
+            *process(&adopting.status(&project), "redrawn").ready(),
+            Readiness::Ready
+        );
         adopting.stop();
     }
 

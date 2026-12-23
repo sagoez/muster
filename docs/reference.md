@@ -123,6 +123,8 @@ words. A process has:
 - a readiness check: `--ready-log TEXT` (with `--ready-regex`),
   `--ready-port PORT` or `--ready-http URL` on localhost, and
   `--ready-timeout`. A run that misses it raises a warning and keeps running;
+  a service that takes over a run not ready yet, once its timeout passed,
+  checks it for that long again;
 - `--port PORT`, repeatable, the TCP ports it listens on, at most 16 distinct
   ports from 1 to 65535;
 - `--after PROCESS`, repeatable, a process of the same stack it starts after (see

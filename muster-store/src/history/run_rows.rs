@@ -24,7 +24,8 @@ const EXIT_STATUS: &str = "exit_status";
 const EXIT_SIGNAL: &str = "exit_signal";
 /// The column holding when a run ended, in Unix milliseconds.
 const ENDED_AT_MS: &str = "ended_at_ms";
-/// The column holding the child of a run that missed its readiness check.
+/// The column holding the child of a run that has not passed its readiness
+/// check.
 const CHILD_PID: &str = "child_pid";
 /// What a run's end time is called in a refusal.
 const ENDED_AT: &str = "run end time";
@@ -68,8 +69,8 @@ impl FromRow for UnreadyRun {
 }
 
 impl SqliteStore {
-    /// Forgets that the run of `process` of the project `project_id` missed
-    /// its readiness check.
+    /// Forgets that the run of `process` of the project `project_id` had not
+    /// passed its readiness check.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] when the write fails.
@@ -268,8 +269,9 @@ mod tests {
         assert_eq!(left, ["worker", "db"]);
         assert!(*store.ended_runs(&root).unwrap()[0].at() <= SystemTime::now());
     }
-    /// A run that missed its readiness check reads back with its newest
-    /// child, until its process starts or stops, ends or is removed.
+
+    /// A run that has not passed its readiness check reads back with its
+    /// newest child, until it is cleared, ends or its process is removed.
     #[test]
     fn an_unready_run_reads_back_until_the_run_is_over() {
         let (store, scratch) = fresh_store();
@@ -302,7 +304,7 @@ mod tests {
         assert_eq!(store.unready_runs(&root).unwrap(), [unready("db", 41)]);
     }
 
-    /// The run of `process` as the child `pid` that missed its check.
+    /// The run of `process` as the child `pid` that has not passed its check.
     fn unready(process: &str, pid: u32) -> UnreadyRun {
         UnreadyRun::builder()
             .process(name(process))

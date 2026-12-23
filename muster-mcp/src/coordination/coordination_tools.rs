@@ -1138,6 +1138,21 @@ mod tests {
             assert_eq!(released["status"], "pending");
             assert!(released.get(OWNER).is_none());
 
+            content(
+                fixture
+                    .server()
+                    .todo_claim(Parameters(TodoClaimArg::builder().build()))
+                    .await,
+            );
+            let forced = content(
+                other
+                    .todo_delete(Parameters(
+                        TodoDeleteArg::builder().id(id).force(Some(true)).build(),
+                    ))
+                    .await,
+            );
+            assert_eq!(forced[DELETED], true);
+
             let unknown = refusal(
                 other
                     .todo_claim(Parameters(

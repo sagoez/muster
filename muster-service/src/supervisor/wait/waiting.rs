@@ -927,11 +927,11 @@ impl Supervisor {
 
     /// Takes over the run of a holder adopted from an earlier service. Its
     /// readiness check waits out what is left of its timeout, against the
-    /// output read back from its log too. Once that passed, a log check is
-    /// timed out when the run's child, `child_pid`, was recorded as missing
-    /// it, and counts as passed otherwise, since the earlier service saw the
-    /// lines and they may predate what is read back, while a port or HTTP
-    /// check is probed afresh.
+    /// output read back from its log too. Once that passed, the check gets its
+    /// timeout again: a port or HTTP check is probed afresh, and a log check
+    /// reads the run's log back when the run's child, `child_pid`, is recorded
+    /// as not having passed it. Any other log check counts as passed, since
+    /// an earlier service saw its line, which the log may no longer show.
     pub(crate) fn adopt_run(&mut self, pane: PaneId, child_pid: Pid) {
         self.tap(pane).begin_run();
         self.readiness.remove(&pane);
@@ -949,23 +949,18 @@ impl Supervisor {
             .map_or(now, |target| target.started_at());
         let timeout = check.timeout().into_inner();
         let deadline = since + timeout;
+        let unready = self
+            .workspace
+            .process(pane)
+            .and_then(|process| self.unready_runs.get(process.name()))
+            == Some(&child_pid);
         match (deadline > now, check.probe()) {
             (true, _) => self.start_readiness(pane, check, since, deadline),
-            (false, ReadyProbe::Log(_)) => {
-                let missed = self
-                    .workspace
-                    .process(pane)
-                    .and_then(|process| self.unready_runs.get(process.name()))
-                    == Some(&child_pid);
-                let state = if missed {
-                    Readiness::TimedOut
-                } else {
-                    Readiness::Ready
-                };
+            (false, ReadyProbe::Log(_)) if !unready => {
                 self.readiness.insert(
                     pane,
                     RunReadiness::builder()
-                        .state(state)
+                        .state(Readiness::Ready)
                         .check(check)
                         .since(since)
                         .deadline(deadline)
@@ -1498,6 +1493,7 @@ impl Supervisor {
         };
         readiness.settle(readiness.state().on_passed());
         let took = humantime::format_duration(whole_millis(readiness.since().elapsed()));
+        self.forget_unready(pane);
         self.record_event(Some(pane), EventKind::Ready, format!("ready in {took}"));
         self.release_waiting();
     }
@@ -1518,7 +1514,6 @@ impl Supervisor {
         let message = format!("{name} did not become ready within {timeout}");
         self.notify(NoticeLevel::Warning, Some(pane), message.clone());
         self.record_event(Some(pane), EventKind::ReadyTimeout, message);
-        self.store_unready(pane);
     }
 
     /// `pane`'s output tap, made on first use.

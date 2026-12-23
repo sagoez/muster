@@ -32,15 +32,18 @@ impl EndingSignals {
             SignalKind::interrupt(),
             SignalKind::hangup(),
         ];
+        // Held before tokio listens: handlers run in the order they were
+        // added, so the one that would end the process reads the hold first.
+        let holds = [
+            SignalHold::take(terminate.as_raw_value())?,
+            SignalHold::take(interrupt.as_raw_value())?,
+            SignalHold::take(hangup.as_raw_value())?,
+        ];
         Ok(Self {
             terminate: signal(terminate)?,
             interrupt: signal(interrupt)?,
             hangup: signal(hangup)?,
-            _holds: [
-                SignalHold::take(terminate.as_raw_value())?,
-                SignalHold::take(interrupt.as_raw_value())?,
-                SignalHold::take(hangup.as_raw_value())?,
-            ],
+            _holds: holds,
         })
     }
 

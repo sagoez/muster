@@ -738,6 +738,7 @@ impl Supervisor {
                 self.release_held_exit(pane);
                 let backlog = self.install_pane(pane, handle);
                 self.store_end(pane, None);
+                self.store_unready(pane);
                 let pid = self
                     .panes
                     .get(&pane)
@@ -797,8 +798,8 @@ impl Supervisor {
         }
     }
 
-    /// Takes `runs`, those an earlier service saw miss their readiness check,
-    /// for the adoption of any still running.
+    /// Takes `runs`, those that had not passed their readiness check when an
+    /// earlier service last saw them, for the adoption of any still running.
     pub fn restore_unready(&mut self, runs: Vec<UnreadyRun>) {
         self.unready_runs.extend(
             runs.into_iter()
@@ -806,15 +807,21 @@ impl Supervisor {
         );
     }
 
-    /// Records that `pane`'s live run missed its readiness check, so this
-    /// service and a later one that adopt it still show it timed out.
-    pub(crate) fn store_unready(&mut self, pane: PaneId) {
+    /// Records that `pane`'s live run has not passed its log readiness check,
+    /// while it waits for one, so whatever adopts the run does not count it
+    /// as ready. A port or HTTP check needs no record, as it is probed again.
+    fn store_unready(&mut self, pane: PaneId) {
+        let awaits_line = self.readiness.get(&pane).is_some_and(|readiness| {
+            readiness.state().is_waiting() && readiness.matcher().is_some()
+        });
         let child = self
             .panes
             .get(&pane)
             .and_then(|target| target.handle().as_ref())
             .and_then(|handle| handle.process_id());
-        let (Some(child_pid), Some(process)) = (child, self.workspace.process(pane)) else {
+        let (true, Some(child_pid), Some(process)) =
+            (awaits_line, child, self.workspace.process(pane))
+        else {
             return;
         };
         let run = UnreadyRun::builder()
@@ -825,6 +832,18 @@ impl Supervisor {
             runs.unready(self.root(), run.clone());
         }
         self.restore_unready(vec![run]);
+    }
+
+    /// Forgets that `pane`'s run had not passed its readiness check, now that
+    /// it has.
+    pub(crate) fn forget_unready(&mut self, pane: PaneId) {
+        let recorded = self
+            .workspace
+            .process(pane)
+            .and_then(|process| self.unready_runs.remove(process.name()));
+        if recorded.is_some() {
+            self.store_end(pane, None);
+        }
     }
 
     /// Shows each of `runs`, how a process's last run ended as an earlier

@@ -1125,9 +1125,8 @@ mod tests {
     }
 
     /// The readiness of `p`, adopted long after its log check's timeout when
-    /// the child `missed` is recorded as having missed it, and the notices
-    /// raised.
-    fn readiness_after_missing(missed: Pid) -> (Readiness, Vec<String>) {
+    /// the child `unready` is recorded as not having passed it.
+    fn readiness_recorded_unready(unready: Pid) -> Readiness {
         let check = ReadyCheck::builder()
             .probe(ReadyProbe::from_stored("log", "compiled").unwrap())
             .timeout(PositiveDuration::try_new(RESPAWN_WAIT).unwrap())
@@ -1143,25 +1142,27 @@ mod tests {
             ),
         );
         harness.supervisor_mut().restore_unready(vec![
-            UnreadyRun::builder().process(p()).child_pid(missed).build(),
+            UnreadyRun::builder()
+                .process(p())
+                .child_pid(unready)
+                .build(),
         ]);
         harness.supervisor_mut().adopt(record("p"));
-        let ready = *harness.supervisor_mut().snapshot().processes()[0].ready();
-        (ready, harness.notice_messages())
+        *harness.supervisor_mut().snapshot().processes()[0].ready()
     }
 
-    /// The run recorded as having missed its check is timed out, quietly,
-    /// while another run of the process, whose record is of an earlier child,
-    /// counts as ready.
+    /// The run recorded as not ready waits for its check again, while another
+    /// run of the process, whose record is of an earlier child, counts as
+    /// ready.
     #[test]
-    fn only_the_run_that_missed_its_check_is_adopted_timed_out() {
+    fn only_the_run_recorded_as_not_ready_is_checked_again() {
         let earlier_child = Pid::try_new(fake_launcher_pid().into_inner() + 1).unwrap();
 
         assert_eq!(
-            readiness_after_missing(fake_launcher_pid()),
-            (Readiness::TimedOut, Vec::new())
+            readiness_recorded_unready(fake_launcher_pid()),
+            Readiness::Waiting
         );
-        assert_eq!(readiness_after_missing(earlier_child).0, Readiness::Ready);
+        assert_eq!(readiness_recorded_unready(earlier_child), Readiness::Ready);
     }
 
     /// A line the log of an adopted `p` holds at `at`.

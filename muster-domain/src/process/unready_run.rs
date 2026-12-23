@@ -3,8 +3,8 @@ use typed_builder::TypedBuilder;
 
 use crate::value::{Pid, ProcessName};
 
-/// A run whose readiness check timed out, kept while it runs so a later
-/// service that takes it over does not call it ready.
+/// A run that has not passed its log readiness check, kept until it does so
+/// a later service that takes it over does not call it ready.
 #[derive(Debug, Clone, PartialEq, Eq, Getters, CopyGetters, TypedBuilder)]
 pub struct UnreadyRun {
     /// The process.

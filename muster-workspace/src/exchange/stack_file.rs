@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use getset::Getters;
 use muster_domain::{config::ProcessSpec, value::ProjectRoot};
 use serde::{Deserialize, Serialize};
-use serde_yaml_ng::{Error as YamlError, Value};
+use serde_yaml_ng::Value;
 use typed_builder::TypedBuilder;
 
 use super::{EntryError, EnvExport, ExchangeError, ProcessEntry};
@@ -33,105 +33,101 @@ pub struct StackFile<P = ProcessEntry> {
     processes: Vec<P>,
 }
 
-/// Reads and validates a whole stack file into definitions, in file order.
-///
-/// # Errors
-/// Returns [`ExchangeError::Malformed`] for text that is not a stack file,
-/// [`ExchangeError::UnsupportedVersion`] for another version, and
-/// [`ExchangeError::Entry`] naming the first invalid entry: an unknown key,
-/// an empty command, an invalid or unfilled variable, a zero grace, or a
-/// name an earlier entry already has.
-pub fn read_stack_file(raw: &str) -> Result<Vec<ProcessSpec>, ExchangeError> {
-    let document: Value = serde_yaml_ng::from_str(raw).map_err(malformed)?;
-    check_version(&document)?;
-    let file: StackFile<Value> = serde_yaml_ng::from_value(document).map_err(malformed)?;
-    let mut keys = HashSet::new();
-    file.processes
-        .into_iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let name = entry
-                .get(NAME_KEY)
-                .and_then(Value::as_str)
-                .filter(|name| !name.trim().is_empty())
-                .map(str::to_owned);
-            let refused = |source| ExchangeError::Entry {
-                index,
-                name: name.clone(),
-                source,
-            };
-            let entry: ProcessEntry = serde_yaml_ng::from_value(entry).map_err(|error| {
-                refused(EntryError::Shape {
-                    reason: error.to_string(),
-                })
-            })?;
-            let spec = ProcessSpec::try_from(entry).map_err(refused)?;
-            if !keys.insert(spec.name().key()) {
-                return Err(refused(EntryError::DuplicateName));
-            }
-            Ok(spec)
-        })
-        .collect()
-}
-
-/// Renders `processes` of the project at `root` as a stack file, in their
-/// order, with working directories relative to `root`, variables sorted and
-/// their values written or replaced by placeholders per `env`.
-///
-/// # Errors
-/// Returns [`ExchangeError::Unexportable`] for a process an import of the
-/// file would refuse, such as one working outside `root`, or
-/// [`ExchangeError::Render`] when the YAML serializer fails.
-pub fn write_stack_file(
-    root: &ProjectRoot,
-    processes: &[ProcessSpec],
-    env: EnvExport,
-) -> Result<String, ExchangeError> {
-    let entries = processes
-        .iter()
-        .map(|spec| {
-            let entry = ProcessEntry::from(spec)
-                .relative_to(root)
-                .map_err(|source| ExchangeError::Unexportable {
-                    name: spec.name().clone(),
+impl StackFile {
+    /// Reads and validates a whole stack file into definitions, in file order.
+    ///
+    /// # Errors
+    /// Returns [`ExchangeError::Malformed`] for text that is not a stack file,
+    /// [`ExchangeError::UnsupportedVersion`] for another version, and
+    /// [`ExchangeError::Entry`] naming the first invalid entry: an unknown key,
+    /// an empty command, an invalid or unfilled variable, a zero grace, or a
+    /// name an earlier entry already has.
+    pub fn read(raw: &str) -> Result<Vec<ProcessSpec>, ExchangeError> {
+        let document: Value = serde_yaml_ng::from_str(raw).map_err(ExchangeError::malformed)?;
+        Self::check_version(&document)?;
+        let file: StackFile<Value> =
+            serde_yaml_ng::from_value(document).map_err(ExchangeError::malformed)?;
+        let mut keys = HashSet::new();
+        file.processes
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let name = entry
+                    .get(NAME_KEY)
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned);
+                let refused = |source| ExchangeError::Entry {
+                    index,
+                    name: name.clone(),
                     source,
+                };
+                let entry: ProcessEntry = serde_yaml_ng::from_value(entry).map_err(|error| {
+                    refused(EntryError::Shape {
+                        reason: error.to_string(),
+                    })
                 })?;
-            Ok(match env {
-                EnvExport::Values => entry,
-                EnvExport::Placeholders => entry.without_env_values(),
+                let spec = ProcessSpec::try_from(entry).map_err(refused)?;
+                if !keys.insert(spec.name().key()) {
+                    return Err(refused(EntryError::DuplicateName));
+                }
+                Ok(spec)
             })
-        })
-        .collect::<Result<Vec<_>, ExchangeError>>()?;
-    let file = StackFile::builder()
-        .version(STACK_FILE_VERSION)
-        .processes(entries)
-        .build();
-    let body = serde_yaml_ng::to_string(&file).map_err(|error| ExchangeError::Render {
-        reason: error.to_string(),
-    })?;
-    Ok(format!("{STACK_FILE_HEADER}{body}"))
-}
-
-/// Refuses a document whose version is present but not
-/// [`STACK_FILE_VERSION`], before its shape is checked, so a newer file
-/// reports its version rather than the keys it added.
-fn check_version(document: &Value) -> Result<(), ExchangeError> {
-    match document.get(VERSION_KEY) {
-        Some(version) => match version.as_u64() {
-            Some(STACK_FILE_VERSION) => Ok(()),
-            Some(found) => Err(ExchangeError::UnsupportedVersion { found }),
-            None => Err(ExchangeError::Malformed {
-                reason: format!("{VERSION_KEY} must be {STACK_FILE_VERSION}"),
-            }),
-        },
-        None => Ok(()),
+            .collect()
     }
-}
 
-/// The error for text that does not parse as a stack file.
-fn malformed(error: YamlError) -> ExchangeError {
-    ExchangeError::Malformed {
-        reason: error.to_string(),
+    /// Renders `processes` of the project at `root` as a stack file, in their
+    /// order, with working directories relative to `root`, variables sorted and
+    /// their values written or replaced by placeholders per `env`.
+    ///
+    /// # Errors
+    /// Returns [`ExchangeError::Unexportable`] for a process an import of the
+    /// file would refuse, such as one working outside `root`, or
+    /// [`ExchangeError::Render`] when the YAML serializer fails.
+    pub fn render(
+        root: &ProjectRoot,
+        processes: &[ProcessSpec],
+        env: EnvExport,
+    ) -> Result<String, ExchangeError> {
+        let entries = processes
+            .iter()
+            .map(|spec| {
+                let entry = ProcessEntry::from(spec)
+                    .relative_to(root)
+                    .map_err(|source| ExchangeError::Unexportable {
+                        name: spec.name().clone(),
+                        source,
+                    })?;
+                Ok(match env {
+                    EnvExport::Values => entry,
+                    EnvExport::Placeholders => entry.without_env_values(),
+                })
+            })
+            .collect::<Result<Vec<_>, ExchangeError>>()?;
+        let file = Self::builder()
+            .version(STACK_FILE_VERSION)
+            .processes(entries)
+            .build();
+        let body = serde_yaml_ng::to_string(&file).map_err(|error| ExchangeError::Render {
+            reason: error.to_string(),
+        })?;
+        Ok(format!("{STACK_FILE_HEADER}{body}"))
+    }
+
+    /// Refuses a document whose version is present but not
+    /// [`STACK_FILE_VERSION`], before its shape is checked, so a newer file
+    /// reports its version rather than the keys it added.
+    fn check_version(document: &Value) -> Result<(), ExchangeError> {
+        match document.get(VERSION_KEY) {
+            Some(version) => match version.as_u64() {
+                Some(STACK_FILE_VERSION) => Ok(()),
+                Some(found) => Err(ExchangeError::UnsupportedVersion { found }),
+                None => Err(ExchangeError::Malformed {
+                    reason: format!("{VERSION_KEY} must be {STACK_FILE_VERSION}"),
+                }),
+            },
+            None => Ok(()),
+        }
     }
 }
 
@@ -272,24 +268,24 @@ processes:
 
     /// Why the file `raw` is refused.
     fn refusal(raw: &str) -> String {
-        read_stack_file(raw).unwrap_err().to_string()
+        StackFile::read(raw).unwrap_err().to_string()
     }
 
     #[test]
     fn writes_the_documented_format() {
         assert_eq!(
-            write_stack_file(&root(), &example(), EnvExport::Values).unwrap(),
+            StackFile::render(&root(), &example(), EnvExport::Values).unwrap(),
             EXAMPLE
         );
     }
 
     #[test]
     fn an_export_reads_back_as_the_same_stack() {
-        assert_eq!(read_stack_file(EXAMPLE).unwrap(), example());
-        let written = write_stack_file(&root(), &example(), EnvExport::Values).unwrap();
-        assert_eq!(read_stack_file(&written).unwrap(), example());
+        assert_eq!(StackFile::read(EXAMPLE).unwrap(), example());
+        let written = StackFile::render(&root(), &example(), EnvExport::Values).unwrap();
+        assert_eq!(StackFile::read(&written).unwrap(), example());
         assert!(
-            read_stack_file("version: 1\nprocesses: []\n")
+            StackFile::read("version: 1\nprocesses: []\n")
                 .unwrap()
                 .is_empty()
         );
@@ -299,7 +295,7 @@ processes:
     /// import refuses until it is filled in; an empty value stays a value.
     #[test]
     fn placeholders_hide_values_and_import_refuses_them() {
-        let written = write_stack_file(&root(), &example(), EnvExport::Placeholders).unwrap();
+        let written = StackFile::render(&root(), &example(), EnvExport::Placeholders).unwrap();
 
         assert!(written.contains("PORT: null"), "{written}");
         assert!(!written.contains("5173"));
@@ -309,7 +305,7 @@ processes:
         );
         let filled = written.replace("PORT: null", "PORT: ''");
         assert_eq!(
-            read_stack_file(&filled).unwrap()[0].environment().vars()
+            StackFile::read(&filled).unwrap()[0].environment().vars()
                 [&EnvName::try_new("PORT").unwrap()]
                 .as_ref(),
             ""
@@ -319,15 +315,15 @@ processes:
     #[test]
     fn refuses_another_version() {
         assert_eq!(
-            read_stack_file("version: 2\nprocesses: []\nports: {}\n").unwrap_err(),
+            StackFile::read("version: 2\nprocesses: []\nports: {}\n").unwrap_err(),
             ExchangeError::UnsupportedVersion { found: 2 }
         );
         assert!(matches!(
-            read_stack_file("version: one\nprocesses: []\n"),
+            StackFile::read("version: one\nprocesses: []\n"),
             Err(ExchangeError::Malformed { .. })
         ));
         assert!(matches!(
-            read_stack_file("processes: []\n"),
+            StackFile::read("processes: []\n"),
             Err(ExchangeError::Malformed { .. })
         ));
     }
@@ -341,7 +337,7 @@ processes:
             "{",
         ] {
             assert!(
-                matches!(read_stack_file(raw), Err(ExchangeError::Malformed { .. })),
+                matches!(StackFile::read(raw), Err(ExchangeError::Malformed { .. })),
                 "{raw:?}"
             );
         }
@@ -409,7 +405,7 @@ processes:
                 &format!("command: {}", "x".repeat(length)),
             )
         };
-        assert!(read_stack_file(&command(COMMAND_MAX_CHARS)).is_ok());
+        assert!(StackFile::read(&command(COMMAND_MAX_CHARS)).is_ok());
         assert_eq!(
             refusal(&command(COMMAND_MAX_CHARS + 1)),
             format!(
@@ -419,7 +415,7 @@ processes:
         );
         let description =
             |length: usize| entry_with(&format!("description: {}", "d".repeat(length)));
-        assert!(read_stack_file(&description(DESCRIPTION_MAX_CHARS)).is_ok());
+        assert!(StackFile::read(&description(DESCRIPTION_MAX_CHARS)).is_ok());
         assert_eq!(
             refusal(&description(DESCRIPTION_MAX_CHARS + 1)),
             format!(
@@ -445,7 +441,7 @@ processes:
                 .collect();
             entry_with(&format!("environment:{lines}"))
         };
-        let over = |file: &str| read_stack_file(file).unwrap()[0].over_cap();
+        let over = |file: &str| StackFile::read(file).unwrap()[0].over_cap();
 
         assert_eq!(over(&named(PROCESS_NAME_MAX_CHARS)), None);
         assert_eq!(
@@ -474,18 +470,18 @@ processes:
     /// whatever order the file lists them in.
     #[test]
     fn ports_round_trip_through_the_stack_file() {
-        let written = write_stack_file(&root(), &example(), EnvExport::Values).unwrap();
+        let written = StackFile::render(&root(), &example(), EnvExport::Values).unwrap();
 
         assert!(
             written.contains("  ports:\n  - 3000\n  - 8080\n"),
             "{written}"
         );
         assert_eq!(
-            read_stack_file(&written).unwrap()[0].ports(),
+            StackFile::read(&written).unwrap()[0].ports(),
             &ports(&[3000, 8080])
         );
         assert_eq!(
-            read_stack_file(&entry_with("ports: [5173, 4000]")).unwrap()[0].ports(),
+            StackFile::read(&entry_with("ports: [5173, 4000]")).unwrap()[0].ports(),
             &ports(&[4000, 5173])
         );
     }
@@ -494,11 +490,11 @@ processes:
     /// reads as no ports.
     #[test]
     fn an_empty_port_set_writes_no_ports_key() {
-        let written = write_stack_file(&root(), &example()[1..], EnvExport::Values).unwrap();
+        let written = StackFile::render(&root(), &example()[1..], EnvExport::Values).unwrap();
 
         assert!(!written.contains("ports"), "{written}");
         assert!(
-            read_stack_file(&entry_with("ports: []")).unwrap()[0]
+            StackFile::read(&entry_with("ports: []")).unwrap()[0]
                 .ports()
                 .is_empty()
         );
@@ -509,7 +505,7 @@ processes:
     /// naming the entry; whether each names a process is the import's check.
     #[test]
     fn a_start_order_reads_in_its_order_and_refuses_a_repeat() {
-        let read = read_stack_file(&entry_with("after: [cache, db]")).unwrap();
+        let read = StackFile::read(&entry_with("after: [cache, db]")).unwrap();
         assert_eq!(read[0].after().names(), &[
             ProcessName::try_new("cache").unwrap(),
             ProcessName::try_new("db").unwrap()
@@ -562,7 +558,7 @@ processes:
         };
         let max = u16::try_from(DECLARED_PORTS_MAX).unwrap();
 
-        assert!(read_stack_file(&listing(max)).is_ok());
+        assert!(StackFile::read(&listing(max)).is_ok());
         assert_eq!(
             refusal(&listing(max + 1)),
             format!(
@@ -576,7 +572,7 @@ processes:
     /// The example the README points at reads as a stack.
     #[test]
     fn the_shipped_example_reads() {
-        let stack = read_stack_file(include_str!("../../examples/muster.yml")).unwrap();
+        let stack = StackFile::read(include_str!("../../examples/muster.yml")).unwrap();
         assert_eq!(stack.len(), 2);
         assert!(stack[0].ready().is_some());
     }
@@ -653,7 +649,7 @@ processes:
              the project root"
         );
         for dir in ["frontend", "./web/src", "src/../web"] {
-            let read = read_stack_file(&entry_with(&format!("working_dir: '{dir}'"))).unwrap();
+            let read = StackFile::read(&entry_with(&format!("working_dir: '{dir}'"))).unwrap();
             assert_eq!(read[0].working_dir().as_deref(), Some(Path::new(dir)));
         }
     }
@@ -669,8 +665,8 @@ processes:
             stack
         };
         let exported_dir = |dir: &str| {
-            let written = write_stack_file(&root(), &working_in(dir), EnvExport::Values).unwrap();
-            read_stack_file(&written).unwrap()[0].working_dir().clone()
+            let written = StackFile::render(&root(), &working_in(dir), EnvExport::Values).unwrap();
+            StackFile::read(&written).unwrap()[0].working_dir().clone()
         };
 
         assert_eq!(
@@ -681,7 +677,7 @@ processes:
         assert_eq!(exported_dir("frontend"), Some(PathBuf::from("frontend")));
         for dir in ["/opt/tools", "/home/me/shopping", "../elsewhere"] {
             assert_eq!(
-                write_stack_file(&root(), &working_in(dir), EnvExport::Values).unwrap_err(),
+                StackFile::render(&root(), &working_in(dir), EnvExport::Values).unwrap_err(),
                 ExchangeError::Unexportable {
                     name: ProcessName::try_new("web").unwrap(),
                     source: EntryError::WorkingDirOutsideRoot {
@@ -704,7 +700,7 @@ processes:
                 .replace("name: web", "name: \"cafe\\u0301\"")
         );
 
-        assert_eq!(read_stack_file(&raw).unwrap_err(), ExchangeError::Entry {
+        assert_eq!(StackFile::read(&raw).unwrap_err(), ExchangeError::Entry {
             index: 1,
             name: Some("cafe\u{301}".to_string()),
             source: EntryError::DuplicateName,

@@ -9,8 +9,10 @@ mod justfile;
 mod makefile;
 mod package_json;
 mod procfile;
-mod source_file;
+mod shell_word;
+mod source_folder;
+mod suggested_names;
 
 pub use candidate::*;
 pub use detect_source::*;
-pub use detection::*;
+pub use source_folder::*;

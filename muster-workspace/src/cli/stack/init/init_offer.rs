@@ -11,7 +11,7 @@ use typed_builder::TypedBuilder;
 
 use crate::{
     cli::failure::error::CliError,
-    detect::{Candidate, DetectSource, detect},
+    detect::{Candidate, DetectSource, SourceFolder},
 };
 
 /// Opens the step naming where candidates were found.
@@ -40,7 +40,7 @@ impl InitOffer {
     /// Returns the [`CliError`] of a stack that cannot be read.
     pub fn of(store: &dyn StackStore, root: &ProjectRoot) -> Result<Self, CliError> {
         let stack = store.stack(root)?;
-        let candidates = detect(root, |name| {
+        let candidates = SourceFolder(root.as_ref()).candidates(|name| {
             stack
                 .as_ref()
                 .is_some_and(|stack| stack.process(name).is_some())
@@ -55,8 +55,9 @@ impl InitOffer {
     /// The offer as made in `cwd`, which is pointed at when it is another
     /// folder whose files offer processes of their own.
     pub fn seen_from(self, cwd: &Path) -> Self {
-        let offered_here = project_root(cwd)
-            .is_ok_and(|here| here != self.root && !detect(&here, |_| false).is_empty());
+        let offered_here = project_root(cwd).is_ok_and(|here| {
+            here != self.root && !SourceFolder(here.as_ref()).candidates(|_| false).is_empty()
+        });
         Self {
             offered_here,
             ..self

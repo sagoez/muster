@@ -16,7 +16,7 @@ use crate::{
             text_file::{write_atomically, write_privately},
         },
     },
-    exchange::{EnvExport, ExchangeError, write_stack_file},
+    exchange::{EnvExport, ExchangeError, StackFile},
 };
 
 /// Opens the line saying what was written.
@@ -62,7 +62,7 @@ pub fn export(
         EnvExport::Placeholders
     };
     let text =
-        write_stack_file(project.root(), stack.processes(), env).map_err(|error| match error {
+        StackFile::render(project.root(), stack.processes(), env).map_err(|error| match error {
             ExchangeError::Unexportable { ref name, .. } => CliError::Unexportable {
                 name: name.clone(),
                 source: error,

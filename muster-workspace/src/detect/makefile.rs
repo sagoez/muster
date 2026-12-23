@@ -1,15 +1,15 @@
-use std::path::Path;
-
 use super::{
-    candidate::Candidate,
-    detect_source::DetectSource,
-    source_file::{candidate, read_first, suggested},
+    candidate::Candidate, detect_source::DetectSource, source_folder::SourceFolder,
+    suggested_names::SuggestedNames,
 };
 
 /// The makefile names `make` looks for.
 const MAKEFILES: &[&str] = &["GNUmakefile", "makefile", "Makefile"];
 /// Targets suggested by name.
-const SUGGESTED: &[&str] = &["dev", "serve", "watch", "start", "run"];
+const SUGGESTED: SuggestedNames = SuggestedNames {
+    words: &["dev", "serve", "watch", "start", "run"],
+    prefixes: &[],
+};
 /// The program that makes a target.
 const MAKE: &str = "make";
 /// Ends a rule's targets.
@@ -25,65 +25,70 @@ const ENDEF: &str = "endef";
 /// Modifiers that may come before `define`.
 const DEFINE_MODIFIERS: &[&str] = &["override", "export", "private"];
 
-/// One candidate per plain target at column 0 of the makefile, outside any
-/// `define ... endef` block: no special `.`-target, no pattern, no
-/// assignment.
-pub fn detect(root: &Path) -> Vec<Candidate> {
-    let Some(text) = read_first(root, MAKEFILES) else {
-        return Vec::new();
-    };
-    let mut depth: usize = 0;
-    text.lines()
-        .filter(|line| {
-            let words: Vec<&str> = line
-                .split_whitespace()
-                .skip_while(|word| DEFINE_MODIFIERS.contains(word))
-                .collect();
-            match words.first() {
-                Some(&DEFINE) => {
-                    depth += 1;
-                    false
-                },
-                Some(&ENDEF) if depth > 0 => {
-                    depth -= 1;
-                    false
-                },
-                Some(_) | None => depth == 0,
-            }
-        })
-        .flat_map(targets)
-        .filter_map(|target| {
-            candidate(
-                target,
-                &format!("{MAKE} {target}"),
-                DetectSource::Makefile,
-                suggested(target, SUGGESTED, &[]),
-            )
-        })
-        .collect()
+/// A line of a makefile.
+#[derive(Clone, Copy, Debug)]
+struct MakefileLine<'a>(&'a str);
+
+impl<'a> MakefileLine<'a> {
+    /// The plain targets a rule line declares.
+    fn targets(self) -> Vec<&'a str> {
+        let starts_a_rule = self
+            .0
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric() || first == '_');
+        let Some((before, after)) = self.0.split_once(RULE_END).filter(|_| starts_a_rule) else {
+            return Vec::new();
+        };
+        if after.starts_with(NOT_A_PLAIN_RULE) || before.contains(['=', '$', '%']) {
+            return Vec::new();
+        }
+        before
+            .split_whitespace()
+            .filter(|target| {
+                !target.starts_with(SPECIAL_PREFIX)
+                    && target.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+                    })
+            })
+            .collect()
+    }
 }
 
-/// The plain targets a rule line declares.
-fn targets(line: &str) -> Vec<&str> {
-    let starts_a_rule = line
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_ascii_alphanumeric() || first == '_');
-    let Some((before, after)) = line.split_once(RULE_END).filter(|_| starts_a_rule) else {
-        return Vec::new();
-    };
-    if after.starts_with(NOT_A_PLAIN_RULE) || before.contains(['=', '$', '%']) {
-        return Vec::new();
+impl SourceFolder<'_> {
+    /// One candidate per plain target at column 0 of the makefile, outside any
+    /// `define ... endef` block: no special `.`-target, no pattern, no
+    /// assignment.
+    pub fn make_targets(self) -> Vec<Candidate> {
+        let Some(text) = self.read_first(MAKEFILES) else {
+            return Vec::new();
+        };
+        let mut depth: usize = 0;
+        text.lines()
+            .filter(|line| {
+                let words: Vec<&str> = line
+                    .split_whitespace()
+                    .skip_while(|word| DEFINE_MODIFIERS.contains(word))
+                    .collect();
+                match words.first() {
+                    Some(&DEFINE) => {
+                        depth += 1;
+                        false
+                    },
+                    Some(&ENDEF) if depth > 0 => {
+                        depth -= 1;
+                        false
+                    },
+                    Some(_) | None => depth == 0,
+                }
+            })
+            .flat_map(|line| MakefileLine(line).targets())
+            .filter_map(|target| {
+                Candidate::offered(DetectSource::Makefile, target, &format!("{MAKE} {target}"))
+                    .map(|candidate| candidate.with_suggested(SUGGESTED.suggest(target)))
+            })
+            .collect()
     }
-    before
-        .split_whitespace()
-        .filter(|target| {
-            !target.starts_with(SPECIAL_PREFIX)
-                && target.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
-                })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -105,7 +110,8 @@ mod tests {
         )
         .unwrap();
 
-        let found: Vec<(String, bool)> = detect(dir.path())
+        let found: Vec<(String, bool)> = SourceFolder(dir.path())
+            .make_targets()
             .iter()
             .map(|candidate| (candidate.command().to_string(), candidate.suggested()))
             .collect();
@@ -127,7 +133,8 @@ mod tests {
         )
         .unwrap();
 
-        let found: Vec<String> = detect(dir.path())
+        let found: Vec<String> = SourceFolder(dir.path())
+            .make_targets()
             .iter()
             .map(|candidate| candidate.command().to_string())
             .collect();

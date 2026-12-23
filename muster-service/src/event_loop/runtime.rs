@@ -1077,6 +1077,13 @@ impl ServiceRuntime {
             supervisor.hold_up();
         }
         let already_up = action == ProcessAction::Start && supervisor.runs_or_starts(name);
+        let begins_run = match action {
+            ProcessAction::Start | ProcessAction::Restart => !already_up,
+            ProcessAction::Stop
+            | ProcessAction::Pause
+            | ProcessAction::Resume
+            | ProcessAction::Kill => false,
+        };
         let before = supervisor.generation_of(name);
         control(supervisor, name, action, order.environment());
         let answer = match prepared {
@@ -1086,7 +1093,7 @@ impl ServiceRuntime {
                 Reply::Held
             },
             Some(prepared) => {
-                supervisor.begin_wait(prepared, held.then_some(before), reply.clone());
+                supervisor.begin_wait(prepared, begins_run.then_some(before), reply.clone());
                 Reply::Held
             },
         };

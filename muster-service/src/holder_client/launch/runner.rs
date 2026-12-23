@@ -12,13 +12,15 @@ use muster_domain::{
     pty::{PtyError, SpawnRequest},
     value::{OutputCursor, Pid, PositiveDuration, ProcessName, ProjectRoot},
 };
-use muster_os::{process_identity::LocalProcessIdentity, spawn::ensure_working_dir};
+use muster_os::{
+    process_identity::LocalProcessIdentity, signal_target::SignalTarget, spawn::ensure_working_dir,
+};
 use muster_protocol::{
     holder::{
         ABANDON_TIMEOUT, ClientMessage, ClientRole, HOLDER_READY_TIMEOUT, HolderConfig,
         HolderControl, HolderDirs, HolderError, HolderId, HolderLauncher, HolderMessage,
         HolderRecord, LegacyEntry, LineMatcher, LogLines, LogScan, LogTail, ProcessLog, RecordScan,
-        is_handover_file, is_socket_file, socket_folder_entries,
+        SOCKET_CHECK_INTERVAL, is_handover_file, is_socket_file, socket_folder_entries,
     },
     ipc,
 };
@@ -35,6 +37,9 @@ use crate::holder_client::{
 const SUPERVISOR_DEADLINE_FACTOR: u32 = 2;
 /// Interval between attempts to reach a launching holder's socket.
 const READY_POLL: Duration = Duration::from_millis(10);
+/// Longest an adoption waits for a running holder to bind its deleted socket
+/// again.
+const REBIND_WAIT: Duration = SOCKET_CHECK_INTERVAL.saturating_mul(3);
 /// Most bytes of a log's end read back for a process no supervisor saw run.
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
 
@@ -79,7 +84,8 @@ impl HolderRunner {
     /// Becomes the supervisor of the running holder `record` describes,
     /// forwarding its screen and then its output and exit to `sink`, with the
     /// output it logged after `since`, or since its run began, replayed to the
-    /// sink first once the backlog is taken.
+    /// sink first once the backlog is taken. A holder whose socket was deleted
+    /// binds it again, so a running one is waited for, up to [`REBIND_WAIT`].
     ///
     /// # Errors
     /// Returns a [`PtyError`] when the holder cannot be reached or sends no
@@ -90,7 +96,7 @@ impl HolderRunner {
         since: Option<OutputCursor>,
         sink: Box<dyn OutputSink>,
     ) -> Result<Box<dyn ProcessHandle>, PtyError> {
-        let stream = ipc::connect(record.socket())?;
+        let stream = connect_running(record, Instant::now() + REBIND_WAIT)?;
         let handle = HolderHandle::supervise_replaying(
             stream,
             record.socket(),
@@ -462,6 +468,28 @@ fn collect_exit(
     ClientMessage::CollectExit.write_to(stream)
 }
 
+/// Connects to the holder `record` names, trying again until `deadline` while
+/// that holder runs and its socket is missing or not yet accepting.
+///
+/// # Errors
+/// Returns the I/O error of the last attempt.
+fn connect_running(record: &HolderRecord, deadline: Instant) -> io::Result<UnixStream> {
+    loop {
+        match ipc::connect(record.socket()) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && Instant::now() < deadline
+                    && SignalTarget::Process(record.holder_pid()).is_alive() =>
+            {
+                thread::sleep(READY_POLL);
+            },
+            connected => return connected,
+        }
+    }
+}
+
 /// Whether the child `record` names still runs as the same process, as one
 /// that ignores the hangup does after its holder died.
 fn child_runs(record: &HolderRecord) -> bool {
@@ -727,6 +755,30 @@ mod tests {
         assert_eq!(watch.exit(), Some(ExitOutcome::Succeeded));
         adopted.acknowledge_exit().unwrap();
         wait_until("the holder to finish once the exit is acknowledged", || {
+            fixture.record_files().is_empty()
+        });
+    }
+
+    /// A holder whose socket was deleted while no supervisor was connected is
+    /// adopted once it has bound the socket again.
+    #[test]
+    fn a_holder_whose_socket_was_deleted_is_adopted() {
+        let fixture = Fixture::new();
+        let runner = fixture.runner();
+        let (sink, _watch) = Watch::new();
+        let handle = runner.spawn(fixture.request("read x"), sink).unwrap();
+        let record = runner.locate(handle.process_id().unwrap()).unwrap();
+        drop(handle);
+        fs::remove_file(record.socket()).unwrap();
+
+        let (sink, mut watch) = Watch::new();
+        let mut adopted = runner.adopt(&record, None, sink).unwrap();
+
+        watch.connected(&mut adopted);
+        adopted.write_input(b"\n").unwrap();
+        watch.until("the child's exit", |watch| watch.exit().is_some());
+        adopted.acknowledge_exit().unwrap();
+        wait_until("the holder to finish once the exit is collected", || {
             fixture.record_files().is_empty()
         });
     }

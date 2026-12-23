@@ -11,3 +11,6 @@ pub const HOLDER_READY_TIMEOUT: PositiveDuration =
     };
 /// Longest the runner spends stopping a holder it gave up on.
 pub const ABANDON_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a holder looks whether its socket is still there, and so about
+/// the longest a deleted one stays missing.
+pub const SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(1);

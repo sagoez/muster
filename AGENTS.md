@@ -704,7 +704,8 @@ pub use state::*;
   other thread (socket acceptor, client readers, PTY reader, timers, the
   view's pollers and connections) only sends events to that loop over a
   `crossbeam-channel`, an ask with a reply channel of its own; none of them
-  touches the state. The exceptions are the service's `LedgerSender`, which
+  touches the state. A holder's acceptor also owns its socket, which it
+  alone binds again. The exceptions are the service's `LedgerSender`, which
   works from the stored delivery queue alone, and its `WakeRetrier`, a
   thread with a pending list of its own, fed arrivals over a channel, that
   asks the mailbox and the waker directly and answers no event. The one
@@ -736,17 +737,16 @@ pub use state::*;
   more; only holders an earlier muster started still have their sockets in
   its `holders/sock`. A record names its socket's full path, so a holder is
   adopted wherever it bound.
-- A holder binds its socket once and never binds it again. Deleting a live
-  holder's socket, by hand or by a tmp cleaner, leaves that holder
-  unreachable for good: a supervisor already connected keeps its
-  connection and still collects the exit, but once it is gone nothing can
-  connect anew. A later service finds the child only as running
-  unsupervised and stops it by signal, and the holder itself never exits
-  on its own: it stays, holding an exit no one can collect, until it is
-  killed or the machine reboots.
+- A holder's acceptor thread owns its socket. Once a second without a client
+  it looks whether the socket is still at its path, and binds it again, its
+  folders made and checked private, when nothing is there; it never takes
+  the place of anything else put there. Open connections carry on. A holder
+  an earlier muster started never binds again.
 - Service start reads the holder records once, as a `RecordScan`, and
   judges every holder by it with the adoption rule (`is_serving`: pid alive
-  and socket accepts); adoption and both sweeps share that one reading.
+  and socket accepts); adoption and both sweeps share that one reading. An
+  unserved holder whose child runs on is adopted too, on a thread of its
+  own, which waits a few seconds for a deleted socket to be bound again.
   Every sweep keeps the socket of a holder whose record cannot be read,
   named by the record file's stem, since that holder may well be running;
   such a holder is reported as unreadable, never as running.

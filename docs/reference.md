@@ -58,16 +58,16 @@ in its place is removed; one another user made in `/tmp` stays until its owner
 or an administrator removes it, or a reboot clears `/tmp`, and no holder can
 start until then. Every path in a suggested command is quoted for the shell.
 
-A holder binds its socket once. If something deletes a running holder's
-socket, by hand or a tmp cleaner, that holder can never be reached again. A
-service already connected keeps working with it and still collects its exit,
-but `muster attach` cannot reach it, and a service started later shows the
-process as running unsupervised and stops it by signal. The holder itself
-then never exits on its own: it stays, waiting for a service that can no
-longer reach it, until you kill it or reboot. `ps ax -o pid,command | grep
-__holder` lists every holder with the spec it started from, which is named
-like its socket with `.json` in place of `.sock`. Keep tmp cleaners away from
-`/tmp/muster-<uid>`.
+If something deletes a running holder's socket, by hand or a tmp cleaner, the
+holder makes it again within about a second, its folders too; until then
+`muster attach` cannot reach it, so try again. A file put in the socket's place
+is left alone while the holder runs, and so is a folder that is not yours with
+mode 0700: the holder is out of reach until you remove it. A holder an earlier
+muster started never makes its socket again: `muster stop` its process, then
+`muster start` it. If no service was still connected to the old holder, it
+stays until you kill it or the machine reboots; `ps ax -o pid,command | grep
+__holder` lists every holder with the spec it started from, which is named like
+its socket with `.json` in place of `.sock`.
 
 Every muster process must see the same `/tmp`: a service or terminal run in a
 sandbox with a private `/tmp` (systemd `PrivateTmp=`, some Flatpak or snap

@@ -1,13 +1,18 @@
 //! What the holder server's tests and their fixtures share: bounds, the test
 //! child's request and a scratch directory.
 
-use std::{path::Path, time::Duration};
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::Duration,
+};
 
 use muster_domain::{
     color_scheme::ColorScheme,
     pty::{SpawnRequest, testing::size},
 };
-use muster_os::test_scratch::short_scratch;
+use muster_os::{private_dir::PRIVATE_DIR_MODE, test_scratch::short_scratch};
 use tempfile::TempDir;
 
 use crate::fixture::testing::test_request;
@@ -50,7 +55,10 @@ pub(crate) fn request(dir: &Path, command: &str, color_scheme: ColorScheme) -> S
         .build()
 }
 
-/// A scratch directory under a short root, removed even when a test panics.
+/// A scratch directory under a short root, private as the folder that holds
+/// every socket folder must be, removed even when a test panics.
 pub(crate) fn scratch() -> TempDir {
-    short_scratch(SCRATCH_PREFIX)
+    let scratch = short_scratch(SCRATCH_PREFIX);
+    fs::set_permissions(scratch.path(), Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
+    scratch
 }

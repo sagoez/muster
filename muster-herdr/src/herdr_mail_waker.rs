@@ -149,31 +149,41 @@ impl HerdrMailWaker {
         let args = AgentVerb::Prompt.args(&[address.pane().as_ref(), MAIL_NUDGE]);
         self.on_server(&args, address).is_ok()
     }
-}
 
-impl MailWaker for HerdrMailWaker {
     /// Asks herdr about the agent's pane, never typing into a pane it does
     /// not report an idle agent in, so a pane reused by a shell since never
     /// runs the nudge as a command. A working agent is left to its hooks,
     /// reaching no one now and asking for a retry once it idles.
-    fn wake(&self, arrival: &MailArrival) -> Woken {
-        let Some(address) = arrival
+    ///
+    /// # Errors
+    /// Returns why the agent could not be prompted, for the user to be told.
+    fn reach(&self, arrival: &MailArrival) -> Result<Woken, NoticeReason> {
+        let address = arrival
             .address()
             .as_ref()
             .filter(|address| addresses_a_pane(address.pane().as_ref()))
-        else {
-            return self.fallback.notify(arrival, NoticeReason::NoPane);
-        };
+            .ok_or(NoticeReason::NoPane)?;
         match self.wake_for(address) {
-            PaneWake::Nudge if self.nudge(address) => Woken::Agent,
-            PaneWake::Nudge => self.fallback.notify(arrival, NoticeReason::HerdrFailed),
-            PaneWake::Notify(reason) => self.fallback.notify(arrival, reason),
+            PaneWake::Nudge if self.nudge(address) => Ok(Woken::Agent),
+            PaneWake::Nudge => Err(NoticeReason::HerdrFailed),
+            PaneWake::Notify(reason) => Err(reason),
             PaneWake::Busy => {
                 self.retry.retry_when_idle(arrival);
-                Woken::Busy
+                Ok(Woken::Busy)
             },
-            PaneWake::Leave => Woken::Nobody,
+            PaneWake::Leave => Ok(Woken::Nobody),
         }
+    }
+}
+
+impl MailWaker for HerdrMailWaker {
+    fn wake(&self, arrival: &MailArrival) -> Woken {
+        self.reach(arrival)
+            .unwrap_or_else(|reason| self.fallback.notify(arrival, reason))
+    }
+
+    fn prompt(&self, arrival: &MailArrival) -> Woken {
+        self.reach(arrival).unwrap_or(Woken::Nobody)
     }
 }
 
@@ -319,6 +329,23 @@ mod tests {
         assert_eq!(herdr.calls(), up_to_the_screen());
         assert_eq!(fallback.noticed(), [arrival(Some(PANE))]);
         assert_eq!(fallback.reasons(), [NoticeReason::Draft]);
+    }
+
+    /// Mail for the agent alone prompts it as any wake does, and where it
+    /// cannot, tells no one.
+    #[test]
+    fn a_prompt_never_tells_the_user() {
+        let herdr = FakeHerdr::new();
+        herdr.answer("get", &described(IDLE));
+        herdr.answer("read", DRAFT);
+        let (waker, fallback) = waker(&herdr, AMPLE);
+
+        assert_eq!(waker.prompt(&arrival(Some(PANE))), Woken::Nobody);
+        assert_eq!(waker.prompt(&arrival(None)), Woken::Nobody);
+        herdr.answer("read", EMPTY_PROMPT);
+        assert_eq!(waker.prompt(&arrival(Some(PANE))), Woken::Agent);
+
+        assert!(fallback.noticed().is_empty());
     }
 
     /// A screen herdr cannot read is not called a draft: the notice says

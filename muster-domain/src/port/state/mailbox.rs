@@ -1,8 +1,8 @@
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Delivery, EntryPage, EntryPosition, Message, Outgoing, Reach, SeenAgent,
-        Sent, SentMessage, WakeAttempt, WakeRecord,
+        AgentId, Audience, Author, Delivery, EntryPage, EntryPosition, Message, Outgoing, Reach,
+        SeenAgent, Sent, SentMessage, WakeAttempt, WakeRecord,
     },
     terminal_workspace::PaneAddress,
     value::{EpochSeconds, ProjectRoot},
@@ -87,12 +87,13 @@ pub trait Mailbox {
         limit: usize,
     ) -> Result<Delivery, ConfigError>;
 
-    /// Whether `recipient` has mail not yet delivered, read without seeing
-    /// the agent or writing anything.
+    /// Who the mail `recipient` was not yet delivered is for: it alone when
+    /// any of it is, its whole project when all of it was broadcast, and none
+    /// when nothing waits. Read without seeing the agent or writing anything.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read.
-    fn has_unread(&self, recipient: &AgentId) -> Result<bool, ConfigError>;
+    fn unread_audience(&self, recipient: &AgentId) -> Result<Option<Audience>, ConfigError>;
 
     /// Marks what `recipient` was shown delivered through `through`, never
     /// moving its mark back, and ends a wake claim taken by mail through

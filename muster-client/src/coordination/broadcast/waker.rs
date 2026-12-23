@@ -9,10 +9,10 @@ use muster_domain::{
 /// several calls to a herdr that hangs, and a broadcast makes many.
 pub const BROADCAST_WAKE_BUDGET: Duration = Duration::from_secs(20);
 
-/// The [`MailWaker`] of a broadcast. It wakes only agents in a terminal
-/// workspace pane, as any other could only raise a desktop notice, one for
-/// each session of the last day, and only until its time is up. The rest are
-/// left to their hooks, untried.
+/// The [`MailWaker`] of a broadcast. It only prompts agents, and only those
+/// in a terminal workspace pane, as telling the user instead would raise a
+/// notice for each session of the last day, and only until its time is up.
+/// The rest are left to their hooks, untried.
 pub struct BroadcastWaker<'a> {
     /// What wakes each agent.
     waker: &'a dyn MailWaker,
@@ -32,8 +32,12 @@ impl<'a> BroadcastWaker<'a> {
 
 impl MailWaker for BroadcastWaker<'_> {
     fn wake(&self, arrival: &MailArrival) -> Woken {
+        self.prompt(arrival)
+    }
+
+    fn prompt(&self, arrival: &MailArrival) -> Woken {
         if arrival.address().is_some() && Instant::now() < self.until {
-            self.waker.wake(arrival)
+            self.waker.prompt(arrival)
         } else {
             Woken::Untried
         }
@@ -66,8 +70,8 @@ mod tests {
             .build()
     }
 
-    /// A wake within the budget goes through; one past it, or for an agent
-    /// in no pane, is left untried.
+    /// A wake within the budget goes through to the agent alone; one past it,
+    /// or for an agent in no pane, is left untried.
     #[test]
     fn only_an_agent_in_a_pane_is_woken_and_only_in_time() {
         let waker = RecordingWaker::default();
@@ -76,9 +80,10 @@ mod tests {
         assert_eq!(spent, Woken::Untried);
         let in_time = BroadcastWaker::new(&waker, BROADCAST_WAKE_BUDGET);
         assert_eq!(in_time.wake(&arrival(None)), Woken::Untried);
-        assert!(waker.woken().is_empty());
+        assert!(waker.prompted().is_empty());
 
         assert_eq!(in_time.wake(&arrival(Some(pane()))), Woken::Agent);
-        assert_eq!(waker.woken(), [arrival(Some(pane()))]);
+        assert_eq!(waker.prompted(), [arrival(Some(pane()))]);
+        assert!(waker.woken().is_empty());
     }
 }

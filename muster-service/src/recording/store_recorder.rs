@@ -11,7 +11,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use muster_domain::{
     config::ConfigError,
     occupancy::PendingIdleStop,
-    process::EndedRun,
+    process::{EndedRun, UnreadyRun},
     value::{EditId, ProcessName, ProjectRoot},
 };
 use muster_os::locked::Locked;
@@ -27,6 +27,9 @@ use crate::{
 /// Prefix of the notice for a run end the store was too busy to take yet;
 /// the store's error follows.
 const RUN_BUSY_NOTICE: &str = "could not record how the process last ended yet, retrying";
+/// Prefix of the notice for a missed readiness check the store was too busy
+/// to take yet; the store's error follows.
+const UNREADY_BUSY_NOTICE: &str = "could not record that a readiness check timed out yet, retrying";
 /// Prefix of the notice for a raised edit mark the store was too busy to take
 /// yet; the store's error follows.
 const RAISED_BUSY_NOTICE: &str = "could not record which agent edits were raised yet, retrying";
@@ -46,6 +49,8 @@ const UNCONFIRMED_NOTICE: &str = "the service stopped before these records were 
 const ENDED_RECORD: &str = "how a run ended for";
 /// What a cleared run end was, before the process.
 const CLEARED_RECORD: &str = "that a run ended on request for";
+/// What a missed readiness check was, before the process.
+const UNREADY_RECORD: &str = "that a readiness check timed out for";
 /// What a raised edit mark was, before the newest edit.
 const RAISED_RECORD: &str = "agent edits raised through";
 /// Prefix of the notice for a pending idle stop the store was too busy to
@@ -57,9 +62,9 @@ const IDLE_ARMED_RECORD: &str = "the project's pending idle stop";
 const IDLE_CLEARED_RECORD: &str = "that the project's idle stop is no longer pending";
 
 /// Stores what the service keeps across restarts, how each process's runs
-/// end, which agent edits it raised and which idle stops are pending, on a
-/// thread of its own, so a slow or
-/// locked database never stalls the loop. Writes land in the order they are
+/// end, which missed their readiness check, which agent edits it raised and
+/// which idle stops are pending, on a thread of its own, so a slow or locked
+/// database never stalls the loop. Writes land in the order they are
 /// sent. One the store is only too busy for is retried under a
 /// [`RecordRetry`], its first refusal a warning notice, and given up with an
 /// error notice naming it once the retry budget runs out; one refused for any
@@ -118,6 +123,14 @@ impl StoreRecorder {
         self.send(StoreRecord::Cleared {
             project: project.clone(),
             process: process.clone(),
+        });
+    }
+
+    /// Records that `run` of `project` missed its readiness check.
+    pub fn unready(&self, project: &ProjectRoot, run: UnreadyRun) {
+        self.send(StoreRecord::Unready {
+            project: project.clone(),
+            run,
         });
     }
 
@@ -268,6 +281,7 @@ impl RecordWriter {
             StoreRecord::Cleared { project, process } => {
                 self.stores.runs.clear_end(project, process)
             },
+            StoreRecord::Unready { project, run } => self.stores.runs.record_unready(project, run),
             StoreRecord::EditsRaised { project, through } => {
                 self.stores.raised.mark_raised(project, *through)
             },
@@ -282,6 +296,7 @@ impl RecordWriter {
     fn tell(&self, record: &StoreRecord, error: &ConfigError) {
         let busy = match record {
             StoreRecord::Ended { .. } | StoreRecord::Cleared { .. } => RUN_BUSY_NOTICE,
+            StoreRecord::Unready { .. } => UNREADY_BUSY_NOTICE,
             StoreRecord::EditsRaised { .. } => RAISED_BUSY_NOTICE,
             StoreRecord::IdleArmed(_) | StoreRecord::IdleCleared(_) => IDLE_BUSY_NOTICE,
             StoreRecord::Flush { .. } => return,
@@ -300,6 +315,7 @@ impl RecordWriter {
         let what = match record {
             StoreRecord::Ended { run, .. } => format!("{ENDED_RECORD} {}", run.process()),
             StoreRecord::Cleared { process, .. } => format!("{CLEARED_RECORD} {process}"),
+            StoreRecord::Unready { run, .. } => format!("{UNREADY_RECORD} {}", run.process()),
             StoreRecord::EditsRaised { through, .. } => format!("{RAISED_RECORD} {through}"),
             StoreRecord::IdleArmed(_) => IDLE_ARMED_RECORD.to_string(),
             StoreRecord::IdleCleared(_) => IDLE_CLEARED_RECORD.to_string(),
@@ -314,6 +330,7 @@ impl RecordWriter {
 fn push(notices: &SharedNotices, record: &StoreRecord, level: NoticeLevel, message: String) {
     let (project, process) = match record {
         StoreRecord::Ended { project, run } => (project, Some(run.process().clone())),
+        StoreRecord::Unready { project, run } => (project, Some(run.process().clone())),
         StoreRecord::Cleared { project, process } => (project, Some(process.clone())),
         StoreRecord::EditsRaised { project, .. } | StoreRecord::IdleCleared(project) => {
             (project, None)

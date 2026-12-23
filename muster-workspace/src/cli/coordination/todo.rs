@@ -216,11 +216,9 @@ impl Todos<'_> {
                 vec![Row::unlabeled(RowKind::Ok, format!("{parsed} is {status}"))],
                 &TodoView::at(&updated, epoch_now()),
             ),
-            TodoUpdate::HeldBy { owner, expires_in } => Err(CliError::HeldByOther {
-                what: format!("todo '{parsed}'"),
-                owner,
-                expires_in,
-            }),
+            TodoUpdate::HeldBy { owner, expires_in } => {
+                Err(CliError::todo_held(&parsed, &owner, expires_in))
+            },
             TodoUpdate::Missing => Err(CliError::UnknownTodo(id.to_string())),
         }
     }
@@ -285,11 +283,7 @@ impl Todos<'_> {
                 Row::unlabeled(RowKind::Hint, format!("no todo '{parsed}' to remove"))
             },
             TodoDeletion::HeldBy { owner, expires_in } => {
-                return Err(CliError::HeldByOther {
-                    what: format!("todo '{parsed}'"),
-                    owner: owner.clone(),
-                    expires_in: *expires_in,
-                });
+                return Err(CliError::todo_held(&parsed, owner, *expires_in));
             },
         };
         Answer::of(

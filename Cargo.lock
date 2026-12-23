@@ -1242,6 +1242,7 @@ dependencies = [
  "muster-store",
  "muster-terminal",
  "rmcp",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

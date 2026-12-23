@@ -205,6 +205,26 @@ mod tests {
         );
     }
 
+    /// A delete is refused only while another agent's lease is live and it
+    /// does not force: the owner's own todo and one whose lease lapsed go.
+    #[test]
+    fn only_another_agents_live_claim_keeps_a_todo() {
+        let held = todo(TodoStatus::InProgress, Vec::new(), Some(("claude", 100)));
+        let (owner, other) = (Author::agent("claude"), Author::agent("codex"));
+
+        assert!(matches!(
+            held.deletion(&other, HeldTodo::Keep, at(50)),
+            TodoDeletion::HeldBy { owner: holder, .. } if holder == owner
+        ));
+        for (me, asked, now) in [
+            (&owner, HeldTodo::Keep, 50),
+            (&other, HeldTodo::Delete, 50),
+            (&other, HeldTodo::Keep, 200),
+        ] {
+            assert_eq!(held.deletion(me, asked, at(now)), TodoDeletion::Deleted);
+        }
+    }
+
     /// A todo with `status`, `deps` and `claim`.
     fn todo(status: TodoStatus, deps: Vec<TodoId>, claim: Option<(&str, u64)>) -> Todo {
         Todo::builder()

@@ -1419,7 +1419,9 @@ and blocked starts since the agent's last call, each reported once, with
 A mistake in a call comes back as a result flagged `isError`, whose `error`
 names its `kind` and up to 20 `candidates`. A wait ended by an exit or crash
 does the same, with the run's last lines. A wait that ran out of time, and a
-lock or todo someone else holds, are not errors. `process_open` resolves the
+lock or todo someone else holds when `lock_acquire` or `todo_claim` asks for
+it, are not errors; `todo_update` and `todo_delete` refuse a todo another
+agent holds unless `force` is true. `process_open` resolves the
 process first, so an unknown or stopped one gets its own answer. Outside herdr
 it resolves the name against the stored stack and never starts or replaces the
 service: with no service running the process is `not-running`, with one of

@@ -410,11 +410,9 @@ impl MusterMcp {
                     .clone()
                 {
                     TodoUpdate::Updated(todo) => Ok(todo),
-                    TodoUpdate::HeldBy { owner, expires_in } => Err(ToolError::HeldByOther {
-                        id: id.to_string(),
-                        owner: owner.label().to_string(),
-                        expires_in_s: expires_in.as_secs(),
-                    }),
+                    TodoUpdate::HeldBy { owner, expires_in } => {
+                        Err(ToolError::todo_held(&id, &owner, expires_in))
+                    },
                     TodoUpdate::Missing => Err(unknown_todo(store, project.root(), &id)),
                 }
             })
@@ -446,11 +444,9 @@ impl MusterMcp {
                 {
                     TodoDeletion::Deleted => Ok(true),
                     TodoDeletion::Missing => Ok(false),
-                    TodoDeletion::HeldBy { owner, expires_in } => Err(ToolError::HeldByOther {
-                        id: id.to_string(),
-                        owner: owner.label().to_string(),
-                        expires_in_s: expires_in.as_secs(),
-                    }),
+                    TodoDeletion::HeldBy { owner, expires_in } => {
+                        Err(ToolError::todo_held(&id, &owner, expires_in))
+                    },
                 }
             })
             .await?

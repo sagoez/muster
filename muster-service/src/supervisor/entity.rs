@@ -12,7 +12,7 @@ use muster_domain::{
     port::ProcessRunner,
     project::Project,
     settings::Settings,
-    value::{OutputCursor, PaneId, ProcessName, ProjectRoot},
+    value::{OutputCursor, PaneId, Pid, ProcessName, ProjectRoot},
 };
 
 use super::{
@@ -101,9 +101,13 @@ pub struct Supervisor {
     pub(super) readiness: HashMap<PaneId, RunReadiness>,
     /// The launches held until the processes their pane starts after are up.
     pub(super) waiting: HashMap<PaneId, WaitingStart>,
-    /// Stores how each run ends, so a later service shows it; absent where
+    /// Stores how each run ends and which missed its readiness check, so a
+    /// later service shows it; absent where
     /// nothing is stored.
     pub(super) runs: Option<StoreRecorder>,
+    /// The child of each process's run that missed its readiness check, as
+    /// this service or an earlier one saw it.
+    pub(super) unready_runs: HashMap<ProcessName, Pid>,
     /// Live shells whose folder is in the project.
     pub(super) occupants: u32,
     /// When its last shell left, while its idle stop is pending.
@@ -159,6 +163,7 @@ impl Supervisor {
             readiness: HashMap::new(),
             waiting: HashMap::new(),
             runs,
+            unready_runs: HashMap::new(),
             occupants: 0,
             left_at: None,
             idle_stopping: HashSet::new(),

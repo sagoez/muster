@@ -10,7 +10,7 @@ use muster_domain::{
     value::{OutputCursor, PaneId, Pid, ProcessName},
 };
 use muster_protocol::{
-    holder::{LineMatcher, LogScan, LogTail},
+    holder::{LineMatcher, LogTail},
     service::{
         EventKind, ExitReason, FAILURE_TAIL_LINES, LaunchEnvironment, MatchedLine, NoticeLevel,
         QUICK_EXIT_WINDOW, ServiceErrorBody, ServiceErrorKind, ServiceResponse, StateGoal,
@@ -25,7 +25,7 @@ use crate::{
         entity::Supervisor,
         launch::spawn_generation::SpawnGeneration,
         log_read::log_ask::LogAsk,
-        run::{readiness_scan::ReadinessScan, run_end::RunEnd, run_readiness::RunReadiness},
+        run::{run_end::RunEnd, run_readiness::RunReadiness},
         wait::{held_scan::HeldScan, held_wait::HeldWait},
     },
 };
@@ -690,15 +690,7 @@ impl Supervisor {
             .map(|(pane, _)| *pane)
             .collect();
         for pane in expired {
-            if self
-                .readiness
-                .get(&pane)
-                .is_some_and(|readiness| readiness.scan().is_some())
-            {
-                self.settle_scanned_readiness(pane, None);
-            } else {
-                self.time_out_readiness(pane);
-            }
+            self.time_out_readiness(pane);
         }
         let mut index = 0;
         while index < self.waiters.len() {
@@ -935,10 +927,12 @@ impl Supervisor {
 
     /// Takes over the run of a holder adopted from an earlier service. Its
     /// readiness check waits out what is left of its timeout, against the
-    /// output read back from its log too; once that passed, a log check is
-    /// settled by a scan of the run's log, while a port or HTTP check is
-    /// probed afresh.
-    pub(crate) fn adopt_run(&mut self, pane: PaneId) {
+    /// output read back from its log too. Once that passed, a log check is
+    /// timed out when the run's child, `child_pid`, was recorded as missing
+    /// it, and counts as passed otherwise, since the earlier service saw the
+    /// lines and they may predate what is read back, while a port or HTTP
+    /// check is probed afresh.
+    pub(crate) fn adopt_run(&mut self, pane: PaneId, child_pid: Pid) {
         self.tap(pane).begin_run();
         self.readiness.remove(&pane);
         let Some(check) = self
@@ -957,81 +951,30 @@ impl Supervisor {
         let deadline = since + timeout;
         match (deadline > now, check.probe()) {
             (true, _) => self.start_readiness(pane, check, since, deadline),
-            (false, ReadyProbe::Log(pattern)) => match LineMatcher::compile(pattern) {
-                Ok(matcher) => self.scan_readiness(pane, check, since, matcher),
-                Err(_) => self.start_readiness(pane, check, since, deadline),
+            (false, ReadyProbe::Log(_)) => {
+                let missed = self
+                    .workspace
+                    .process(pane)
+                    .and_then(|process| self.unready_runs.get(process.name()))
+                    == Some(&child_pid);
+                let state = if missed {
+                    Readiness::TimedOut
+                } else {
+                    Readiness::Ready
+                };
+                self.readiness.insert(
+                    pane,
+                    RunReadiness::builder()
+                        .state(state)
+                        .check(check)
+                        .since(since)
+                        .deadline(deadline)
+                        .matcher(None)
+                        .build(),
+                );
             },
             (false, _) => self.start_readiness(pane, check, since, now + timeout),
         }
-    }
-
-    /// Has `pane`'s adopted run, whose log `check` timed out or passed under
-    /// an earlier service, wait while its log is scanned with `matcher` for
-    /// the ready line; [`Self::settle_scanned_readiness`] settles it, at the
-    /// latest once [`LOG_TAIL_TIMEOUT`] passes. A run whose output has no
-    /// known place in a log counts as ready.
-    fn scan_readiness(
-        &mut self,
-        pane: PaneId,
-        check: ReadyCheck,
-        since: Instant,
-        matcher: LineMatcher,
-    ) {
-        let run_start = self
-            .panes
-            .get(&pane)
-            .and_then(|target| target.handle().as_ref())
-            .and_then(|handle| handle.run_start());
-        let range = run_start.zip(self.replays.get(&pane).copied());
-        let key = self.next_ask_key();
-        let scan = range.map(|(from, until)| {
-            ReadinessScan::builder()
-                .key(key)
-                .from(from)
-                .until(until)
-                .matcher(matcher)
-                .build()
-        });
-        let state = if scan.is_some() {
-            Readiness::Waiting
-        } else {
-            Readiness::Ready
-        };
-        self.readiness.insert(
-            pane,
-            RunReadiness::builder()
-                .state(state)
-                .check(check)
-                .since(since)
-                .deadline(Instant::now() + LOG_TAIL_TIMEOUT)
-                .matcher(None)
-                .scan(scan)
-                .build(),
-        );
-        self.read_log(pane);
-    }
-
-    /// Settles `pane`'s readiness by what the scan of its adopted run's log
-    /// `found`: timed out when the whole run holds no ready line, and ready
-    /// otherwise, since a log that was rotated or cannot be read may have
-    /// held it. It says nothing, so a restart never repeats the warning the
-    /// earlier service gave.
-    pub(crate) fn settle_scanned_readiness(&mut self, pane: PaneId, found: Option<&LogScan>) {
-        let Some(readiness) = self.readiness.get_mut(&pane) else {
-            return;
-        };
-        let ruled_out = readiness
-            .scan()
-            .as_ref()
-            .zip(found)
-            .is_some_and(|(scan, found)| scan.rules_out(found));
-        let settled = if ruled_out {
-            readiness.state().on_deadline()
-        } else {
-            readiness.state().on_passed()
-        };
-        readiness.settle(settled);
-        self.release_waiting();
     }
 
     /// Asks the probe worker to try `pane`'s readiness probe and the probes of
@@ -1184,7 +1127,7 @@ impl Supervisor {
         let readiness = self
             .readiness
             .get(&pane)
-            .filter(|readiness| readiness.state().is_waiting() && readiness.scan().is_none())
+            .filter(|readiness| readiness.state().is_waiting())
             .and_then(|readiness| match readiness.check().probe() {
                 ReadyProbe::Log(pattern) => Some(pattern.clone()),
                 ReadyProbe::Port(_) | ReadyProbe::Http(_) => None,
@@ -1575,6 +1518,7 @@ impl Supervisor {
         let message = format!("{name} did not become ready within {timeout}");
         self.notify(NoticeLevel::Warning, Some(pane), message.clone());
         self.record_event(Some(pane), EventKind::ReadyTimeout, message);
+        self.store_unready(pane);
     }
 
     /// `pane`'s output tap, made on first use.

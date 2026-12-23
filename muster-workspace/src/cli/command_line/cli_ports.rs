@@ -91,7 +91,7 @@ pub trait CliPorts: Sync {
     fn terminal_workspace(&self) -> Option<Arc<dyn TerminalWorkspace>>;
 
     /// Serves muster over MCP on stdio as `launch` describes, until the
-    /// connecting agent disconnects.
+    /// connecting agent disconnects or a signal ends it.
     ///
     /// # Errors
     /// Returns a [`MusterError`] when the server cannot start or fails.

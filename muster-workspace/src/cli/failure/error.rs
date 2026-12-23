@@ -9,7 +9,7 @@ use muster_client::{
 };
 use muster_domain::{
     config::ConfigError,
-    coordination::{Author, MailImageError, MessageBodyError, lock_name_form},
+    coordination::{Author, MailImageError, MessageBodyError, TodoId, lock_name_form},
     value::{
         COMMAND_MAX_CHARS, CommandLineError, DESCRIPTION_MAX_CHARS, DescriptionError, NameProblem,
         ProcessName, ProcessNameError, ProjectName, ProjectRoot, printable, refused_name,
@@ -393,6 +393,16 @@ impl From<WorkingDirError> for CliError {
 }
 
 impl CliError {
+    /// The refusal to touch the todo `id`, which `owner` holds for another
+    /// `expires_in`.
+    pub fn todo_held(id: &TodoId, owner: &Author, expires_in: Duration) -> Self {
+        Self::HeldByOther {
+            what: format!("todo '{id}'"),
+            owner: owner.clone(),
+            expires_in,
+        }
+    }
+
     /// The refusal of `raw` as a process name, cut short and escaped so it
     /// prints as text.
     pub fn invalid_name(raw: &str, error: ProcessNameError) -> Self {

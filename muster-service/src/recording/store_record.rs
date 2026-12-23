@@ -3,7 +3,7 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use muster_domain::{
     occupancy::PendingIdleStop,
-    process::EndedRun,
+    process::{EndedRun, UnreadyRun},
     value::{EditId, ProcessName, ProjectRoot},
 };
 
@@ -23,6 +23,13 @@ pub enum StoreRecord {
         project: ProjectRoot,
         /// The process.
         process: ProcessName,
+    },
+    /// A process's run missed its readiness check.
+    Unready {
+        /// The process's project.
+        project: ProjectRoot,
+        /// The run.
+        run: UnreadyRun,
     },
     /// The agent edits of a project were raised as events.
     EditsRaised {

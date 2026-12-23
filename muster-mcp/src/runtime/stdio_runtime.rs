@@ -6,9 +6,10 @@ use tokio::runtime::Builder;
 
 use super::{mcp_deps::McpDeps, mcp_error::McpError, server::serve_stdio};
 
-/// Serves `deps` over stdio until the client disconnects. A tool call still
-/// running on a blocking thread then is left behind rather than waited out,
-/// so the server never outlives its client by a call's bound.
+/// Serves `deps` over stdio until the client disconnects or a signal ends it.
+/// A tool call still running on a blocking thread then is left behind rather
+/// than waited out, so the server never outlives its client by a call's
+/// bound.
 ///
 /// # Errors
 /// Returns [`McpError`] when the runtime cannot be built or the server fails.

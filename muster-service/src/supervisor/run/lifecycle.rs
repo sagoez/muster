@@ -9,7 +9,7 @@ use muster_application::{ExitDecision, ProcessLifecycle};
 use muster_domain::{
     notification::Notification,
     port::{PortOccupant, ProcessHandle},
-    process::{EndedRun, ExitIntent, ProcessState, StopPolicy},
+    process::{EndedRun, ExitIntent, ProcessState, StopPolicy, UnreadyRun},
     pty::{ExitOutcome, ProcessOutput, PtyError, PtySize, SpawnRequest},
     value::{LocalPort, OutputCursor, PaneId, ProcessName},
 };
@@ -795,6 +795,36 @@ impl Supervisor {
             ),
             None => runs.cleared(self.root(), process.name()),
         }
+    }
+
+    /// Takes `runs`, those an earlier service saw miss their readiness check,
+    /// for the adoption of any still running.
+    pub fn restore_unready(&mut self, runs: Vec<UnreadyRun>) {
+        self.unready_runs.extend(
+            runs.into_iter()
+                .map(|run| (run.process().clone(), run.child_pid())),
+        );
+    }
+
+    /// Records that `pane`'s live run missed its readiness check, so this
+    /// service and a later one that adopt it still show it timed out.
+    pub(crate) fn store_unready(&mut self, pane: PaneId) {
+        let child = self
+            .panes
+            .get(&pane)
+            .and_then(|target| target.handle().as_ref())
+            .and_then(|handle| handle.process_id());
+        let (Some(child_pid), Some(process)) = (child, self.workspace.process(pane)) else {
+            return;
+        };
+        let run = UnreadyRun::builder()
+            .process(process.name().clone())
+            .child_pid(child_pid)
+            .build();
+        if let Some(runs) = &self.runs {
+            runs.unready(self.root(), run.clone());
+        }
+        self.restore_unready(vec![run]);
     }
 
     /// Shows each of `runs`, how a process's last run ended as an earlier

@@ -197,8 +197,8 @@ impl CliPorts for LocalPorts {
     }
 
     /// Serves muster to an agent over MCP on stdio, on this user's database and
-    /// service, until the agent disconnects; a herdr call still in flight then
-    /// is killed with everything it started.
+    /// service, until the agent disconnects or a signal ends it; a herdr
+    /// call still in flight then is killed with everything it started.
     ///
     /// # Errors
     /// Returns a [`MusterError`] when the database cannot be opened or the

@@ -15,7 +15,7 @@ use muster_domain::{
         PendingIdleStops, RaisedEdits, RunHistory, SettingsReader, SettingsStore, StackEditLog,
         StackReader, StackStore,
     },
-    process::EndedRun,
+    process::{EndedRun, UnreadyRun},
     project::Project,
     settings::Settings,
     value::{EditId, IdleStop, ProcessName, ProjectName, ProjectRoot, StackRevision},
@@ -35,6 +35,9 @@ pub(super) struct MemoryStore {
     edits: Arc<Mutex<Vec<(ProjectRoot, RecordedEdit)>>>,
     /// How each process last ended on its own, by project and process.
     runs: Arc<Mutex<HashMap<(ProjectRoot, ProcessName), EndedRun>>>,
+    /// The run of each process that missed its readiness check, by project
+    /// and process.
+    unready: Arc<Mutex<HashMap<(ProjectRoot, ProcessName), UnreadyRun>>>,
     /// The newest agent edit of each project a service raised.
     raised: Arc<Mutex<HashMap<ProjectRoot, EditId>>>,
     /// Each project's own idle stop, when it sets one.
@@ -52,6 +55,7 @@ impl MemoryStore {
             settings: Arc::new(Mutex::new(test_settings())),
             edits: Arc::default(),
             runs: Arc::default(),
+            unready: Arc::default(),
             raised: Arc::default(),
             idle_stops: Arc::default(),
             pending_idle: Arc::default(),
@@ -281,6 +285,10 @@ impl RunHistory for MemoryStore {
             .lock()
             .unwrap()
             .insert((root.clone(), run.process().clone()), run.clone());
+        self.unready
+            .lock()
+            .unwrap()
+            .remove(&(root.clone(), run.process().clone()));
         Ok(())
     }
 
@@ -289,6 +297,29 @@ impl RunHistory for MemoryStore {
             .lock()
             .unwrap()
             .remove(&(root.clone(), process.clone()));
+        self.unready
+            .lock()
+            .unwrap()
+            .remove(&(root.clone(), process.clone()));
+        Ok(())
+    }
+
+    fn unready_runs(&self, root: &ProjectRoot) -> Result<Vec<UnreadyRun>, ConfigError> {
+        Ok(self
+            .unready
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((project, _), _)| project == root)
+            .map(|(_, run)| run.clone())
+            .collect())
+    }
+
+    fn record_unready(&self, root: &ProjectRoot, run: &UnreadyRun) -> Result<(), ConfigError> {
+        self.unready
+            .lock()
+            .unwrap()
+            .insert((root.clone(), run.process().clone()), run.clone());
         Ok(())
     }
 }

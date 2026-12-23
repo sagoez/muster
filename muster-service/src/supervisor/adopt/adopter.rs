@@ -854,7 +854,7 @@ impl Supervisor {
         let backlog = self.install_pane(pane, handle);
         if carried.is_none() {
             self.restarts.take_history(pane, record.history());
-            self.adopt_run(pane);
+            self.adopt_run(pane, record.child_pid());
         }
         self.arm_probes(pane);
         if let Some(carried) = carried {
@@ -958,7 +958,7 @@ mod tests {
         port::ProcessRunner,
         process::{
             LogPattern, PatternKind, PatternText, ProcessState, Readiness, ReadyCheck, ReadyProbe,
-            RestartPolicy, StopPolicy, StopSignal,
+            RestartPolicy, StopPolicy, StopSignal, UnreadyRun,
         },
         pty::{ExitCause, ExitOutcome, ProcessOutput},
         value::{CommandLine, PositiveDuration, ProcessName, ProjectRoot, StartToken, StopGrace},
@@ -1124,9 +1124,10 @@ mod tests {
         assert_eq!(asked, vec![vec![pattern.clone()]]);
     }
 
-    /// A harness whose `p` was adopted by a service started long after its
-    /// log check for `compiled` timed out, its log holding `logged` lines.
-    fn harness_after_timeout(logged: Vec<LoggedLine>) -> Harness {
+    /// The readiness of `p`, adopted long after its log check's timeout when
+    /// the child `missed` is recorded as having missed it, and the notices
+    /// raised.
+    fn readiness_after_missing(missed: Pid) -> (Readiness, Vec<String>) {
         let check = ReadyCheck::builder()
             .probe(ReadyProbe::from_stored("log", "compiled").unwrap())
             .timeout(PositiveDuration::try_new(RESPAWN_WAIT).unwrap())
@@ -1137,56 +1138,30 @@ mod tests {
             Box::new(
                 ReplayAskAdopter::builder()
                     .asked(Arc::default())
-                    .logged(logged)
-                    .detach(true)
                     .started_at(Some(SystemTime::now() - EARLIER))
                     .build(),
             ),
         );
+        harness.supervisor_mut().restore_unready(vec![
+            UnreadyRun::builder().process(p()).child_pid(missed).build(),
+        ]);
         harness.supervisor_mut().adopt(record("p"));
-        let (pane, generation, record, result) = adopted(&harness);
-        harness
-            .supervisor_mut()
-            .handle_adopted(pane, generation, &record, result);
+        let ready = *harness.supervisor_mut().snapshot().processes()[0].ready();
+        (ready, harness.notice_messages())
+    }
+
+    /// The run recorded as having missed its check is timed out, quietly,
+    /// while another run of the process, whose record is of an earlier child,
+    /// counts as ready.
+    #[test]
+    fn only_the_run_that_missed_its_check_is_adopted_timed_out() {
+        let earlier_child = Pid::try_new(fake_launcher_pid().into_inner() + 1).unwrap();
+
         assert_eq!(
-            readiness_of(&mut harness),
-            Readiness::Waiting,
-            "nothing is claimed until its log is scanned"
+            readiness_after_missing(fake_launcher_pid()),
+            (Readiness::TimedOut, Vec::new())
         );
-        let (landed, read, result) = harness.landed_log_read();
-        harness
-            .supervisor_mut()
-            .handle_log_read(landed, read, result);
-        harness
-    }
-
-    /// The readiness the one process of `harness` shows.
-    fn readiness_of(harness: &mut Harness) -> Readiness {
-        *harness.supervisor_mut().snapshot().processes()[0].ready()
-    }
-
-    /// A run that never printed its ready line stays timed out for the next
-    /// service, which does not repeat the warning.
-    #[test]
-    fn an_adopted_run_whose_log_holds_no_ready_line_stays_timed_out() {
-        let mut harness = harness_after_timeout(vec![logged_line(0, "booting")]);
-
-        assert_eq!(readiness_of(&mut harness), Readiness::TimedOut);
-        assert!(harness.notice_messages().is_empty());
-    }
-
-    /// A run that printed its ready line is ready for the next service, and
-    /// so is one whose log rotated past its start, where the line may have
-    /// been.
-    #[test]
-    fn an_adopted_run_is_ready_when_its_log_holds_or_may_have_held_the_line() {
-        let printed = vec![logged_line(0, "booting"), logged_line(8, "compiled")];
-        let rotated = vec![logged_line(1000, "serving")];
-
-        for logged in [printed, rotated] {
-            let mut harness = harness_after_timeout(logged);
-            assert_eq!(readiness_of(&mut harness), Readiness::Ready);
-        }
+        assert_eq!(readiness_after_missing(earlier_child).0, Readiness::Ready);
     }
 
     /// A line the log of an adopted `p` holds at `at`.

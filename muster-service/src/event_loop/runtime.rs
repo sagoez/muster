@@ -1598,6 +1598,7 @@ impl ServiceRuntime {
             None => return Err(unknown_project(project)),
         };
         let ended = self.runs.ended_runs(project).map_err(store_refusal)?;
+        let unready = self.runs.unready_runs(project).map_err(store_refusal)?;
         self.raise_edits(project)?;
         let shared = SharedHolders::new(Arc::clone(&self.holders));
         let deps = SupervisorDeps::builder()
@@ -1614,6 +1615,7 @@ impl ServiceRuntime {
         let mut supervisor =
             Supervisor::new(stack.project().clone(), &stack, deps).with_adopter(Box::new(shared));
         supervisor.restore_ends(&ended);
+        supervisor.restore_unready(unready);
         supervisor.set_shells(occupants(&self.occupancy, project));
         for record in held {
             supervisor.adopt(record.clone());
@@ -1983,6 +1985,9 @@ mod tests {
     /// Longest the loop may take to answer a request while a holder read,
     /// launch or adoption is stalled, far below the holder timeouts.
     const PROMPT_ANSWER: Duration = Duration::from_secs(2);
+    /// A readiness timeout a test waits out, long enough for a child that
+    /// prints its ready line at once to pass.
+    const SHORT_READY_TIMEOUT: Duration = Duration::from_secs(2);
     /// How long a gated holder waits after the service is told to stop,
     /// well inside the holder ready timeout.
     const GATE_DELAY: Duration = Duration::from_millis(300);
@@ -3120,6 +3125,49 @@ mod tests {
         wait_until("the adopted run to be ready", || {
             *process(&adopting.status(&project), "api").ready() == Readiness::Ready
         });
+        adopting.stop();
+    }
+
+    /// A run that missed its readiness check still shows it timed out to the
+    /// next service, which does not warn again, while one that passed is
+    /// ready there although its log no longer shows the ready line.
+    #[test]
+    fn a_missed_readiness_check_stays_missed_for_the_next_service() {
+        let fixture = Fixture::new();
+        let check = ReadyCheck::builder()
+            .probe(ReadyProbe::from_stored("log", "READY").unwrap())
+            .timeout(PositiveDuration::try_new(SHORT_READY_TIMEOUT).unwrap())
+            .build();
+        let silent = sleeper("silent", false).with_ready(Some(check.clone()));
+        let redrawn = sleeper("redrawn", false)
+            .with_command(
+                CommandLine::try_new(
+                    "printf READY; sleep 0.5; printf '\\r\\033[Kserving\\n'; sleep 600",
+                )
+                .unwrap(),
+            )
+            .with_ready(Some(check));
+        let project = fixture.project_in("shop", vec![silent, redrawn]);
+        let service = fixture.start(Arc::new(fixture.runner()));
+        service.control(&project, "redrawn", ProcessAction::Start);
+        service.control(&project, "silent", ProcessAction::Start);
+        wait_until("the check to time out", || {
+            *process(&service.status(&project), "silent").ready() == Readiness::TimedOut
+        });
+        assert_eq!(
+            *process(&service.status(&project), "redrawn").ready(),
+            Readiness::Ready
+        );
+        service.stop();
+
+        let adopting = fixture.start(Arc::new(fixture.runner()));
+        for name in ["silent", "redrawn"] {
+            adopting.wait_for(&project, name, ProcessState::Running);
+        }
+
+        let status = adopting.status(&project);
+        assert_eq!(*process(&status, "silent").ready(), Readiness::TimedOut);
+        assert_eq!(*process(&status, "redrawn").ready(), Readiness::Ready);
         adopting.stop();
     }
 

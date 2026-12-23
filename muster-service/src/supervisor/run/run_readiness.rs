@@ -1,15 +1,15 @@
 use std::time::Instant;
 
-use getset::{CopyGetters, Getters, MutGetters};
+use getset::{CopyGetters, Getters};
 use muster_domain::process::{Readiness, ReadyCheck, ReadyProbe};
 use muster_protocol::holder::LineMatcher;
 use typed_builder::TypedBuilder;
 
-use crate::{ProbeTarget, supervisor::run::readiness_scan::ReadinessScan};
+use crate::ProbeTarget;
 
 /// The readiness of one pane's current run: its check, how far it got, and
 /// what is tested to pass it. Private to the supervisor, which owns it.
-#[derive(Getters, CopyGetters, MutGetters, TypedBuilder)]
+#[derive(Getters, CopyGetters, TypedBuilder)]
 pub(crate) struct RunReadiness {
     /// How far the run got.
     #[getset(get_copy = "pub(crate)")]
@@ -26,11 +26,6 @@ pub(crate) struct RunReadiness {
     /// The compiled pattern of a log check.
     #[getset(get = "pub(crate)")]
     matcher: Option<LineMatcher>,
-    /// The scan of the log that settles it instead, for a log check whose
-    /// timeout passed before the run was adopted.
-    #[builder(default)]
-    #[getset(get = "pub(crate)", get_mut = "pub(crate)")]
-    scan: Option<ReadinessScan>,
 }
 
 impl RunReadiness {
@@ -47,10 +42,9 @@ impl RunReadiness {
     }
 
     /// Moves the check to `state`, which ends it, so its log pattern is no
-    /// longer matched nor scanned for.
+    /// longer matched.
     pub(crate) fn settle(&mut self, state: Readiness) {
         self.state = state;
         self.matcher = None;
-        self.scan = None;
     }
 }

@@ -203,10 +203,10 @@ What each part does:
   ports (`StackReader`, `SettingsReader`, `StackEditLog`); writers tell it
   what changed. What it writes, through `RunHistory`, `RaisedEdits` and
   `PendingIdleStops` from a thread of its own, is how each process last
-  ended, which agent edits it raised and when each project's last shell
-  left; through `Mailbox` and `MailWaker`, the `WakeRetrier` thread reads
-  whether mail still waits, tries the wake of an agent that was mid-turn
-  again and logs the retry that ends the wait (`wake_log`, newest 500), and
+  ended, which run missed its readiness check, which agent edits it raised
+  and when each project's last shell left; through `Mailbox` and
+  `MailWaker`, the `WakeRetrier` thread reads whether mail still waits,
+  tries the wake of an agent that was mid-turn again and logs the retry that ends the wait (`wake_log`, newest 500), and
   on start resumes the retries that log shows unfinished; through
   `DeliveryQueue`, `Trackers` and `TokenSource`, the `LedgerSender` thread
   posts what waits in `ledger_deliveries` as comments on the issues todos are

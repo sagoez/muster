@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::SystemTime};
 
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use muster_domain::{
     config::ConfigError,
     coordination::{
@@ -226,9 +226,7 @@ impl SendRun {
         if link.found().as_ref() != Some(issue.found()) {
             queue.keep_issue(delivery, issue.found())?;
         }
-        if queue.was_sent(delivery, id)?
-            || (*delivery.tries() > 0 && tracker.has_comment(token, delivery.comment())?)
-        {
+        if queue.was_sent(delivery, id)? || self.has_arrived(delivery, id, token)? {
             return Ok(id.clone());
         }
         if issue.team() != delivery.connection().team() {
@@ -246,6 +244,29 @@ impl SendRun {
                 .build(),
         )?;
         Ok(id.clone())
+    }
+
+    /// Whether an earlier try of `delivery`'s entry is on `issue` though its
+    /// answer was lost, be it under this comment id or that of another key.
+    ///
+    /// # Errors
+    /// Returns [`Unsent`] when the store or the tracker cannot say.
+    fn has_arrived(
+        &self,
+        delivery: &DueDelivery,
+        issue: &TrackerIssueId,
+        token: &TrackerToken,
+    ) -> Result<bool, Unsent> {
+        let mut tried = self.deps.queue.doubted_comments(delivery)?;
+        if *delivery.tries() > 0 {
+            tried.push(delivery.comment().clone());
+        }
+        for comment in &tried {
+            if self.deps.tracker.has_comment(token, issue, comment)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The token `delivery` goes out with, printed by its connection's
@@ -276,8 +297,9 @@ impl SendRun {
     }
 
     /// Pauses the project of `delivery`, whose connection failed for
-    /// `reason`, and tells the user, once. A command the ending service
-    /// killed says nothing of the connection, so that pauses nothing, and a
+    /// `reason`, and tells the user, once. A logout ends the command and the
+    /// service together, and a command cut short says nothing of the
+    /// connection, so it waits a moment for the end and then pauses nothing. A
     /// pause that cannot be written holds the project instead, so its command
     /// does not run at every look.
     ///
@@ -289,7 +311,8 @@ impl SendRun {
         reason: PauseReason,
         now: EpochSeconds,
     ) -> Result<Next, ConfigError> {
-        if self.has_ended() {
+        let ending = self.ended.recv_timeout(self.schedule.exit_grace());
+        if ending == Err(RecvTimeoutError::Disconnected) {
             return Ok(Next::Leave);
         }
         let root = delivery.entry().project();
@@ -615,6 +638,22 @@ mod tests {
         assert_eq!(fixture.queue.outcomes(), [
             DeliveryOutcome::Sent(issue_id())
         ]);
+    }
+
+    /// A comment whose answer was lost is found on its issue after the todo was
+    /// linked to it under another key.
+    #[test]
+    fn a_lost_answer_under_an_old_key_is_not_sent_again() {
+        let mut fixture = Fixture::new(&[("ENG-1", "one")], &["t"]);
+        fixture.tracker.lose_answer();
+        fixture.look();
+        fixture.queue.relink("OPS-7");
+        fixture.look();
+        assert_eq!(fixture.tracker.comments(), ["one"]);
+        assert_eq!(
+            fixture.queue.outcomes().last(),
+            Some(&DeliveryOutcome::Sent(issue_id()))
+        );
     }
 
     /// Projects take turns, so no backlog holds up another project.

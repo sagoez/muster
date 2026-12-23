@@ -1,7 +1,8 @@
 use crate::{
     config::ConfigError,
     coordination::{
-        DeliveryOutcome, DueDelivery, FoundIssue, PauseReason, TrackerConnection, TrackerIssueId,
+        CommentId, DeliveryOutcome, DueDelivery, FoundIssue, PauseReason, TrackerConnection,
+        TrackerIssueId,
     },
     value::{EpochSeconds, ProjectRoot},
 };
@@ -18,11 +19,13 @@ pub trait DeliveryQueue: Send + Sync {
 
     /// The oldest entry of the project at `root` due at `now`, none of an
     /// issue an older entry still waits for, with the connection as it is
-    /// now; none while the project is paused or connected to nothing.
+    /// now; none while the project is paused or connected to nothing. An entry
+    /// that does not read is refused with why and passed over, so it holds
+    /// nothing back.
     ///
     /// # Errors
-    /// Returns a [`ConfigError`] if the project is not registered, or the
-    /// store cannot be read or parsed.
+    /// Returns a [`ConfigError`] if the project is not registered, its
+    /// connection does not parse, or the store cannot be used.
     fn due_delivery(
         &self,
         root: &ProjectRoot,
@@ -50,6 +53,13 @@ pub trait DeliveryQueue: Send + Sync {
     /// Returns a [`ConfigError`] if the store cannot be read.
     fn was_sent(&self, delivery: &DueDelivery, issue: &TrackerIssueId)
     -> Result<bool, ConfigError>;
+
+    /// The comments `delivery`'s entry was tried as under other keys, which may
+    /// have arrived though no answer said so.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read or parsed.
+    fn doubted_comments(&self, delivery: &DueDelivery) -> Result<Vec<CommentId>, ConfigError>;
 
     /// Records how the try of `delivery` ended.
     ///

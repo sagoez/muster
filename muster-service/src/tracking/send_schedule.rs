@@ -15,6 +15,9 @@ const MAX_RETRY: Duration = Duration::from_secs(60 * 60);
 /// not say.
 const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(60);
 
+/// How long a pause waits to see whether the service is ending.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
 /// How sending paces itself.
 #[derive(Clone, Copy, Debug, CopyGetters, TypedBuilder)]
 #[getset(get_copy = "pub")]
@@ -27,6 +30,8 @@ pub struct SendSchedule {
     max_retry: Duration,
     /// How long a rate limit holds when the tracker does not say.
     rate_limit_pause: Duration,
+    /// How long a pause waits to see whether the service is ending.
+    exit_grace: Duration,
 }
 
 impl SendSchedule {
@@ -37,6 +42,7 @@ impl SendSchedule {
             .first_retry(FIRST_RETRY)
             .max_retry(MAX_RETRY)
             .rate_limit_pause(RATE_LIMIT_PAUSE)
+            .exit_grace(EXIT_GRACE)
             .build()
     }
 

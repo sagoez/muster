@@ -23,7 +23,7 @@ CREATE TABLE issue_links (
 );
 
 -- One row per ledger entry and issue it is sent to. A row that was sent, or
--- tried and may have arrived, outlives its link, so linking the todo to the
+-- tried and may have arrived, refused since or not, outlives its link, so linking the todo to the
 -- same issue again never sends it twice; it goes with its entry. The comment
 -- id is made before the first try, so a send whose answer was lost is looked
 -- up rather than repeated. issue_id is the tracker's own id of the issue it

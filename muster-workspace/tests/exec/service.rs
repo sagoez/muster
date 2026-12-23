@@ -899,3 +899,23 @@ fn a_waiting_token_command_ends_with_the_service() {
     let tracker = scratch.store().tracker(&project).unwrap().unwrap();
     assert_eq!(*tracker.paused(), None);
 }
+
+/// A logout ends the token command and the service together, the command
+/// first, and that does not pause the project either.
+#[test]
+fn a_token_command_ended_by_a_logout_pauses_nothing() {
+    let scratch = Scratch::new();
+    let project = scratch.api_project();
+    scratch.await_token(&project);
+    let mut service = scratch.start_service();
+    wait_until("the token command to run", || scratch.token_pid().is_some());
+
+    signal(scratch.token_pid().unwrap(), Signal::TERM);
+    signal(service.id(), Signal::TERM);
+
+    wait_until("the service to exit", || {
+        service.try_wait().unwrap().is_some()
+    });
+    let tracker = scratch.store().tracker(&project).unwrap().unwrap();
+    assert_eq!(*tracker.paused(), None);
+}

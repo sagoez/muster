@@ -26,7 +26,4 @@ pub(super) enum LinearErrorType {
     /// The request does not do for a reason meant for people.
     #[strum(serialize = "user error")]
     UserError,
-    /// The query itself does not do.
-    #[strum(serialize = "graphql error")]
-    GraphQl,
 }

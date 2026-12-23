@@ -143,7 +143,12 @@ impl IssueTracker for FakeTracker {
         Ok(())
     }
 
-    fn has_comment(&self, token: &TrackerToken, id: &CommentId) -> Result<bool, TrackerFailure> {
+    fn has_comment(
+        &self,
+        token: &TrackerToken,
+        _issue: &TrackerIssueId,
+        id: &CommentId,
+    ) -> Result<bool, TrackerFailure> {
         let mut state = self.0.locked();
         state.admit(token)?;
         Ok(state.comments.iter().any(|(held, _)| held == id))

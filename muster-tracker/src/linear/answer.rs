@@ -109,11 +109,9 @@ impl RawAnswer {
                 | LinearErrorType::FeatureNotAccessible
                 | LinearErrorType::UsageLimitExceeded,
             ) => TrackerFailure::NotAllowed(error.words()),
-            Some(
-                LinearErrorType::InvalidInput
-                | LinearErrorType::UserError
-                | LinearErrorType::GraphQl,
-            ) => TrackerFailure::Refused(error.words()),
+            Some(LinearErrorType::InvalidInput | LinearErrorType::UserError) => {
+                TrackerFailure::Refused(error.words())
+            },
             None => TrackerFailure::Unanswered(error.words()),
         }
     }
@@ -219,9 +217,12 @@ mod tests {
                 "{kind}"
             );
         }
-        assert_eq!(
-            failure(200, r#"{"errors":[{"message":"no"}]}"#),
-            TrackerFailure::Unanswered("no".into())
-        );
+        // A query Linear no longer takes is muster's fault, not the entry's.
+        for body in [
+            r#"{"errors":[{"message":"no"}]}"#,
+            r#"{"errors":[{"message":"no","extensions":{"type":"graphql error"}}]}"#,
+        ] {
+            assert_eq!(failure(200, body), TrackerFailure::Unanswered("no".into()));
+        }
     }
 }

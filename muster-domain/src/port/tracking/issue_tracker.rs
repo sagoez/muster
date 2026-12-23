@@ -1,5 +1,6 @@
 use crate::coordination::{
-    CommentId, IssueReference, NewComment, TrackedIssue, TrackerFailure, TrackerToken,
+    CommentId, IssueReference, NewComment, TrackedIssue, TrackerFailure, TrackerIssueId,
+    TrackerToken,
 };
 
 /// Driven port: an issue tracker, asked with the token of the project whose
@@ -22,9 +23,14 @@ pub trait IssueTracker: Send + Sync {
     /// the comment may still have been added.
     fn comment(&self, token: &TrackerToken, comment: &NewComment) -> Result<(), TrackerFailure>;
 
-    /// Whether the comment `id` was added by an earlier try.
+    /// Whether an earlier try added the comment `id` to `issue`.
     ///
     /// # Errors
     /// Returns a [`TrackerFailure`] when the tracker cannot say.
-    fn has_comment(&self, token: &TrackerToken, id: &CommentId) -> Result<bool, TrackerFailure>;
+    fn has_comment(
+        &self,
+        token: &TrackerToken,
+        issue: &TrackerIssueId,
+        id: &CommentId,
+    ) -> Result<bool, TrackerFailure>;
 }

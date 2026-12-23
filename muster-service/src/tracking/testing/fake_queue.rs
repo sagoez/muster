@@ -33,6 +33,8 @@ struct FakeProject {
     fails_to_pause: bool,
     /// Whether every entry was sent under an earlier key of its issue.
     was_sent: bool,
+    /// The comments every entry may have arrived as under another key.
+    doubted: Vec<CommentId>,
 }
 
 impl FakeProject {
@@ -47,6 +49,7 @@ impl FakeProject {
             paused: false,
             fails_to_pause: false,
             was_sent: false,
+            doubted: Vec::new(),
         };
         for (issue, text) in entries {
             project.queue(issue, text);
@@ -153,6 +156,15 @@ impl FakeQueue {
     pub(in crate::tracking) fn remember_sent(&self) {
         self.0.locked()[0].was_sent = true;
     }
+
+    /// Links the first project's one entry to `issue` afresh, under a new
+    /// comment id, after a try whose answer was lost.
+    pub(in crate::tracking) fn relink(&self, issue: &str) {
+        let project = &mut self.0.locked()[0];
+        let (tried, _) = project.waiting.remove(0);
+        project.doubted.push(tried.comment().clone());
+        project.queue(issue, tried.entry().detail().as_ref());
+    }
 }
 
 impl DeliveryQueue for FakeQueue {
@@ -215,6 +227,10 @@ impl DeliveryQueue for FakeQueue {
         _issue: &TrackerIssueId,
     ) -> Result<bool, ConfigError> {
         Ok(self.0.locked()[0].was_sent)
+    }
+
+    fn doubted_comments(&self, _delivery: &DueDelivery) -> Result<Vec<CommentId>, ConfigError> {
+        Ok(self.0.locked()[0].doubted.clone())
     }
 
     fn settle(&self, delivery: &DueDelivery, outcome: &DeliveryOutcome) -> Result<(), ConfigError> {

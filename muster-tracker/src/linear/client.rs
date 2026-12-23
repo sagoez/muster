@@ -29,8 +29,8 @@ const ISSUE_ADDRESS: &str = "https://linear.app/";
 /// Asks for an issue by its key or id.
 const ISSUE_QUERY: &str = "\
 query Issue($id: String!) { issue(id: $id) { id url team { key } } }";
-/// Asks whether a comment exists.
-const COMMENT_QUERY: &str = "query Comment($id: String!) { comment(id: $id) { id } }";
+/// Asks which issue a comment is on.
+const COMMENT_QUERY: &str = "query Comment($id: String!) { comment(id: $id) { id issueId } }";
 /// Adds a comment.
 const COMMENT_MUTATION: &str = "\
 mutation Comment($input: CommentCreateInput!) { commentCreate(input: $input) { success } }";
@@ -84,9 +84,12 @@ struct CommentData {
 
 /// A comment as Linear describes it.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CommentAnswer {
     /// Its id.
     id: String,
+    /// The id of the issue it is on, none when it is on something else.
+    issue_id: Option<String>,
 }
 
 /// An answered [`COMMENT_MUTATION`].
@@ -254,11 +257,16 @@ impl IssueTracker for Linear {
 
     /// Linear answers an id no comment has with an error, so a refusal means
     /// there is none.
-    fn has_comment(&self, token: &TrackerToken, id: &CommentId) -> Result<bool, TrackerFailure> {
+    fn has_comment(
+        &self,
+        token: &TrackerToken,
+        issue: &TrackerIssueId,
+        id: &CommentId,
+    ) -> Result<bool, TrackerFailure> {
         match self.ask::<CommentData>(token, COMMENT_QUERY, &json!({ "id": id.as_ref() })) {
-            Ok(found) => Ok(found
-                .comment
-                .is_some_and(|comment| comment.id == id.as_ref())),
+            Ok(found) => Ok(found.comment.is_some_and(|comment| {
+                comment.id == id.as_ref() && comment.issue_id.as_deref() == Some(issue.as_ref())
+            })),
             Err(TrackerFailure::Refused(_)) => Ok(false),
             Err(failure) => Err(failure),
         }
@@ -287,11 +295,16 @@ mod tests {
         IssueKey::try_new("ENG-1").unwrap()
     }
 
+    /// The issue comments are looked for on.
+    fn issue() -> TrackerIssueId {
+        TrackerIssueId::try_new("issue-uuid").unwrap()
+    }
+
     /// A comment carrying a decision that says `text`.
     fn comment(text: &str) -> NewComment {
         NewComment::builder()
             .id(CommentId::generate().unwrap())
-            .issue_id(TrackerIssueId::try_new("issue-uuid").unwrap())
+            .issue_id(issue())
             .entry(decision(
                 &ProjectRoot::try_new(PathBuf::from("/shop")).unwrap(),
                 text,
@@ -363,6 +376,25 @@ mod tests {
         );
     }
 
+    /// A comment counts only on the issue it is asked for on.
+    #[test]
+    fn a_comment_is_found_only_on_its_issue() {
+        let id = CommentId::generate().unwrap();
+        for (held_by, found) in [
+            (json!("issue-uuid"), true),
+            (json!("other"), false),
+            (json!(null), false),
+        ] {
+            let answer =
+                json!({ "data": { "comment": { "id": id.as_ref(), "issueId": held_by } } });
+            let fake = FakeLinear::answering(200, &answer.to_string());
+            assert_eq!(
+                Linear::at(fake.endpoint()).has_comment(&token(), &issue(), &id),
+                Ok(found)
+            );
+        }
+    }
+
     /// An id no comment has is not found, while a failure says nothing.
     #[test]
     fn a_comment_is_missing_only_when_linear_says_so() {
@@ -372,7 +404,7 @@ mod tests {
             r#"{"errors":[{"message":"Entity not found","extensions":{"type":"invalid input"}}]}"#,
         );
         assert_eq!(
-            Linear::at(missing.endpoint()).has_comment(&token(), &id),
+            Linear::at(missing.endpoint()).has_comment(&token(), &issue(), &id),
             Ok(false)
         );
         let forbidden = r#"{"errors":[{"message":"no","extensions":{"type":"forbidden"}}]}"#;
@@ -380,7 +412,7 @@ mod tests {
             let fake = FakeLinear::answering(status, body);
             assert!(
                 Linear::at(fake.endpoint())
-                    .has_comment(&token(), &id)
+                    .has_comment(&token(), &issue(), &id)
                     .is_err(),
                 "{status} {body}"
             );

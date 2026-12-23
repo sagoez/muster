@@ -1,5 +1,6 @@
 use getset::Getters;
 use muster_domain::coordination::WakeRecord;
+use muster_protocol::wire::WireForm;
 use serde::Serialize;
 use typed_builder::TypedBuilder;
 
@@ -7,8 +8,8 @@ use typed_builder::TypedBuilder;
 #[derive(Debug, Serialize, Getters, TypedBuilder)]
 #[getset(get = "pub")]
 pub struct WakeEntry {
-    /// When it was tried, as seconds since the epoch.
-    at: u64,
+    /// When it was tried.
+    at: String,
     /// The agent whose mail it was for.
     recipient: String,
     /// How far it got.
@@ -37,7 +38,7 @@ impl WakeLog {
                     .iter()
                     .map(|wake| {
                         WakeEntry::builder()
-                            .at(wake.at().into_inner())
+                            .at(wake.at().to_wire())
                             .recipient(wake.recipient().to_string())
                             .reach(wake.reach().kind().to_string())
                             .reason(wake.reach().reason().map(|reason| reason.to_string()))

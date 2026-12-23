@@ -9,12 +9,12 @@ use std::{
 use muster_client::{ListedValue, NoteEntry, TodoPage, TodoView};
 use muster_domain::{
     coordination::{
-        Claim, KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS, KvKey, KvKeyError, KvValue,
+        Claim, HeldTodo, KV_KEY_MAX_CHARS, KV_VALUE_MAX_CHARS, KvKey, KvKeyError, KvValue,
         LOCK_NOTE_MAX_CHARS, LOCK_TTL_MAX, LockAttempt, LockName, LockNote, LockTtl,
         NOTE_BODY_MAX_CHARS, NOTE_KEY_MAX_CHARS, NewTodoTitle, NewTodoTitleError, NoteBody,
         OWNER_ME, Scratchpad, ScratchpadKey, ScratchpadKeyError, TODO_DEPS_MAX, TODO_ID_MAX_CHARS,
-        TODO_LEASE_MAX, TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeps, TodoId, TodoIdError,
-        TodoLease, TodoStatus, TodoUpdate, claimable, lock_name_form,
+        TODO_LEASE_MAX, TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeletion, TodoDeps, TodoId,
+        TodoIdError, TodoLease, TodoStatus, TodoUpdate, claimable, lock_name_form,
     },
     port::CoordinationStore,
     text::{ListForm, ValueList},
@@ -40,8 +40,8 @@ use crate::{
         },
         todos::{
             claim_view::ClaimView, todo_add_arg::TodoAddArg, todo_claim_arg::TodoClaimArg,
-            todo_deleted_view::TodoDeletedView, todo_id_arg::TodoIdArg, todo_list_arg::TodoListArg,
-            todo_update_arg::TodoUpdateArg,
+            todo_delete_arg::TodoDeleteArg, todo_deleted_view::TodoDeletedView,
+            todo_list_arg::TodoListArg, todo_update_arg::TodoUpdateArg,
         },
     },
     ledger::ledger_form::LedgerForm,
@@ -410,11 +410,9 @@ impl MusterMcp {
                     .clone()
                 {
                     TodoUpdate::Updated(todo) => Ok(todo),
-                    TodoUpdate::HeldBy { owner, expires_in } => Err(ToolError::HeldByOther {
-                        id: id.to_string(),
-                        owner: owner.label().to_string(),
-                        expires_in_s: expires_in.as_secs(),
-                    }),
+                    TodoUpdate::HeldBy { owner, expires_in } => {
+                        Err(ToolError::todo_held(&id, &owner, expires_in))
+                    },
                     TodoUpdate::Missing => Err(unknown_todo(store, project.root(), &id)),
                 }
             })
@@ -424,19 +422,32 @@ impl MusterMcp {
 
     /// Deletes a todo.
     #[tool(
-        description = "Delete a todo. Returns {id, deleted}; deleted is false when there was none."
+        description = "Delete a todo. One another agent holds is refused unless force=true: \
+            message its owner first. Returns {id, deleted}; deleted is false when there was none."
     )]
-    pub(super) async fn todo_delete(&self, Parameters(arg): Parameters<TodoIdArg>) -> ToolResult {
+    pub(super) async fn todo_delete(
+        &self,
+        Parameters(arg): Parameters<TodoDeleteArg>,
+    ) -> ToolResult {
         let id = ArgField::Id.todo_id(arg.id())?;
+        let held = HeldTodo::from_force(arg.force().unwrap_or(false));
         let me = self.identity.author();
         let deleted = {
             let id = id.clone();
             self.blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
-                Ok(*deps
+                match deps
                     .coordination()
-                    .delete_todo(project.root(), &me, &id)?
-                    .outcome())
+                    .delete_todo(project.root(), &me, &id, held)?
+                    .outcome()
+                    .clone()
+                {
+                    TodoDeletion::Deleted => Ok(true),
+                    TodoDeletion::Missing => Ok(false),
+                    TodoDeletion::HeldBy { owner, expires_in } => {
+                        Err(ToolError::todo_held(&id, &owner, expires_in))
+                    },
+                }
             })
             .await?
         };
@@ -454,7 +465,8 @@ impl MusterMcp {
             work that two agents must not do at once. Expires after ttl_s (default \
             <default-ttl-s>, at most <max-ttl-s>); acquiring it again renews it. The lock belongs \
             to this connection: another connection under the same label cannot renew or release \
-            it, and it is released when this connection ends. One connection holds at most \
+            it, and it is released when this connection ends, unless its server is killed \
+            outright: then it lapses by its ttl_s. One connection holds at most \
             <locks-per-session-max> live locks. With wait_s (at most \
             <call-bound-s>), waits for it to free up. <needs-project> Returns {acquired: true, expires_in_s}, or \
             {acquired: false, owner, note, expires_in_s}."
@@ -1102,6 +1114,16 @@ mod tests {
                 "{refused}"
             );
 
+            let kept = refusal(
+                other
+                    .todo_delete(Parameters(TodoDeleteArg::builder().id(id.clone()).build()))
+                    .await,
+            );
+            assert!(
+                kept.contains(AGENT) && kept.contains("force=true"),
+                "{kept}"
+            );
+
             let released = content(
                 fixture
                     .server()
@@ -1115,6 +1137,21 @@ mod tests {
             );
             assert_eq!(released["status"], "pending");
             assert!(released.get(OWNER).is_none());
+
+            content(
+                fixture
+                    .server()
+                    .todo_claim(Parameters(TodoClaimArg::builder().build()))
+                    .await,
+            );
+            let forced = content(
+                other
+                    .todo_delete(Parameters(
+                        TodoDeleteArg::builder().id(id).force(Some(true)).build(),
+                    ))
+                    .await,
+            );
+            assert_eq!(forced[DELETED], true);
 
             let unknown = refusal(
                 other
@@ -1585,7 +1622,7 @@ mod tests {
             let id = first[TODOS][0][ID].as_str().unwrap().to_string();
             content(
                 server
-                    .todo_delete(Parameters(TodoIdArg::builder().id(id).build()))
+                    .todo_delete(Parameters(TodoDeleteArg::builder().id(id).build()))
                     .await,
             );
             let cursor = first[CURSOR].as_str().map(str::to_string);

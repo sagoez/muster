@@ -3,14 +3,14 @@ use std::time::UNIX_EPOCH;
 use muster_domain::{
     config::ConfigError,
     port::RunHistory,
-    process::EndedRun,
+    process::{EndedRun, UnreadyRun},
     pty::{ExitCause, ExitOutcome, SignalName},
-    value::{ProcessName, ProjectRoot},
+    value::{Pid, ProcessName, ProjectRoot},
 };
-use rusqlite::{Row, params};
+use rusqlite::{Connection, Row, params};
 
 use crate::{
-    sql::{Field, FromRow},
+    sql::{Field, FromRow, ReadRows},
     sqlite_store::SqliteStore,
     state::project_rows::ProjectRows,
     store_error::StoreError,
@@ -24,6 +24,9 @@ const EXIT_STATUS: &str = "exit_status";
 const EXIT_SIGNAL: &str = "exit_signal";
 /// The column holding when a run ended, in Unix milliseconds.
 const ENDED_AT_MS: &str = "ended_at_ms";
+/// The column holding the child of a run that has not passed its readiness
+/// check.
+const CHILD_PID: &str = "child_pid";
 /// What a run's end time is called in a refusal.
 const ENDED_AT: &str = "run end time";
 
@@ -53,7 +56,38 @@ impl FromRow for EndedRun {
     }
 }
 
+impl FromRow for UnreadyRun {
+    /// Reads one `unready_runs` row joined to its process's name.
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let name: String = row.get(NAME).map_err(StoreError::sqlite)?;
+        let pid: u32 = row.get(CHILD_PID).map_err(StoreError::sqlite)?;
+        Ok(UnreadyRun::builder()
+            .process(ProcessName::try_new(name).map_err(|error| Field(NAME).refused(&error))?)
+            .child_pid(Pid::try_new(pid).map_err(|error| Field(CHILD_PID).corrupt(error))?)
+            .build())
+    }
+}
+
 impl SqliteStore {
+    /// Forgets that the run of `process` of the project `project_id` had not
+    /// passed its readiness check.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] when the write fails.
+    fn forget_unready(
+        conn: &Connection,
+        project_id: i64,
+        process: &ProcessName,
+    ) -> Result<(), ConfigError> {
+        conn.execute(
+            "DELETE FROM unready_runs WHERE process_id IN \
+             (SELECT id FROM processes WHERE project_id = ?1 AND name_key = ?2)",
+            params![project_id, process.key()],
+        )
+        .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
     /// The status and signal columns `outcome` is stored as.
     fn outcome_columns(outcome: &ExitOutcome) -> (Option<u32>, Option<&str>) {
         match outcome {
@@ -113,7 +147,7 @@ impl RunHistory for SqliteStore {
                 ],
             )
             .map_err(StoreError::sqlite)?;
-            Ok(())
+            Self::forget_unready(conn, project_id, run.process())
         })
     }
 
@@ -126,6 +160,41 @@ impl RunHistory for SqliteStore {
                 "DELETE FROM process_runs WHERE process_id IN \
                  (SELECT id FROM processes WHERE project_id = ?1 AND name_key = ?2)",
                 params![project_id, process.key()],
+            )
+            .map_err(StoreError::sqlite)?;
+            Self::forget_unready(conn, project_id, process)
+        })
+    }
+
+    fn unready_runs(&self, root: &ProjectRoot) -> Result<Vec<UnreadyRun>, ConfigError> {
+        self.read(|conn| {
+            let Some((project_id, _)) = ProjectRows::new(conn).find(root)? else {
+                return Ok(Vec::new());
+            };
+            conn.read_rows(
+                "SELECT processes.name, child_pid \
+                 FROM unready_runs JOIN processes ON processes.id = unready_runs.process_id \
+                 WHERE processes.project_id = ?1 ORDER BY processes.id",
+                params![project_id],
+                UnreadyRun::from_row,
+            )
+        })
+    }
+
+    fn record_unready(&self, root: &ProjectRoot, run: &UnreadyRun) -> Result<(), ConfigError> {
+        self.write(|conn| {
+            let Some((project_id, _)) = ProjectRows::new(conn).find(root)? else {
+                return Ok(());
+            };
+            conn.execute(
+                "INSERT INTO unready_runs (process_id, child_pid) \
+                 SELECT id, ?3 FROM processes WHERE project_id = ?1 AND name_key = ?2 \
+                 ON CONFLICT (process_id) DO UPDATE SET child_pid = excluded.child_pid",
+                params![
+                    project_id,
+                    run.process().key(),
+                    run.child_pid().into_inner()
+                ],
             )
             .map_err(StoreError::sqlite)?;
             Ok(())
@@ -199,5 +268,47 @@ mod tests {
             .collect();
         assert_eq!(left, ["worker", "db"]);
         assert!(*store.ended_runs(&root).unwrap()[0].at() <= SystemTime::now());
+    }
+
+    /// A run that has not passed its readiness check reads back with its
+    /// newest child, until it is cleared, ends or its process is removed.
+    #[test]
+    fn an_unready_run_reads_back_until_the_run_is_over() {
+        let (store, scratch) = fresh_store();
+        let dir = scratch.path().join("shop");
+        fs::create_dir_all(&dir).unwrap();
+        let root = ProjectRoot::try_new(dir).unwrap();
+        let human = Author::human();
+        for process in ["api", "web", "worker", "db"] {
+            store
+                .add_process(&root, &spec(process, "true"), &human)
+                .unwrap();
+            for pid in [40, 41] {
+                store.record_unready(&root, &unready(process, pid)).unwrap();
+            }
+        }
+        assert_eq!(
+            store.unready_runs(&root).unwrap(),
+            ["api", "web", "worker", "db"].map(|process| unready(process, 41))
+        );
+
+        store.clear_end(&root, &name("api")).unwrap();
+        store
+            .record_end(&root, &ended("web", ExitOutcome::Succeeded))
+            .unwrap();
+        store
+            .remove_process(&root, &name("worker"), &human)
+            .unwrap();
+        store.record_unready(&root, &unready("gone", 42)).unwrap();
+
+        assert_eq!(store.unready_runs(&root).unwrap(), [unready("db", 41)]);
+    }
+
+    /// The run of `process` as the child `pid` that has not passed its check.
+    fn unready(process: &str, pid: u32) -> UnreadyRun {
+        UnreadyRun::builder()
+            .process(name(process))
+            .child_pid(Pid::try_new(pid).unwrap())
+            .build()
     }
 }

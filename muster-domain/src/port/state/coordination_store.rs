@@ -1,10 +1,10 @@
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Claim, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock,
+        AgentId, Author, Claim, EntryPage, EntryPosition, HeldTodo, KeyValue, KvKey, KvValue, Lock,
         LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody,
-        NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoDeps,
-        TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
+        NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange,
+        TodoDeletion, TodoDeps, TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
     },
     value::ProjectRoot,
 };
@@ -174,8 +174,9 @@ pub trait CoordinationStore {
         lease: TodoLease,
     ) -> Result<Claim, ConfigError>;
 
-    /// Removes the todo identified by `id` under `project` for `me`.
-    /// Answers whether one was removed, with the notices stored, as
+    /// Removes the todo identified by `id` under `project` for `me`, doing
+    /// with one another agent holds what `held` says. Answers what it came
+    /// to, checked and removed in one transaction, with the notices stored, as
     /// [`Self::update_todo`] stores them, for its waiters and for those of
     /// todos its removal made claimable.
     ///
@@ -186,7 +187,8 @@ pub trait CoordinationStore {
         project: &ProjectRoot,
         me: &Author,
         id: &TodoId,
-    ) -> Result<Written<bool>, ConfigError>;
+        held: HeldTodo,
+    ) -> Result<Written<TodoDeletion>, ConfigError>;
 
     /// Has `agent` wait on, or stop waiting on, the todo `id` under
     /// `project`, as `action` says. Registering runs in one transaction with

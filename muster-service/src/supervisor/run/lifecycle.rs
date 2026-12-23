@@ -9,9 +9,9 @@ use muster_application::{ExitDecision, ProcessLifecycle};
 use muster_domain::{
     notification::Notification,
     port::{PortOccupant, ProcessHandle},
-    process::{EndedRun, ExitIntent, ProcessState, StopPolicy},
+    process::{EndedRun, ExitIntent, ProcessState, Readiness, ReadyProbe, StopPolicy, UnreadyRun},
     pty::{ExitOutcome, ProcessOutput, PtyError, PtySize, SpawnRequest},
-    value::{LocalPort, OutputCursor, PaneId, ProcessName},
+    value::{LocalPort, OutputCursor, PaneId, Pid, ProcessName},
 };
 use muster_os::locked::Locked;
 use muster_protocol::{
@@ -691,6 +691,7 @@ impl Supervisor {
             let release = self.stale_release(pane, generation);
             match (release, result) {
                 (StaleRelease::Detach, Ok(handle)) => {
+                    self.store_unready(pane, handle.process_id());
                     self.release_held_exit(pane);
                     release.release(handle);
                 },
@@ -743,6 +744,7 @@ impl Supervisor {
                     .get(&pane)
                     .and_then(|target| target.handle().as_ref())
                     .and_then(|handle| handle.process_id());
+                self.store_unready(pane, pid);
                 self.record_started(
                     pane,
                     pid.map(|pid| format!("pid {pid}")).unwrap_or_default(),
@@ -794,6 +796,50 @@ impl Supervisor {
                     .build(),
             ),
             None => runs.cleared(self.root(), process.name()),
+        }
+    }
+
+    /// Takes `runs`, those that had not passed their readiness check when an
+    /// earlier service last saw them, for the adoption of any still running.
+    pub fn restore_unready(&mut self, runs: Vec<UnreadyRun>) {
+        self.unready_runs.extend(
+            runs.into_iter()
+                .map(|run| (run.process().clone(), run.child_pid())),
+        );
+    }
+
+    /// Records that `pane`'s run as `child` has not passed its log readiness
+    /// check, when it has one, so whatever adopts the run does not count it
+    /// as ready. A port or HTTP check needs no record, as it is probed again.
+    fn store_unready(&mut self, pane: PaneId, child: Option<Pid>) {
+        let unpassed = self.readiness.get(&pane).is_some_and(|readiness| {
+            matches!(readiness.check().probe(), ReadyProbe::Log(_))
+                && readiness.state() != Readiness::Ready
+        });
+        let (true, Some(child_pid), Some(process)) =
+            (unpassed, child, self.workspace.process(pane))
+        else {
+            return;
+        };
+        let run = UnreadyRun::builder()
+            .process(process.name().clone())
+            .child_pid(child_pid)
+            .build();
+        if let Some(runs) = &self.runs {
+            runs.unready(self.root(), run.clone());
+        }
+        self.restore_unready(vec![run]);
+    }
+
+    /// Forgets that `pane`'s run had not passed its readiness check, now that
+    /// it has.
+    pub(crate) fn forget_unready(&mut self, pane: PaneId) {
+        let recorded = self
+            .workspace
+            .process(pane)
+            .and_then(|process| self.unready_runs.remove(process.name()));
+        if recorded.is_some() {
+            self.store_end(pane, None);
         }
     }
 

@@ -854,7 +854,7 @@ impl Supervisor {
         let backlog = self.install_pane(pane, handle);
         if carried.is_none() {
             self.restarts.take_history(pane, record.history());
-            self.adopt_run(pane);
+            self.adopt_run(pane, record.child_pid());
         }
         self.arm_probes(pane);
         if let Some(carried) = carried {
@@ -957,8 +957,8 @@ mod tests {
     use muster_domain::{
         port::ProcessRunner,
         process::{
-            LogPattern, PatternKind, PatternText, ProcessState, ReadyCheck, ReadyProbe,
-            RestartPolicy, StopPolicy, StopSignal,
+            LogPattern, PatternKind, PatternText, ProcessState, Readiness, ReadyCheck, ReadyProbe,
+            RestartPolicy, StopPolicy, StopSignal, UnreadyRun,
         },
         pty::{ExitCause, ExitOutcome, ProcessOutput},
         value::{CommandLine, PositiveDuration, ProcessName, ProjectRoot, StartToken, StopGrace},
@@ -1081,6 +1081,11 @@ mod tests {
         pid
     }
 
+    /// The run of `p` as the child `pid`, its readiness check not passed.
+    fn unready_p(pid: Pid) -> UnreadyRun {
+        UnreadyRun::builder().process(p()).child_pid(pid).build()
+    }
+
     /// The patterns each replay of an adoption of `p`, defined as `spec`,
     /// asked its handle for, and the harness.
     fn replay_asked(spec: ProcessSpec) -> (Harness, Vec<Vec<LogPattern>>) {
@@ -1089,6 +1094,9 @@ mod tests {
             Harness::over(Box::new(FakeRunner), &[spec]),
             Box::new(ReplayAskAdopter::builder().asked(asked.clone()).build()),
         );
+        harness
+            .supervisor_mut()
+            .restore_unready(vec![unready_p(fake_launcher_pid())]);
         harness.supervisor_mut().adopt(record("p"));
         let asked = asked.lock().unwrap().clone();
         (harness, asked)
@@ -1122,6 +1130,44 @@ mod tests {
             panic!("a log check");
         };
         assert_eq!(asked, vec![vec![pattern.clone()]]);
+    }
+
+    /// The readiness of `p`, adopted long after its log check's timeout when
+    /// the child `unready` is recorded as not having passed it.
+    fn readiness_recorded_unready(unready: Pid) -> Readiness {
+        let check = ReadyCheck::builder()
+            .probe(ReadyProbe::from_stored("log", "compiled").unwrap())
+            .timeout(PositiveDuration::try_new(RESPAWN_WAIT).unwrap())
+            .build();
+        let checked = spec("p", "true", RestartPolicy::Never).with_ready(Some(check));
+        let mut harness = with_adopter(
+            Harness::over(Box::new(FakeRunner), &[checked]),
+            Box::new(
+                ReplayAskAdopter::builder()
+                    .asked(Arc::default())
+                    .started_at(Some(SystemTime::now() - EARLIER))
+                    .build(),
+            ),
+        );
+        harness
+            .supervisor_mut()
+            .restore_unready(vec![unready_p(unready)]);
+        harness.supervisor_mut().adopt(record("p"));
+        *harness.supervisor_mut().snapshot().processes()[0].ready()
+    }
+
+    /// The run recorded as not ready waits for its check again, while another
+    /// run of the process, whose record is of an earlier child, counts as
+    /// ready.
+    #[test]
+    fn only_the_run_recorded_as_not_ready_is_checked_again() {
+        let earlier_child = Pid::try_new(fake_launcher_pid().into_inner() + 1).unwrap();
+
+        assert_eq!(
+            readiness_recorded_unready(fake_launcher_pid()),
+            Readiness::Waiting
+        );
+        assert_eq!(readiness_recorded_unready(earlier_child), Readiness::Ready);
     }
 
     /// A line the log of an adopted `p` holds at `at`.

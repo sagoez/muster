@@ -3,11 +3,11 @@ use std::str;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Claim, ClaimState, EntryPage, EntryPosition, KeyValue, KvKey, KvValue,
-        Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle,
-        NoteBody, NoteBodyBytes, NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId,
-        Todo, TodoChange, TodoClaim, TodoDeps, TodoId, TodoLease, TodoStatus, TodoTitle,
-        TodoUpdate, TodoWait, WaitAction, Written,
+        AgentId, Author, Claim, ClaimState, EntryPage, EntryPosition, HeldTodo, KeyValue, KvKey,
+        KvValue, Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl,
+        NewTodoTitle, NoteBody, NoteBodyBytes, NoteHeader, NotePreview, Scratchpad, ScratchpadKey,
+        SessionId, Todo, TodoChange, TodoClaim, TodoDeletion, TodoDeps, TodoId, TodoLease,
+        TodoStatus, TodoTitle, TodoUpdate, TodoWait, WaitAction, Written,
     },
     port::CoordinationStore,
     value::{EpochSeconds, ProjectRoot},
@@ -750,25 +750,31 @@ impl CoordinationStore for SqliteStore {
         project: &ProjectRoot,
         me: &Author,
         id: &TodoId,
-    ) -> Result<Written<bool>, ConfigError> {
+        held: HeldTodo,
+    ) -> Result<Written<TodoDeletion>, ConfigError> {
         self.write(|conn| {
             let entries = EntryRows::of(conn, project)?;
             let Some(todo) = entries.find_todo(id)? else {
-                return Ok(Written::quiet(false));
+                return Ok(Written::quiet(TodoDeletion::Missing));
             };
+            let now = epoch_now();
+            let deletion = todo.deletion(me, held, now);
+            if matches!(deletion, TodoDeletion::HeldBy { .. }) {
+                return Ok(Written::quiet(deletion));
+            }
             let waiters = WaiterRows::new(conn, entries.project_id);
-            let scope = NoticeScope {
-                by: me,
-                now: epoch_now(),
-            };
+            let scope = NoticeScope { by: me, now };
             let mut notices =
                 waiters.noticed(|waiters| waiters.notify(scope, &todo, NoticeReason::Deleted));
-            let deleted = entries.delete_one(
+            entries.delete_one(
                 "DELETE FROM todos WHERE project_id = ?1 AND id = ?2",
                 id.as_ref(),
             )?;
             notices.extend(waiters.noticed(|waiters| waiters.notify_waiters(scope)));
-            Ok(Written::builder().outcome(deleted).notices(notices).build())
+            Ok(Written::builder()
+                .outcome(deletion)
+                .notices(notices)
+                .build())
         })
     }
 
@@ -1135,18 +1141,15 @@ mod tests {
         );
         assert_eq!(reread.deps(), &vec![dep]);
 
-        assert!(
-            *store
-                .delete_todo(&root, &author(), created.id())
-                .unwrap()
-                .outcome()
-        );
-        assert!(
-            !*store
-                .delete_todo(&root, &author(), created.id())
-                .unwrap()
-                .outcome()
-        );
+        for expected in [TodoDeletion::Deleted, TodoDeletion::Missing] {
+            assert_eq!(
+                *store
+                    .delete_todo(&root, &author(), created.id(), HeldTodo::Keep)
+                    .unwrap()
+                    .outcome(),
+                expected
+            );
+        }
         assert_eq!(
             store
                 .update_todo(

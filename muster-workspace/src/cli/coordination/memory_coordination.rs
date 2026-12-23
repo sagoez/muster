@@ -3,10 +3,10 @@ use std::cell::RefCell;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Claim, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock,
+        AgentId, Author, Claim, EntryPage, EntryPosition, HeldTodo, KeyValue, KvKey, KvValue, Lock,
         LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody,
-        NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoDeps,
-        TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
+        NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange,
+        TodoDeletion, TodoDeps, TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
     },
     port::CoordinationStore,
     value::{EpochSeconds, ProjectRoot},
@@ -188,7 +188,8 @@ impl CoordinationStore for MemoryCoordination {
         _project: &ProjectRoot,
         _me: &Author,
         _id: &TodoId,
-    ) -> Result<Written<bool>, ConfigError> {
+        _held: HeldTodo,
+    ) -> Result<Written<TodoDeletion>, ConfigError> {
         unreachable!("note and kv commands never touch todos")
     }
 

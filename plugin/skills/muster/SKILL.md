@@ -77,7 +77,8 @@ pick up where you left off.
   work it, its lease lapses if you vanish, and done finishes it.
 - A lock guards a resource another agent must not touch meanwhile: a
   checkout for the length of the work, a database reset or a migration for
-  just that step. Your locks go when your session ends.
+  just that step. Your locks go when your session ends; if its server is
+  killed outright they lapse by their time to live instead.
 
 ## Message another agent
 

@@ -123,6 +123,8 @@ words. A process has:
 - a readiness check: `--ready-log TEXT` (with `--ready-regex`),
   `--ready-port PORT` or `--ready-http URL` on localhost, and
   `--ready-timeout`. A run that misses it raises a warning and keeps running;
+  a service that takes over a run not ready yet, once its timeout passed,
+  checks it for that long again;
 - `--port PORT`, repeatable, the TCP ports it listens on, at most 16 distinct
   ports from 1 to 65535;
 - `--after PROCESS`, repeatable, a process of the same stack it starts after (see
@@ -135,9 +137,9 @@ that value. `muster add` never starts anything.
 command after `--`, `--env` and `--unset-env`, `--icon NAME`, and
 `--no-cwd`, `--no-description`, `--no-icon`, `--no-ready`, `--no-ports` and
 `--no-after` to clear. `--port` and `--after` replace the stored list. A
-running process keeps its
-current run until `muster restart`, and `set` says when one is needed. A
-`set` that changes nothing succeeds and says so (`"changed": false`).
+running process keeps its current run until `muster restart`, and `set` says
+when one is needed; a log check set on it counts from that restart. A `set`
+that changes nothing succeeds and says so (`"changed": false`).
 `muster rm` stops each process it removes and waits for it. A name cannot
 be changed; remove and add again.
 
@@ -270,7 +272,7 @@ settings.
 | `muster projects set [PROJECT] --idle-stop <DURATION\|never\|default>` | Give a project its own idle stop, or follow the setting again |
 | `muster notices` | Show the stack edits agents made, and the failed starts, forced stops and crashes the service recorded; never starts the service |
 | `muster service status` / `stop` | Show or stop the service; processes keep running |
-| `muster note` / `todo` / `kv` | Read and write the project's shared notes, todos and key-value state, paged with `--limit` (50 by default, at most 200) and `--cursor` |
+| `muster note` / `todo` / `kv` | Read and write the project's shared notes, todos and key-value state, paged with `--limit` (50 by default, at most 200) and `--cursor`; `todo rm` refuses a todo another agent holds unless `--force` |
 | `muster lock` / `lock release <name>` | List agents' locks, or clear one left behind |
 | `muster message [--to AGENT]` | List the messages agents sent each other on this machine, oldest first, paged with `--limit` and `--cursor` (see [Mail](#mail)) |
 | `muster message send <agent> <body> [--image FILE]` | Send an agent a message, which its hooks show it, credited to the muster CLI; `--image` sends a picture with it (see [Mail](#mail)) |
@@ -979,8 +981,9 @@ included, can name an unnamed agent or edit its marker, as they can
 write the database: the guard is a check on agents that announce their
 work, not a lock against you.
 
-A lock belongs to the connection that took it, and a clean exit releases
-it.
+A lock belongs to the connection that took it, and is released when the
+client disconnects or SIGTERM, SIGINT or SIGHUP ends the server. A crash or
+SIGKILL leaves it to lapse by its time to live.
 
 ### The work guard
 
@@ -1087,8 +1090,7 @@ the same way; the gits it runs to find roots share 2 seconds, after which
 the one running is killed.
 
 To go past it, a person runs the command themselves, which no hook sees,
-or frees a stale lock with `muster lock release <name>`. An agent's locks
-go when its session ends cleanly.
+or frees a stale lock with `muster lock release <name>`.
 
 ### Mail
 
@@ -1419,7 +1421,9 @@ and blocked starts since the agent's last call, each reported once, with
 A mistake in a call comes back as a result flagged `isError`, whose `error`
 names its `kind` and up to 20 `candidates`. A wait ended by an exit or crash
 does the same, with the run's last lines. A wait that ran out of time, and a
-lock or todo someone else holds, are not errors. `process_open` resolves the
+lock or todo someone else holds when `lock_acquire` or `todo_claim` asks for
+it, are not errors; `todo_update` and `todo_delete` refuse a todo another
+agent holds unless `force` is true. `process_open` resolves the
 process first, so an unknown or stopped one gets its own answer. Outside herdr
 it resolves the name against the stored stack and never starts or replaces the
 service: with no service running the process is `not-running`, with one of

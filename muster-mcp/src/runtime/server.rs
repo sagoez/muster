@@ -13,7 +13,7 @@ use rmcp::{
     tool_handler,
     transport::stdio,
 };
-use tokio::task;
+use tokio::{select, task};
 
 use crate::{
     caller::identity::Identity,
@@ -21,6 +21,7 @@ use crate::{
     runtime::{
         always_load::loaded_up_front,
         described::{described, resolved},
+        ending_signals::EndingSignals,
         mcp_deps::McpDeps,
         mcp_error::McpError,
     },
@@ -76,30 +77,29 @@ pub fn connection_config(executable: &Path) -> String {
 }
 
 /// Serves `deps` as an MCP server over stdio, blocking until the client
-/// disconnects. The agent it serves is marked first, so the agent's hooks
-/// can name it; the marker lasts as long as the agent, and is pruned once
-/// it is gone. The locks this connection took are released at the end,
-/// and a crash leaves them to lapse. Intended to run as a child process an
-/// agent spawns, so the OS process boundary is the trust boundary.
+/// disconnects or a signal ends it. The agent it serves is marked first, so
+/// the agent's hooks can name it; the marker lasts as long as the agent, and
+/// is pruned once it is gone. The locks this connection took are released at
+/// the end, and a crash or a SIGKILL leaves them to lapse. Intended to run as
+/// a child process an agent spawns, so the OS process boundary is the trust
+/// boundary.
 ///
 /// # Errors
-/// Returns [`McpError`] if the server cannot be initialized or stops abnormally.
+/// Returns [`McpError`] if the signals cannot be caught, or the server cannot
+/// be initialized or stops abnormally.
 pub(super) async fn serve_stdio(deps: McpDeps) -> Result<(), McpError> {
+    let mut signals = EndingSignals::listen().map_err(McpError::Signals)?;
     let server = MusterMcp::new(deps.clone());
     let identity = server.identity.clone();
     if let Some(served) = identity.served() {
         served.serve(identity.named());
     }
-    let service = server
-        .serve(stdio())
-        .await
-        .map_err(|error| McpError::Serve(error.to_string()))?;
-    service
-        .waiting()
-        .await
-        .map_err(|error| McpError::Wait(error.to_string()))?;
+    let ended = select! {
+        ended = server.serve_client() => ended,
+        () = signals.received() => Ok(()),
+    };
     deps.release_session_locks(&identity);
-    Ok(())
+    ended
 }
 
 /// MCP driving adapter exposing projects' stacks, processes, settings and
@@ -118,6 +118,21 @@ pub struct MusterMcp {
 }
 
 impl MusterMcp {
+    /// Serves this server's client over stdio until it disconnects.
+    ///
+    /// # Errors
+    /// Returns [`McpError`] if the server cannot be initialized or stops
+    /// abnormally.
+    async fn serve_client(self) -> Result<(), McpError> {
+        self.serve(stdio())
+            .await
+            .map_err(|error| McpError::Serve(error.to_string()))?
+            .waiting()
+            .await
+            .map(drop)
+            .map_err(|error| McpError::Wait(error.to_string()))
+    }
+
     /// Builds the server over `deps`.
     pub fn new(deps: McpDeps) -> Self {
         let identity = Arc::new(Identity::new(

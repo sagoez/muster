@@ -1,9 +1,9 @@
 use muster_client::{LinkedIssueView, PageSize, TodoPage, TodoView};
 use muster_domain::{
     coordination::{
-        Author, ClaimState, IssueKey, NewTodoTitle, NewTodoTitleError, TODO_DEPS_MAX,
-        TODO_ID_MAX_CHARS, TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeps, TodoId, TodoIdError,
-        TodoStatus, TodoUpdate,
+        Author, ClaimState, HeldTodo, IssueKey, NewTodoTitle, NewTodoTitleError, TODO_DEPS_MAX,
+        TODO_ID_MAX_CHARS, TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeletion, TodoDeps, TodoId,
+        TodoIdError, TodoStatus, TodoUpdate,
     },
     port::{CoordinationStore, TrackerStore},
     value::{EpochSeconds, ProjectRoot},
@@ -72,7 +72,7 @@ impl Todos<'_> {
             Some(TodoCommand::Status { id, status, force }) => self.set_status(&id, status, force),
             Some(TodoCommand::Link { id, issue }) => self.link(&id, &issue),
             Some(TodoCommand::Unlink { id }) => self.unlink(&id),
-            Some(TodoCommand::Rm { id }) => self.remove(&id),
+            Some(TodoCommand::Rm { id, force }) => self.remove(&id, HeldTodo::from_force(force)),
         }
     }
 
@@ -216,11 +216,9 @@ impl Todos<'_> {
                 vec![Row::unlabeled(RowKind::Ok, format!("{parsed} is {status}"))],
                 &TodoView::at(&updated, epoch_now()),
             ),
-            TodoUpdate::HeldBy { owner, expires_in } => Err(CliError::HeldByOther {
-                what: format!("todo '{parsed}'"),
-                owner,
-                expires_in,
-            }),
+            TodoUpdate::HeldBy { owner, expires_in } => {
+                Err(CliError::todo_held(&parsed, &owner, expires_in))
+            },
             TodoUpdate::Missing => Err(CliError::UnknownTodo(id.to_string())),
         }
     }
@@ -265,22 +263,33 @@ impl Todos<'_> {
         )
     }
 
-    /// Deletes the todo identified by `id`. Deleting an absent todo is not an error.
+    /// Deletes the todo identified by `id`, doing with one an agent holds
+    /// what `held` says. Deleting an absent todo is not an error.
     ///
     /// # Errors
-    /// Returns [`CliError::InvalidTodoId`] for a blank id, or a store failure.
-    fn remove(&self, id: &str) -> Result<Answer, CliError> {
+    /// Returns [`CliError::InvalidTodoId`] for a blank id,
+    /// [`CliError::HeldByOther`] when an agent holds it and `held` keeps it,
+    /// or a store failure.
+    fn remove(&self, id: &str, held: HeldTodo) -> Result<Answer, CliError> {
         let parsed = Self::id(id)?;
-        let deleted = *self
+        let deletion = self
             .store
-            .delete_todo(self.project, &Author::human(), &parsed)?
-            .outcome();
-        let row = if deleted {
-            Row::unlabeled(RowKind::Ok, format!("removed '{parsed}'"))
-        } else {
-            Row::unlabeled(RowKind::Hint, format!("no todo '{parsed}' to remove"))
+            .delete_todo(self.project, &Author::human(), &parsed, held)?
+            .outcome()
+            .clone();
+        let row = match &deletion {
+            TodoDeletion::Deleted => Row::unlabeled(RowKind::Ok, format!("removed '{parsed}'")),
+            TodoDeletion::Missing => {
+                Row::unlabeled(RowKind::Hint, format!("no todo '{parsed}' to remove"))
+            },
+            TodoDeletion::HeldBy { owner, expires_in } => {
+                return Err(CliError::todo_held(&parsed, owner, *expires_in));
+            },
         };
-        Answer::of(vec![row], &json!({ ID: parsed.as_ref(), DELETED: deleted }))
+        Answer::of(
+            vec![row],
+            &json!({ ID: parsed.as_ref(), DELETED: deletion == TodoDeletion::Deleted }),
+        )
     }
 }
 
@@ -456,6 +465,26 @@ mod tests {
         );
     }
 
+    /// Deleting a todo an agent holds is refused, naming the agent and
+    /// leaving the todo, until the human forces it.
+    #[test]
+    fn deleting_a_held_todo_needs_force() {
+        let (store, root, _scratch) = fixture();
+        let id = added_id(&store, &root, "task");
+        claim(&store, &root, "claude", &id);
+
+        let refused = todos(&store, &root).remove(&id, HeldTodo::Keep);
+        assert!(matches!(
+            refused,
+            Err(CliError::HeldByOther { ref owner, .. }) if owner == &Author::agent("claude")
+        ));
+        assert_eq!(store.todos(&root).unwrap().len(), 1, "it is still there");
+
+        let forced = todos(&store, &root).remove(&id, HeldTodo::Delete).unwrap();
+        assert_eq!(forced.json()["deleted"], true);
+        assert!(store.todos(&root).unwrap().is_empty());
+    }
+
     /// Titles line up past the widest status, as every table does.
     #[test]
     fn list_aligns_titles_past_the_widest_status() {
@@ -483,11 +512,15 @@ mod tests {
         let (store, root, _scratch) = fixture();
         let id = added_id(&store, &root, "task");
 
-        let first = todos(&store, &root).remove(&id).unwrap();
+        let first = todos(&store, &root).remove(&id, HeldTodo::Keep).unwrap();
         assert_eq!(first.rows()[0].kind(), RowKind::Ok);
         assert_eq!(first.json()["deleted"], true);
         assert_eq!(
-            todos(&store, &root).remove(&id).unwrap().rows()[0].kind(),
+            todos(&store, &root)
+                .remove(&id, HeldTodo::Keep)
+                .unwrap()
+                .rows()[0]
+                .kind(),
             RowKind::Hint
         );
     }
@@ -512,7 +545,7 @@ mod tests {
             Err(CliError::InvalidTodoId(_))
         ));
         assert!(matches!(
-            todos(&store, &root).remove("  "),
+            todos(&store, &root).remove("  ", HeldTodo::Keep),
             Err(CliError::InvalidTodoId(_))
         ));
     }
@@ -541,11 +574,12 @@ mod tests {
             first.rows()
         );
         let id = TodoId::try_new(ids[1].as_str()).unwrap();
-        assert!(
+        assert_eq!(
             *store
-                .delete_todo(&root, &Author::human(), &id)
+                .delete_todo(&root, &Author::human(), &id, HeldTodo::Keep)
                 .unwrap()
-                .outcome()
+                .outcome(),
+            TodoDeletion::Deleted
         );
 
         let rest = todos(&store, &root)

@@ -6,9 +6,13 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, unbounded};
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
-use crate::common::{scratch::Scratch, wait::WAIT};
+use crate::common::{
+    scratch::Scratch,
+    wait::{WAIT, wait_until},
+};
 
 /// The MCP protocol version the test client speaks.
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -101,6 +105,16 @@ impl McpSession {
     /// The server's pid.
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Sends the server `signal`, its input still open, and waits for it to
+    /// end.
+    pub fn end_by(&mut self, signal: Signal) {
+        let pid = Pid::from_raw(i32::try_from(self.pid()).unwrap()).unwrap();
+        kill_process(pid, signal).unwrap();
+        wait_until("the server to end", || {
+            self.child.try_wait().unwrap().is_some()
+        });
     }
 
     /// Writes one message to the server.

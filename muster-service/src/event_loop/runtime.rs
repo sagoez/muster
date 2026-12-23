@@ -1598,6 +1598,7 @@ impl ServiceRuntime {
             None => return Err(unknown_project(project)),
         };
         let ended = self.runs.ended_runs(project).map_err(store_refusal)?;
+        let unready = self.runs.unready_runs(project).map_err(store_refusal)?;
         self.raise_edits(project)?;
         let shared = SharedHolders::new(Arc::clone(&self.holders));
         let deps = SupervisorDeps::builder()
@@ -1614,6 +1615,7 @@ impl ServiceRuntime {
         let mut supervisor =
             Supervisor::new(stack.project().clone(), &stack, deps).with_adopter(Box::new(shared));
         supervisor.restore_ends(&ended);
+        supervisor.restore_unready(unready);
         supervisor.set_shells(occupants(&self.occupancy, project));
         for record in held {
             supervisor.adopt(record.clone());
@@ -1983,6 +1985,8 @@ mod tests {
     /// Longest the loop may take to answer a request while a holder read,
     /// launch or adoption is stalled, far below the holder timeouts.
     const PROMPT_ANSWER: Duration = Duration::from_secs(2);
+    /// A readiness timeout a test waits out.
+    const SHORT_READY_TIMEOUT: Duration = Duration::from_secs(2);
     /// How long a gated holder waits after the service is told to stop,
     /// well inside the holder ready timeout.
     const GATE_DELAY: Duration = Duration::from_millis(300);
@@ -3119,6 +3123,64 @@ mod tests {
         let adopting = fixture.start(Arc::new(fixture.runner()));
         wait_until("the adopted run to be ready", || {
             *process(&adopting.status(&project), "api").ready() == Readiness::Ready
+        });
+        adopting.stop();
+    }
+
+    /// A check for the line `READY` that times out after `timeout`.
+    fn ready_line_within(timeout: Duration) -> ReadyCheck {
+        ReadyCheck::builder()
+            .probe(ReadyProbe::from_stored("log", "READY").unwrap())
+            .timeout(PositiveDuration::try_new(timeout).unwrap())
+            .build()
+    }
+
+    /// A run whose readiness timeout passed while no service ran times out
+    /// under the next one, while one that passed its check is ready there at
+    /// once, before its timeout and although its log no longer shows the
+    /// ready line.
+    #[test]
+    fn only_a_run_that_passed_its_check_is_ready_for_the_next_service() {
+        let fixture = Fixture::new();
+        let go = fixture.folder("shop").as_ref().join("go");
+        let silent =
+            sleeper("silent", false).with_ready(Some(ready_line_within(SHORT_READY_TIMEOUT)));
+        let redrawn = sleeper("redrawn", false)
+            .with_command(
+                CommandLine::try_new(format!(
+                    "printf READY; while [ ! -e '{}' ]; do sleep 0.05; done; \
+                     printf '\\r\\033[Kserving\\n'; sleep 600",
+                    go.display()
+                ))
+                .unwrap(),
+            )
+            .with_ready(Some(ready_line_within(WAIT * 4)));
+        let project = fixture.project_in("shop", vec![silent, redrawn]);
+        let service = fixture.start(Arc::new(fixture.runner()));
+        service.control(&project, "redrawn", ProcessAction::Start);
+        service.control(&project, "silent", ProcessAction::Start);
+        wait_until("the check to pass", || {
+            *process(&service.status(&project), "redrawn").ready() == Readiness::Ready
+        });
+        service.wait_for(&project, "silent", ProcessState::Running);
+        service.stop();
+        fs::write(&go, "").unwrap();
+        let log = fixture
+            .dirs()
+            .process_log(&project, &ProcessName::try_new("redrawn").unwrap());
+        wait_until("the redrawn line in the log", || {
+            fs::read_to_string(&log).is_ok_and(|text| text.contains("serving"))
+        });
+        thread::sleep(SHORT_READY_TIMEOUT);
+
+        let adopting = fixture.start(Arc::new(fixture.runner()));
+        adopting.wait_for(&project, "redrawn", ProcessState::Running);
+        assert_eq!(
+            *process(&adopting.status(&project), "redrawn").ready(),
+            Readiness::Ready
+        );
+        wait_until("the check to time out", || {
+            *process(&adopting.status(&project), "silent").ready() == Readiness::TimedOut
         });
         adopting.stop();
     }

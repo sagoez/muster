@@ -1,9 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use muster_client::{ClientError, FailureKind, RefusedFolder, ResolveError, open::attach_hint};
 use muster_domain::{
     config::{ConfigError, McpStackEdits, SettingKey},
-    coordination::MailImageError,
+    coordination::{Author, MailImageError, TodoId},
     value::{NameProblem, ProcessName, ProjectRoot, ValueParseError, printable},
 };
 use muster_protocol::holder::PatternError;
@@ -244,6 +247,16 @@ impl From<ResolveError> for ToolError {
 }
 
 impl ToolError {
+    /// The refusal to touch the todo `id`, which `owner` holds for another
+    /// `expires_in`.
+    pub fn todo_held(id: &TodoId, owner: &Author, expires_in: Duration) -> Self {
+        Self::HeldByOther {
+            id: id.to_string(),
+            owner: owner.label().to_string(),
+            expires_in_s: expires_in.as_secs(),
+        }
+    }
+
     /// The kind of failure, which decides whether it is the agent's to fix.
     pub fn kind(&self) -> FailureKind {
         match self {

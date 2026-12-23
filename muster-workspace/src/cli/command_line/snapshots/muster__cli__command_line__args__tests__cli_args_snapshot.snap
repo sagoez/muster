@@ -734,6 +734,7 @@ Arguments:
   <ID>  Todo id
 
 Options:
+      --force              Delete it even though an agent holds it
   -p, --project <PROJECT>  The project to act on, by name or folder
       --json               Print the result as JSON
   -h, --help               Print help

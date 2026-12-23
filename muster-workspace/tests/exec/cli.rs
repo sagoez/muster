@@ -2974,6 +2974,27 @@ fn mcp_tools_work_with_the_service_autostarted() {
     });
 }
 
+/// A server ended by a signal its client sends, rather than by its input
+/// closing, still releases the lock it holds.
+#[test]
+fn an_mcp_server_ended_by_a_signal_releases_its_locks() {
+    let mut scratch = Scratch::new();
+    let project = scratch.project("shop", &stack(&[entry("api", "sleep 600", false)]));
+
+    for signal in [Signal::TERM, Signal::INT, Signal::HUP] {
+        let mut mcp = McpSession::start(&mut scratch, &project);
+        let taken = mcp.result("lock_acquire", serde_json::json!({ "name": "migrations" }));
+        assert_eq!(
+            taken["structuredContent"]["acquired"], true,
+            "the server before left it held: {taken}"
+        );
+        mcp.end_by(signal);
+    }
+    let mut next = McpSession::start(&mut scratch, &project);
+    let taken = next.result("lock_acquire", serde_json::json!({ "name": "migrations" }));
+    assert_eq!(taken["structuredContent"]["acquired"], true, "{taken}");
+}
+
 /// The agent's loop against a real service: a stored readiness check gates
 /// a start with wait=true, a restart's wait sees only the new run, the log
 /// reads the current run from `run_start` and nothing after its own cursor,
@@ -6303,13 +6324,15 @@ fn a_wait_after_a_service_restart_makes_up_no_run_start() {
 }
 
 /// A readiness line longer than one piece of a log scan, its pattern near
-/// its start and colored, still makes an adopting service find the process
-/// ready, and a wait for it from the run's start matches.
+/// its start and colored, printed while no service runs, still makes an
+/// adopting service find the process ready, and a wait for it from the run's
+/// start matches.
 #[test]
 fn an_adopted_long_ready_line_is_still_seen() {
     let scratch = Scratch::new();
-    let command = "printf '\\033[32mREADY-MARK '; head -c 102400 /dev/zero | tr '\\0' x; \
-                   printf '\\033[0m\\n'; sleep 600";
+    let command = "while [ ! -e go ]; do sleep 0.05; done; \
+                   printf '\\033[32mREADY-MARK '; head -c 102400 /dev/zero | tr '\\0' x; \
+                   printf '\\033[0m\\n'; touch printed; sleep 600";
     let shop = scratch.project("shop", &stack(&[entry("web", command, false)]));
     let set = scratch.on(&shop, &[
         "set",
@@ -6321,9 +6344,13 @@ fn an_adopted_long_ready_line_is_still_seen() {
     ]);
     assert!(set.status.success(), "{}", shown(&set));
     scratch.on(&shop, &["start", "web"]);
-    let (_, first) = scratch.json_on(&shop, &["wait", "web", "--timeout", "20s"]);
-    assert_eq!(first["status"], "matched", "{first}");
-    restart_service_adopting(&scratch, &shop, "web");
+    wait_until("the process to run", || {
+        scratch.row(&shop, "web")["state"] == "running"
+    });
+    let (stopped, _) = scratch.json(&["service", "stop"]);
+    assert!(stopped.status.success(), "{}", shown(&stopped));
+    fs::write(shop.join("go"), "").unwrap();
+    wait_until("the line to be printed", || shop.join("printed").exists());
 
     let (_, ready) = scratch.json_on(&shop, &["wait", "web", "--timeout", "20s"]);
     let (_, logged) = scratch.json_on(&shop, &[

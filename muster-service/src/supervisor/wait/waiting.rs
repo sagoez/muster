@@ -925,12 +925,14 @@ impl Supervisor {
         self.start_readiness(pane, check, now, deadline);
     }
 
-    /// Takes over the run of a holder adopted from an earlier service. Its
-    /// readiness check waits out what is left of its timeout, against the
-    /// output read back from its log too; once that passed, a log check counts
-    /// as passed, since the earlier service saw the lines and they may predate
-    /// what is read back, while a port or HTTP check is probed afresh.
-    pub(crate) fn adopt_run(&mut self, pane: PaneId) {
+    /// Takes over the run of a holder adopted from an earlier service, or by
+    /// this one again. A log check counts as passed unless the run's child,
+    /// `child_pid`, is recorded as not having passed it: whoever supervised it
+    /// saw its line, which the log may no longer show. Any other check waits
+    /// out what is left of its timeout, or the whole of it again once that
+    /// passed: a port or HTTP check is probed afresh, and a log check reads
+    /// the run's log back too.
+    pub(crate) fn adopt_run(&mut self, pane: PaneId, child_pid: Pid) {
         self.tap(pane).begin_run();
         self.readiness.remove(&pane);
         let Some(check) = self
@@ -947,9 +949,13 @@ impl Supervisor {
             .map_or(now, |target| target.started_at());
         let timeout = check.timeout().into_inner();
         let deadline = since + timeout;
-        match (deadline > now, check.probe()) {
-            (true, _) => self.start_readiness(pane, check, since, deadline),
-            (false, ReadyProbe::Log(_)) => {
+        let unready = self
+            .workspace
+            .process(pane)
+            .and_then(|process| self.unready_runs.get(process.name()))
+            == Some(&child_pid);
+        match check.probe() {
+            ReadyProbe::Log(_) if !unready => {
                 self.readiness.insert(
                     pane,
                     RunReadiness::builder()
@@ -961,7 +967,8 @@ impl Supervisor {
                         .build(),
                 );
             },
-            (false, _) => self.start_readiness(pane, check, since, now + timeout),
+            _ if deadline > now => self.start_readiness(pane, check, since, deadline),
+            _ => self.start_readiness(pane, check, since, now + timeout),
         }
     }
 
@@ -1486,6 +1493,7 @@ impl Supervisor {
         };
         readiness.settle(readiness.state().on_passed());
         let took = humantime::format_duration(whole_millis(readiness.since().elapsed()));
+        self.forget_unready(pane);
         self.record_event(Some(pane), EventKind::Ready, format!("ready in {took}"));
         self.release_waiting();
     }

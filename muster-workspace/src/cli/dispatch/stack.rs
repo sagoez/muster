@@ -14,14 +14,12 @@ use crate::cli::{
     project::registration::Registration,
     rows::report::Report,
     stack::{
-        add::{add, add_rows},
         add_args::AddArgs,
         init::{
             AUTOSTART_ASKED, AUTOSTART_QUESTION, HERE_HINT, InitAdded, InitEdit, InitOffer,
             InitView, NOTHING_ADDED,
         },
-        rm::{removable, remove as remove_processes, rm_rows},
-        set::{set, set_rows},
+        removal_plan::RemovalPlan,
         set_args::SetArgs,
     },
     status::Title,
@@ -33,8 +31,10 @@ impl Dispatcher<'_> {
     pub(super) fn change(&self, args: SetArgs) {
         let json = args.json();
         let presenter = Presenter::detect(json);
-        match set(self.invocation, args) {
-            Ok(view) => print_result(json, &view, |view| written(presenter.show(&set_rows(view)))),
+        match args.apply_to(self.invocation) {
+            Ok(view) => print_result(json, &view, |view| {
+                written(presenter.show(&Report::from(view)))
+            }),
             Err(error) => fail_command(json, &error),
         }
     }
@@ -45,21 +45,19 @@ impl Dispatcher<'_> {
         let presenter = Presenter::detect(json);
         let prepared = self.invocation.store().and_then(|store| {
             let project = self.invocation.editing_project(store.as_ref())?;
-            let resolved = removable(store.as_ref(), &project, names)?;
-            Ok((store, project, resolved))
+            let plan = RemovalPlan::of(store.as_ref(), &project, names)?;
+            Ok((store, plan))
         });
-        let (store, project, resolved) = match prepared {
+        let (store, plan) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => fail_command(json, &error),
         };
-        written(presenter.open(Title::of_action(Action::Remove, project.name())));
+        written(presenter.open(Title::of_action(Action::Remove, plan.project().name())));
         let mut spinners = presenter.spinners();
         let result = self.invocation.connect().and_then(|client| {
-            remove_processes(
+            plan.carry_out(
                 &client,
                 &self.invocation.editor(store.as_ref()),
-                &project,
-                &resolved,
                 &mut spinners,
             )
         });
@@ -67,7 +65,7 @@ impl Dispatcher<'_> {
         match result {
             Ok(view) => {
                 finish_result(json, view.failed(), &view, |view| {
-                    written(presenter.finish(&rm_rows(view)))
+                    written(presenter.finish(&Report::from(view)))
                 });
             },
             Err(error) => fail_framed(presenter, json, &error),
@@ -184,8 +182,10 @@ impl Dispatcher<'_> {
     pub(super) fn add_process(&self, args: AddArgs) {
         let json = args.json();
         let presenter = Presenter::detect(json);
-        match add(self.invocation, args) {
-            Ok(view) => print_result(json, &view, |view| written(presenter.show(&add_rows(view)))),
+        match args.add_to(self.invocation) {
+            Ok(view) => print_result(json, &view, |view| {
+                written(presenter.show(&Report::from(view)))
+            }),
             Err(error) => fail_command(json, &error),
         }
     }

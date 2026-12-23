@@ -8,7 +8,7 @@ use muster_domain::{
 
 use super::subscription::Subscription;
 use crate::floor::{
-    EventsReading, LocatedLog, LogReading, LogWatch, ProjectsReading, StatusReading,
+    EventsReading, LedgerReading, LocatedLog, LogReading, LogWatch, ProjectsReading, StatusReading,
 };
 
 /// What reaches the hub, the one owner of the floor: a reading from a
@@ -37,6 +37,8 @@ pub enum HubEvent {
         /// Its notes, with their bodies.
         notes: Vec<Scratchpad>,
     },
+    /// One project's ledger.
+    Ledger(LedgerReading),
     /// The watched logs' stats.
     Logs {
         /// When they were statted.

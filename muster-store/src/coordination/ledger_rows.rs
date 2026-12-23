@@ -31,6 +31,12 @@ WHERE l.project_id = :project AND l.id > :after \
   AND (:agent IS NULL OR l.agent = :agent) \
   AND (:kind IS NULL OR l.kind = :kind) \
 ORDER BY l.id LIMIT :limit";
+/// Selects the entry columns [`EntryRow::read`] reads, of the newest
+/// `:limit` entries of `:project`, newest first.
+const SELECT_LATEST: &str = "\
+SELECT l.id, l.agent, p.root AS project, l.todo_id, l.kind, l.detail, l.at \
+FROM ledger l JOIN projects p ON p.id = l.project_id \
+WHERE l.project_id = :project ORDER BY l.id DESC LIMIT :limit";
 /// Stores an entry, answering its id.
 const INSERT_ENTRY: &str = "\
 INSERT INTO ledger (project_id, agent, todo_id, kind, detail, at) \
@@ -114,6 +120,31 @@ impl EntryRow {
     }
 }
 
+impl SqliteStore {
+    /// At most `limit` entries of `project` that `select` picks, a row that
+    /// does not read as one standing as its own error.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the project is not registered or the
+    /// store cannot be read.
+    fn entry_rows(
+        &self,
+        select: &str,
+        project: &ProjectRoot,
+        limit: usize,
+    ) -> Result<Vec<Result<LedgerEntry, ConfigError>>, ConfigError> {
+        self.read(|conn| {
+            let project = require_project(conn, project)?.0;
+            collect(
+                conn,
+                select,
+                named_params! { ":project": project, ":limit": count_param(limit) },
+                |row| Ok(EntryRow::read(row)),
+            )
+        })
+    }
+}
+
 impl Ledger for SqliteStore {
     fn record(&self, entry: &NewLedgerEntry) -> Result<EntryPosition, ConfigError> {
         self.write(|conn| {
@@ -148,22 +179,20 @@ impl Ledger for SqliteStore {
         })
     }
 
+    fn latest_entries(
+        &self,
+        project: &ProjectRoot,
+        limit: usize,
+    ) -> Result<Vec<Result<LedgerEntry, ConfigError>>, ConfigError> {
+        self.entry_rows(SELECT_LATEST, project, limit)
+    }
+
     fn open_threads(
         &self,
         project: &ProjectRoot,
         limit: usize,
     ) -> Result<Vec<Result<LedgerEntry, ConfigError>>, ConfigError> {
-        self.read(|conn| {
-            let project = require_project(conn, project)?.0;
-            let mut statement = conn.prepare(SELECT_THREADS).map_err(db_error)?;
-            let rows = statement
-                .query_map(
-                    named_params! { ":project": project, ":limit": count_param(limit) },
-                    |row| Ok(EntryRow::read(row)),
-                )
-                .map_err(db_error)?;
-            rows.map(|row| row.map_err(db_error)).collect()
-        })
+        self.entry_rows(SELECT_THREADS, project, limit)
     }
 
     fn entries(
@@ -278,6 +307,58 @@ mod tests {
             .iter()
             .map(|entry| entry.detail().to_string())
             .collect()
+    }
+
+    /// The latest entries come newest first, at most as many as asked for,
+    /// and only of the project named.
+    #[test]
+    fn the_latest_entries_are_the_newest_of_their_project() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch);
+        for text in ["one", "two", "three"] {
+            store
+                .record(&entry(&root, AGENT, None, LedgerKind::Status, text))
+                .unwrap();
+        }
+        let dir = scratch.path().join("blog");
+        fs::create_dir_all(&dir).unwrap();
+        let other = ProjectRoot::try_new(dir.canonicalize().unwrap()).unwrap();
+        store
+            .add_process(&other, &spec("api", "true"), &Author::human())
+            .unwrap();
+        store
+            .record(&entry(&other, AGENT, None, LedgerKind::Status, "elsewhere"))
+            .unwrap();
+
+        let latest = store.latest_entries(&root, 2).unwrap();
+
+        let read: Vec<String> = latest
+            .iter()
+            .map(|entry| entry.as_ref().unwrap().detail().to_string())
+            .collect();
+        assert_eq!(read, ["three", "two"]);
+    }
+
+    /// One entry that does not read is an error in its place and hides no
+    /// other.
+    #[test]
+    fn an_unreadable_entry_hides_no_other() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch);
+        for text in ["one", "two", "three"] {
+            store
+                .record(&entry(&root, AGENT, None, LedgerKind::Status, text))
+                .unwrap();
+        }
+        Connection::open(database(&scratch))
+            .unwrap()
+            .execute("UPDATE ledger SET agent = '' WHERE detail = 'two'", [])
+            .unwrap();
+
+        let latest = store.latest_entries(&root, 3).unwrap();
+
+        let read: Vec<bool> = latest.iter().map(Result::is_ok).collect();
+        assert_eq!(read, [true, false, true]);
     }
 
     /// An entry reads back whole, in the order written, and a query keeps

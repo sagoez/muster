@@ -167,63 +167,30 @@ pub fn session_context(
     let room = CONTEXT_MAX_BYTES
         .saturating_sub(byte_len(&head))
         .saturating_sub(close_tag.len() + OMISSIONS_RESERVE);
+    let mut page = Page::of(room);
     let todos = store.open_todos(root, Listing::Todos.limit() + PAST_LIMIT)?;
-    let mut lines: Vec<String> = Vec::new();
-    let used = listed(
-        &mut lines,
-        Listing::Todos,
-        room.min(Listing::Todos.max_bytes()),
-        &todos,
-        |todo, left| todo_line(todo, now, left),
-    );
+    page.list(Listing::Todos, &todos, |todo, left| {
+        todo_line(todo, now, left)
+    });
     let threads = store.open_threads(root, Listing::Threads.limit() + PAST_LIMIT)?;
-    let used = used
-        + listed(
-            &mut lines,
-            Listing::Threads,
-            room.saturating_sub(used).min(Listing::Threads.max_bytes()),
-            &threads,
-            thread_line,
-        );
-    let locks: Vec<Result<Lock, ConfigError>> = store
-        .locks(root)?
-        .into_iter()
-        .take(Listing::Locks.limit() + PAST_LIMIT)
-        .map(Ok)
-        .collect();
-    let used = used
-        + listed(
-            &mut lines,
-            Listing::Locks,
-            room.saturating_sub(used).min(Listing::Locks.max_bytes()),
-            &locks,
-            |lock, left| lock_line(lock, now, left),
-        );
+    page.list(Listing::Threads, &threads, thread_line);
+    let locks = held_locks(store, project)?;
+    page.list(Listing::Locks, &locks, |lock, left| {
+        lock_line(lock, now, left)
+    });
     let agents = project_agents(store, project, now)?;
-    let used = used
-        + listed(
-            &mut lines,
-            Listing::Agents,
-            room.saturating_sub(used).min(Listing::Agents.max_bytes()),
-            &agents,
-            agent_line,
-        );
+    page.list(Listing::Agents, &agents, agent_line);
     let projects = registered(store.projects()?, project);
-    let used = used
-        + listed(
-            &mut lines,
-            Listing::Projects,
-            room.saturating_sub(used).min(Listing::Projects.max_bytes()),
-            &projects,
-            |listed, left| project_line(listed, project, left),
-        );
-    let notes_room = room.saturating_sub(used);
+    page.list(Listing::Projects, &projects, |listed, left| {
+        project_line(listed, project, left)
+    });
     let notes = store.recent_notes(
         root,
         Listing::Notes.limit() + PAST_LIMIT,
-        note_chars(notes_room),
+        note_chars(page.left),
     )?;
-    listed(&mut lines, Listing::Notes, notes_room, &notes, note_block);
+    page.list(Listing::Notes, &notes, note_block);
+    let mut lines = page.lines;
     if lines.is_empty() {
         lines.push(NOTHING_YET.to_owned());
     }
@@ -233,6 +200,54 @@ pub fn session_context(
         .chain([close_tag])
         .collect::<Vec<_>>()
         .join(LINE_BREAK))
+}
+
+/// The listings laid out so far, and the bytes left for the rest.
+struct Page {
+    /// The lines of the listings so far.
+    lines: Vec<String>,
+    /// The bytes the next listings may take.
+    left: usize,
+}
+
+impl Page {
+    /// An empty page with `room` bytes to fill.
+    fn of(room: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            left: room,
+        }
+    }
+
+    /// Lays out `listing` of `rows` as [`listed`] does, in what is left of
+    /// the page and at most what that listing may take.
+    fn list<T>(
+        &mut self,
+        listing: Listing,
+        rows: &[Result<T, ConfigError>],
+        render: impl Fn(&T, usize) -> Option<String>,
+    ) {
+        let budget = self.left.min(listing.max_bytes());
+        let used = listed(&mut self.lines, listing, budget, rows, render);
+        self.left = self.left.saturating_sub(used);
+    }
+}
+
+/// The locks held on `project`, as rows of their listing, at most one past
+/// its limit.
+///
+/// # Errors
+/// Returns the [`ConfigError`] of a store that cannot be read.
+fn held_locks(
+    store: &dyn LocalState,
+    project: &Project,
+) -> Result<Vec<Result<Lock, ConfigError>>, ConfigError> {
+    Ok(store
+        .locks(project.root())?
+        .into_iter()
+        .take(Listing::Locks.limit() + PAST_LIMIT)
+        .map(Ok)
+        .collect())
 }
 
 /// The agents seen in `project` within [`AGENT_AROUND_WINDOW`] of `now`,

@@ -14,9 +14,9 @@ use muster_domain::{constants::MUSTER_PROJECT_ENV, coordination::AgentId, value:
 use muster_herdr::OCCUPANT_CALL_TIMEOUT;
 use muster_os::{clock::epoch_now, path::home_dir};
 
-use super::ending::fail_with;
+use super::dispatcher::Dispatcher;
 use crate::cli::{
-    command_line::{cli_exit::CliExit, invocation::Invocation},
+    command_line::cli_exit::CliExit,
     failure::error::CliError,
     mcp::{
         context::{
@@ -61,187 +61,198 @@ const _: () = assert!(
         <= CONTEXT_DEADLINE.as_millis()
 );
 
-/// `muster mcp context`: names the agent from the session id its
-/// SessionStart hook input carries, read from stdin when that is no
-/// terminal, and prints the line saying the name muster knows it by, then
-/// the session context of the project `--project`, `MUSTER_PROJECT` or the
-/// current folder names, rendered whole, all in one `write_all`, the state
-/// read-only. In a folder no project contains that `muster projects add`
-/// would register, the context is [`NOT_A_PROJECT`]. It prints no context in
-/// a folder registration refuses, without a current database, or on any
-/// other failure, and no name for an agent none is found for. A watchdog
-/// ends it, exiting with success, at [`CONTEXT_DEADLINE`]; a thread stuck
-/// in uninterruptible I/O is bounded only by the hook's own time limit. The
-/// fence is fresh for each run.
-fn print_session_context(invocation: &Invocation<'_>) {
-    thread::spawn(|| {
-        thread::sleep(CONTEXT_DEADLINE);
-        exit(CliExit::Success.code());
-    });
-    let printed: Vec<String> = session_agent(invocation)
-        .as_ref()
-        .map(AgentLine::naming)
-        .into_iter()
-        .chain(project_context(invocation))
-        .collect();
-    if !printed.is_empty() {
-        let _ = io::stdout()
-            .lock()
-            .write_all(printed_lines(&printed).as_bytes());
+impl Dispatcher<'_> {
+    /// `muster mcp context`: names the agent from the session id its
+    /// SessionStart hook input carries, read from stdin when that is no
+    /// terminal, and prints the line saying the name muster knows it by, then
+    /// the session context of the project `--project`, `MUSTER_PROJECT` or the
+    /// current folder names, rendered whole, all in one `write_all`, the state
+    /// read-only. In a folder no project contains that `muster projects add`
+    /// would register, the context is [`NOT_A_PROJECT`]. It prints no context in
+    /// a folder registration refuses, without a current database, or on any
+    /// other failure, and no name for an agent none is found for. A watchdog
+    /// ends it, exiting with success, at [`CONTEXT_DEADLINE`]; a thread stuck
+    /// in uninterruptible I/O is bounded only by the hook's own time limit. The
+    /// fence is fresh for each run.
+    fn print_session_context(&self) {
+        thread::spawn(|| {
+            thread::sleep(CONTEXT_DEADLINE);
+            exit(CliExit::Success.code());
+        });
+        let printed: Vec<String> = self
+            .session_agent()
+            .as_ref()
+            .map(AgentLine::naming)
+            .into_iter()
+            .chain(self.project_context())
+            .collect();
+        if !printed.is_empty() {
+            let _ = io::stdout()
+                .lock()
+                .write_all(printed_lines(&printed).as_bytes());
+        }
     }
-}
 
-/// The agent a session start names from its hook input on stdin, when it
-/// has no name yet, waiting for the agent's server to mark it only while
-/// that server may still be starting; none without a marked agent, as no
-/// other name is sure to be the one its server writes as.
-fn session_agent(invocation: &Invocation<'_>) -> Option<AgentId> {
-    let input = SessionStartInput::from_stdin(SESSION_INPUT_WAIT);
-    let markers = invocation.ports().agent_markers();
-    let occupant = invocation.ports().pane_occupant();
-    let hook = Pid::try_new(own_pid()).ok()?;
-    HookAgent::builder()
-        .markers(markers.as_ref())
-        .occupant(occupant.as_ref())
-        .env(&|key| env::var(key).ok())
-        .session(input.as_ref().and_then(SessionStartInput::session))
-        .hook(hook)
-        .wait(input.as_ref().map_or(Duration::ZERO, |input| {
-            input.marker_wait(SESSION_MARKER_WAIT)
-        }))
-        .build()
-        .resolve_marked()
-}
+    /// The agent a session start names from its hook input on stdin, when it
+    /// has no name yet, waiting for the agent's server to mark it only while
+    /// that server may still be starting; none without a marked agent, as no
+    /// other name is sure to be the one its server writes as.
+    fn session_agent(&self) -> Option<AgentId> {
+        let input = SessionStartInput::from_stdin(SESSION_INPUT_WAIT);
+        let markers = self.invocation.ports().agent_markers();
+        let occupant = self.invocation.ports().pane_occupant();
+        let hook = Pid::try_new(own_pid()).ok()?;
+        HookAgent::builder()
+            .markers(markers.as_ref())
+            .occupant(occupant.as_ref())
+            .env(&|key| env::var(key).ok())
+            .session(input.as_ref().and_then(SessionStartInput::session))
+            .hook(hook)
+            .wait(input.as_ref().map_or(Duration::ZERO, |input| {
+                input.marker_wait(SESSION_MARKER_WAIT)
+            }))
+            .build()
+            .resolve_marked()
+    }
 
-/// The session context of the project the invocation names, or
-/// [`NOT_A_PROJECT`] in a folder `muster projects add` would register;
-/// none in a folder registration refuses, without a current database, or
-/// on any other failure.
-fn project_context(invocation: &Invocation<'_>) -> Option<String> {
-    let store = invocation
-        .ports()
-        .existing_state()
-        .ok()
-        .and_then(OpenedState::current)?;
-    match invocation.project(store.as_ref()) {
-        Ok(project) => session_context(store.as_ref(), &project, epoch_now(), &Fence::fresh()).ok(),
-        Err(CliError::NotAProject { .. }) => invocation
-            .target(store.as_ref())
-            .ok()?
-            .registrable_alone(home_dir().as_deref(), store.as_ref())
+    /// The session context of the project the invocation names, or
+    /// [`NOT_A_PROJECT`] in a folder `muster projects add` would register;
+    /// none in a folder registration refuses, without a current database, or
+    /// on any other failure.
+    fn project_context(&self) -> Option<String> {
+        let store = self
+            .invocation
+            .ports()
+            .existing_state()
             .ok()
-            .map(|_| NOT_A_PROJECT.to_owned()),
-        Err(_) => None,
+            .and_then(OpenedState::current)?;
+        match self.invocation.project(store.as_ref()) {
+            Ok(project) => {
+                session_context(store.as_ref(), &project, epoch_now(), &Fence::fresh()).ok()
+            },
+            Err(CliError::NotAProject { .. }) => self
+                .invocation
+                .target(store.as_ref())
+                .ok()?
+                .registrable_alone(home_dir().as_deref(), store.as_ref())
+                .ok()
+                .map(|_| NOT_A_PROJECT.to_owned()),
+            Err(_) => None,
+        }
     }
-}
 
-/// `muster mcp guard`: answers the agent's PreToolUse hook read on stdin,
-/// as the agent its MCP server writes as, and prints the answer, if any, in
-/// one `write_all`. It reads its input first, so the agent never writes
-/// into a closed pipe, and prints nothing for an agent no name is found
-/// for; a watchdog ends it, exiting with success and so letting the call
-/// run, at [`HOOK_DEADLINE`](crate::cli::mcp::hook_run::HOOK_DEADLINE).
-fn print_guard_answer(invocation: &Invocation<'_>) {
-    let Some((raw, hook)) = hook_input() else {
-        return;
-    };
-    let env_root = env_project(env::var_os(MUSTER_PROJECT_ENV).map(PathBuf::from));
-    let home = home_dir();
-    let claude = claude_dir(
-        env::var_os(CLAUDE_CONFIG_DIR_ENV).map(PathBuf::from),
-        home.as_deref(),
-    );
-    let answer = HookAnswer::builder()
-        .ports(invocation.ports())
-        .env(&|key| env::var(key).ok())
-        .hook(hook)
-        .env_project(env_root.as_deref())
-        .home(home.as_deref())
-        .claude_dir(claude.as_deref())
-        .build()
-        .answer(&raw);
-    if let Some(answer) = answer {
-        let _ = print_reply(&answer);
-    }
-}
-
-/// `muster mcp inbox`: answers the agent's mail hook read on stdin with the
-/// mail waiting for it, and marks that mail delivered only once the reply
-/// was printed whole, so a hook cut short shows it again later. It reads
-/// its input first, so the agent never writes into a closed pipe, and a
-/// watchdog ends it, showing nothing, at [`HOOK_DEADLINE`](crate::cli::mcp::hook_run::HOOK_DEADLINE).
-fn print_inbox(invocation: &Invocation<'_>) {
-    let Some((raw, hook)) = hook_input() else {
-        return;
-    };
-    let reply = InboxAnswer::builder()
-        .ports(invocation.ports())
-        .env(&|key| env::var(key).ok())
-        .hook(hook)
-        .build()
-        .answer(&raw);
-    if let Some(reply) = reply
-        && print_reply(reply.text()).is_ok()
-    {
-        reply.shown();
-    }
-}
-
-/// Serves muster to agents as an MCP server over stdio, blocking until the
-/// connecting agent disconnects; with `print_config`, prints the paste-in
-/// config snippet, which names no project, instead. Each call resolves its
-/// project from the folder `--project` names, or else the current one, so a
-/// folder registered later is found and one entry serves every project.
-pub(super) fn serve_mcp(invocation: &Invocation<'_>, print_config: bool, agent: Option<String>) {
-    if print_config {
-        emit_line(&invocation.ports().mcp_config(&this_binary()));
-        return;
-    }
-    let launch = invocation.store().and_then(|store| {
-        let cwd = invocation.cwd()?;
-        let base = if invocation.names_project() {
-            invocation.target(store.as_ref())?.root().as_ref().clone()
-        } else {
-            cwd.clone()
+    /// `muster mcp guard`: answers the agent's PreToolUse hook read on stdin,
+    /// as the agent its MCP server writes as, and prints the answer, if any, in
+    /// one `write_all`. It reads its input first, so the agent never writes
+    /// into a closed pipe, and prints nothing for an agent no name is found
+    /// for; a watchdog ends it, exiting with success and so letting the call
+    /// run, at [`HOOK_DEADLINE`](crate::cli::mcp::hook_run::HOOK_DEADLINE).
+    fn print_guard_answer(&self) {
+        let Some((raw, hook)) = hook_input() else {
+            return;
         };
-        Ok(McpLaunch::builder()
-            .cwd(cwd)
-            .base(base)
-            .agent(agent)
-            .build())
-    });
-    let launch = match launch {
-        Ok(launch) => launch,
-        Err(error) => fail_command(false, &error),
-    };
-    if let Err(error) = invocation.ports().serve_mcp(launch) {
-        fail_with(&error);
+        let env_root = env_project(env::var_os(MUSTER_PROJECT_ENV).map(PathBuf::from));
+        let home = home_dir();
+        let claude = claude_dir(
+            env::var_os(CLAUDE_CONFIG_DIR_ENV).map(PathBuf::from),
+            home.as_deref(),
+        );
+        let answer = HookAnswer::builder()
+            .ports(self.invocation.ports())
+            .env(&|key| env::var(key).ok())
+            .hook(hook)
+            .env_project(env_root.as_deref())
+            .home(home.as_deref())
+            .claude_dir(claude.as_deref())
+            .build()
+            .answer(&raw);
+        if let Some(answer) = answer {
+            let _ = print_reply(&answer);
+        }
     }
-}
 
-/// Runs the `muster mcp` action `command`: what an agent's hooks run, or its
-/// plugin added or removed.
-pub(super) fn mcp(invocation: &Invocation<'_>, command: McpCommand) {
-    let project_given = invocation.project_flag().is_some();
-    match command {
-        McpCommand::Context => print_session_context(invocation),
-        McpCommand::Guard => print_guard_answer(invocation),
-        McpCommand::Inbox => print_inbox(invocation),
-        McpCommand::Add(args) => {
-            pass_through(register(args.agent(), PluginChange::Add, project_given));
-        },
-        McpCommand::Remove(args) => {
-            pass_through(register(args.agent(), PluginChange::Remove, project_given));
-        },
+    /// `muster mcp inbox`: answers the agent's mail hook read on stdin with the
+    /// mail waiting for it, and marks that mail delivered only once the reply
+    /// was printed whole, so a hook cut short shows it again later. It reads
+    /// its input first, so the agent never writes into a closed pipe, and a
+    /// watchdog ends it, showing nothing, at [`HOOK_DEADLINE`](crate::cli::mcp::hook_run::HOOK_DEADLINE).
+    fn print_inbox(&self) {
+        let Some((raw, hook)) = hook_input() else {
+            return;
+        };
+        let reply = InboxAnswer::builder()
+            .ports(self.invocation.ports())
+            .env(&|key| env::var(key).ok())
+            .hook(hook)
+            .build()
+            .answer(&raw);
+        if let Some(reply) = reply
+            && print_reply(reply.text()).is_ok()
+        {
+            reply.shown();
+        }
     }
-}
 
-/// Ends `muster mcp add` or `remove` as `outcome` says: with the code of
-/// the agent's command that failed, or with muster's own failure.
-fn pass_through(outcome: Result<Option<i32>, CliError>) {
-    match outcome {
-        Ok(None) => {},
-        Ok(Some(code)) => exit(code),
-        Err(error) => fail_command(false, &error),
+    /// Serves muster to agents as an MCP server over stdio, blocking until the
+    /// connecting agent disconnects; with `print_config`, prints the paste-in
+    /// config snippet, which names no project, instead. Each call resolves its
+    /// project from the folder `--project` names, or else the current one, so a
+    /// folder registered later is found and one entry serves every project.
+    pub(super) fn serve_mcp(&self, print_config: bool, agent: Option<String>) {
+        if print_config {
+            emit_line(&self.invocation.ports().mcp_config(&this_binary()));
+            return;
+        }
+        let launch = self.invocation.store().and_then(|store| {
+            let cwd = self.invocation.cwd()?;
+            let base = if self.invocation.names_project() {
+                self.invocation
+                    .target(store.as_ref())?
+                    .root()
+                    .as_ref()
+                    .clone()
+            } else {
+                cwd.clone()
+            };
+            Ok(McpLaunch::builder()
+                .cwd(cwd)
+                .base(base)
+                .agent(agent)
+                .build())
+        });
+        let launch = match launch {
+            Ok(launch) => launch,
+            Err(error) => fail_command(false, &error),
+        };
+        if let Err(error) = self.invocation.ports().serve_mcp(launch) {
+            Self::fail_with(&error);
+        }
+    }
+
+    /// Runs the `muster mcp` action `command`: what an agent's hooks run, or its
+    /// plugin added or removed.
+    pub(super) fn mcp(&self, command: McpCommand) {
+        let project_given = self.invocation.project_flag().is_some();
+        match command {
+            McpCommand::Context => self.print_session_context(),
+            McpCommand::Guard => self.print_guard_answer(),
+            McpCommand::Inbox => self.print_inbox(),
+            McpCommand::Add(args) => {
+                Self::pass_through(register(args.agent(), PluginChange::Add, project_given));
+            },
+            McpCommand::Remove(args) => {
+                Self::pass_through(register(args.agent(), PluginChange::Remove, project_given));
+            },
+        }
+    }
+
+    /// Ends `muster mcp add` or `remove` as `outcome` says: with the code of
+    /// the agent's command that failed, or with muster's own failure.
+    fn pass_through(outcome: Result<Option<i32>, CliError>) {
+        match outcome {
+            Ok(None) => {},
+            Ok(Some(code)) => exit(code),
+            Err(error) => fail_command(false, &error),
+        }
     }
 }

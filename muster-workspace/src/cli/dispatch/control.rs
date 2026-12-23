@@ -8,9 +8,8 @@ use muster_domain::{process::ProcessState, project::Project, value::PositiveDura
 use muster_os::path::home_dir;
 use muster_protocol::service::{ProcessAction, WaitOutcome, WaitSpec, WaitStatus};
 
-use super::ending::{asking_first, project_or_fail, project_to_name};
+use super::dispatcher::Dispatcher;
 use crate::cli::{
-    command_line::invocation::Invocation,
     control::{
         process::named_or_chosen,
         process_args::ProcessArgs,
@@ -29,234 +28,229 @@ use crate::cli::{
 /// What an action came to, with why each failed process failed.
 type Acted = (ActionReport, Vec<FailureReason>);
 
-/// Prints `result` of an action, with why each failed process failed, into
-/// the frame `presenter` opened, its next step naming `project` when given,
-/// and exits with a failure when a process did not end up as asked; that
-/// code is set first, so an output that cannot be written keeps it.
-pub(super) fn finish_action(
-    presenter: Presenter,
-    json: bool,
-    project: Option<&Project>,
-    result: Result<Acted, CliError>,
-) {
-    match result {
-        Ok((report, reasons)) => {
-            finish_result(json, report.failed(), &report, |report| {
-                written(presenter.finish(&output::action_rows(
-                    report,
-                    &reasons,
-                    project,
-                    home_dir().as_deref(),
-                )));
-            });
-        },
-        Err(error) => fail_framed(presenter, json, &error),
+impl Dispatcher<'_> {
+    /// Prints `result` of an action, with why each failed process failed, into
+    /// the frame `presenter` opened, its next step naming `project` when given,
+    /// and exits with a failure when a process did not end up as asked; that
+    /// code is set first, so an output that cannot be written keeps it.
+    pub(super) fn finish_action(
+        presenter: Presenter,
+        json: bool,
+        project: Option<&Project>,
+        result: Result<Acted, CliError>,
+    ) {
+        match result {
+            Ok((report, reasons)) => {
+                finish_result(json, report.failed(), &report, |report| {
+                    written(presenter.finish(&output::action_rows(
+                        report,
+                        &reasons,
+                        project,
+                        home_dir().as_deref(),
+                    )));
+                });
+            },
+            Err(error) => fail_framed(presenter, json, &error),
+        }
     }
-}
 
-/// Runs `run` for `action` on the invocation's project through the service
-/// and prints its report through `presenter`: in a frame titled for the
-/// action and the project, with a spinner while its processes settle, at a
-/// terminal.
-fn act(
-    invocation: &Invocation<'_>,
-    presenter: Presenter,
-    json: bool,
-    action: Action,
-    run: impl FnOnce(
-        Presenter,
-        &ServiceClient,
-        &Project,
-        &mut dyn SettleWatch,
-    ) -> Result<ActionReport, CliError>,
-) {
-    let project = project_or_fail(invocation, json);
-    written(presenter.open(&output::action_title(action, project.name())));
-    let mut spinners = presenter.spinners();
-    let result = invocation.connect().and_then(|client| {
-        let report = run(presenter, &client, &project, &mut spinners)?;
-        let reasons = if json {
-            Vec::new()
-        } else {
-            crashed_runs_reasons(&client, &project, &report, presenter.reason_width())
+    /// Runs `run` for `action` on the invocation's project through the service
+    /// and prints its report through `presenter`: in a frame titled for the
+    /// action and the project, with a spinner while its processes settle, at a
+    /// terminal.
+    fn act(
+        &self,
+        presenter: Presenter,
+        json: bool,
+        action: Action,
+        run: impl FnOnce(
+            Presenter,
+            &ServiceClient,
+            &Project,
+            &mut dyn SettleWatch,
+        ) -> Result<ActionReport, CliError>,
+    ) {
+        let project = self.project_or_fail(json);
+        written(presenter.open(&output::action_title(action, project.name())));
+        let mut spinners = presenter.spinners();
+        let result = self.invocation.connect().and_then(|client| {
+            let report = run(presenter, &client, &project, &mut spinners)?;
+            let reasons = if json {
+                Vec::new()
+            } else {
+                Self::crashed_runs_reasons(&client, &project, &report, presenter.reason_width())
+            };
+            Ok((report, reasons))
+        });
+        drop(spinners);
+        Self::finish_action(presenter, json, self.project_to_name(&project), result);
+    }
+
+    /// Why each process whose run `report` found failed did, cut to `width`:
+    /// read only while the process still stands on that failed run, failed or
+    /// waiting to restart with the same last exit, so a run its policy has
+    /// since started never lends it a reason.
+    pub(super) fn crashed_runs_reasons(
+        client: &ServiceClient,
+        project: &Project,
+        report: &ActionReport,
+        width: usize,
+    ) -> Vec<FailureReason> {
+        let crashed: Vec<&ProcessOutcome> = report
+            .processes()
+            .iter()
+            .filter(|process| process.outcome() == Outcome::Crashed)
+            .collect();
+        if crashed.is_empty() {
+            return Vec::new();
+        }
+        let Ok(status) = process::status(client, project) else {
+            return Vec::new();
         };
-        Ok((report, reasons))
-    });
-    drop(spinners);
-    finish_action(
-        presenter,
-        json,
-        project_to_name(invocation, &project),
-        result,
-    );
-}
-
-/// Why each process whose run `report` found failed did, cut to `width`:
-/// read only while the process still stands on that failed run, failed or
-/// waiting to restart with the same last exit, so a run its policy has
-/// since started never lends it a reason.
-pub(super) fn crashed_runs_reasons(
-    client: &ServiceClient,
-    project: &Project,
-    report: &ActionReport,
-    width: usize,
-) -> Vec<FailureReason> {
-    let crashed: Vec<&ProcessOutcome> = report
-        .processes()
-        .iter()
-        .filter(|process| process.outcome() == Outcome::Crashed)
-        .collect();
-    if crashed.is_empty() {
-        return Vec::new();
-    }
-    let Ok(status) = process::status(client, project) else {
-        return Vec::new();
-    };
-    let failed = status.processes().iter().filter(|process| {
-        matches!(
-            process.state(),
-            ProcessState::Crashed | ProcessState::Restarting
-        ) && crashed.iter().any(|reported| {
-            reported.name() == process.name()
-                && reported
-                    .status()
-                    .as_ref()
-                    .and_then(|view| view.last_exit().clone())
-                    == process
-                        .last_exit()
+        let failed = status.processes().iter().filter(|process| {
+            matches!(
+                process.state(),
+                ProcessState::Crashed | ProcessState::Restarting
+            ) && crashed.iter().any(|reported| {
+                reported.name() == process.name()
+                    && reported
+                        .status()
                         .as_ref()
-                        .map(|exit| ExitView::from(exit.outcome()))
-        })
-    });
-    failure_reasons(client, project, failed, width)
-}
-
-/// Applies a lifecycle `action` to the process `target` names, or to the one
-/// chosen at a terminal when it names none.
-pub(super) fn control(invocation: &Invocation<'_>, target: &ProcessArgs, action: ProcessAction) {
-    let (name, json) = (target.name().clone(), target.json());
-    let presenter = asking_first(
-        Presenter::detect(json),
-        json,
-        name.is_none(),
-        Presenter::can_choose_process,
-    );
-    act(
-        invocation,
-        presenter,
-        json,
-        action.into(),
-        |presenter, client, project, watch| {
-            let pick = named_or_chosen(project, name.as_ref(), presenter);
-            process::control(client, project, pick, action, watch)
-        },
-    );
-}
-
-/// Starts or restarts the process `args` names, then, with `--wait`, waits
-/// for its new run to be ready.
-pub(super) fn start(invocation: &Invocation<'_>, args: StartArgs, action: ProcessAction) {
-    let timeout = *args.timeout();
-    if !args.wait() {
-        return control(invocation, args.target(), action);
+                        .and_then(|view| view.last_exit().clone())
+                        == process
+                            .last_exit()
+                            .as_ref()
+                            .map(|exit| ExitView::from(exit.outcome()))
+            })
+        });
+        failure_reasons(client, project, failed, width)
     }
-    let target = args.target();
-    let (name, json) = (target.name().clone(), target.json());
-    let presenter = asking_first(
-        Presenter::detect(json),
-        json,
-        name.is_none(),
-        Presenter::can_choose_process,
-    );
-    let project = project_or_fail(invocation, json);
-    let result = invocation.connect().and_then(|client| {
-        let name = named_or_chosen(&project, name.as_ref(), presenter)(&process::status(
-            &client, &project,
-        )?)?;
-        Ok(wait_through(
-            None,
-            None,
-            timeout.map(PositiveDuration::into_inner),
-            |spec| process::control_waiting(&client, &project, &name, action, spec),
-            |spec| process::wait(&client, &project, &name, spec),
-        )?)
-    });
-    finish_wait(json, project_to_name(invocation, &project), result);
-}
 
-/// Waits for what `args` names on its process, chosen at a terminal when it
-/// names none.
-pub(super) fn wait(invocation: &Invocation<'_>, args: WaitArgs) {
-    let json = args.json();
-    let presenter = asking_first(
-        Presenter::detect(json),
-        json,
-        args.name().is_none(),
-        Presenter::can_choose_process,
-    );
-    let until = condition(&args).unwrap_or_else(|error| fail_command(json, &error));
-    let project = project_or_fail(invocation, json);
-    let result = invocation.connect().and_then(|client| {
-        let name = named_or_chosen(&project, args.name().as_ref(), presenter)(&process::status(
-            &client, &project,
-        )?)?;
-        let send = |spec: &WaitSpec| process::wait(&client, &project, &name, spec);
-        Ok(wait_through(
-            until,
-            *args.since(),
-            args.timeout().map(PositiveDuration::into_inner),
-            send,
-            send,
-        )?)
-    });
-    finish_wait(json, project_to_name(invocation, &project), result);
-}
-
-/// Prints how a wait ended, its next step naming `project` when given, and
-/// exits with a failure unless it matched; that code is set first, so an
-/// output that cannot be written keeps it.
-fn finish_wait(json: bool, project: Option<&Project>, result: Result<WaitOutcome, CliError>) {
-    match result {
-        Ok(outcome) => {
-            let failed = outcome.status() != WaitStatus::Matched;
-            finish_result(json, failed, &WaitView::from(&outcome), |_| {
-                let rows = wait_rows(
-                    &outcome,
-                    project,
-                    home_dir().as_deref(),
-                    Presenter::Plain.reason_width(),
-                );
-                written(Presenter::Plain.body(&rows));
-            });
-        },
-        Err(error) => fail_command(json, &error),
+    /// Applies a lifecycle `action` to the process `target` names, or to the one
+    /// chosen at a terminal when it names none.
+    pub(super) fn control(&self, target: &ProcessArgs, action: ProcessAction) {
+        let (name, json) = (target.name().clone(), target.json());
+        let presenter = Self::asking_first(
+            Presenter::detect(json),
+            json,
+            name.is_none(),
+            Presenter::can_choose_process,
+        );
+        self.act(
+            presenter,
+            json,
+            action.into(),
+            |presenter, client, project, watch| {
+                let pick = named_or_chosen(project, name.as_ref(), presenter);
+                process::control(client, project, pick, action, watch)
+            },
+        );
     }
-}
 
-/// Starts the project's autostart processes, saying when it has none.
-pub(super) fn up(invocation: &Invocation<'_>, json: bool) {
-    act(
-        invocation,
-        Presenter::detect(json),
-        json,
-        Action::Up,
-        |_, client, project, watch| {
-            let none_autostart = !invocation
-                .store()?
-                .stack(project.root())?
-                .is_some_and(|stack| stack.autostarts_any());
-            Ok(process::up(client, project, watch)?.with_none_autostart(none_autostart))
-        },
-    );
-}
+    /// Starts or restarts the process `args` names, then, with `--wait`, waits
+    /// for its new run to be ready.
+    pub(super) fn start(&self, args: StartArgs, action: ProcessAction) {
+        let timeout = *args.timeout();
+        if !args.wait() {
+            return self.control(args.target(), action);
+        }
+        let target = args.target();
+        let (name, json) = (target.name().clone(), target.json());
+        let presenter = Self::asking_first(
+            Presenter::detect(json),
+            json,
+            name.is_none(),
+            Presenter::can_choose_process,
+        );
+        let project = self.project_or_fail(json);
+        let result = self.invocation.connect().and_then(|client| {
+            let name = named_or_chosen(&project, name.as_ref(), presenter)(&process::status(
+                &client, &project,
+            )?)?;
+            Ok(wait_through(
+                None,
+                None,
+                timeout.map(PositiveDuration::into_inner),
+                |spec| process::control_waiting(&client, &project, &name, action, spec),
+                |spec| process::wait(&client, &project, &name, spec),
+            )?)
+        });
+        Self::finish_wait(json, self.project_to_name(&project), result);
+    }
 
-/// Stops every process of the project.
-pub(super) fn down(invocation: &Invocation<'_>, json: bool) {
-    act(
-        invocation,
-        Presenter::detect(json),
-        json,
-        Action::Down,
-        |_, client, project, watch| Ok(process::down(client, project, watch)?),
-    );
+    /// Waits for what `args` names on its process, chosen at a terminal when it
+    /// names none.
+    pub(super) fn wait(&self, args: WaitArgs) {
+        let json = args.json();
+        let presenter = Self::asking_first(
+            Presenter::detect(json),
+            json,
+            args.name().is_none(),
+            Presenter::can_choose_process,
+        );
+        let until = condition(&args).unwrap_or_else(|error| fail_command(json, &error));
+        let project = self.project_or_fail(json);
+        let result = self.invocation.connect().and_then(|client| {
+            let name = named_or_chosen(&project, args.name().as_ref(), presenter)(
+                &process::status(&client, &project)?,
+            )?;
+            let send = |spec: &WaitSpec| process::wait(&client, &project, &name, spec);
+            Ok(wait_through(
+                until,
+                *args.since(),
+                args.timeout().map(PositiveDuration::into_inner),
+                send,
+                send,
+            )?)
+        });
+        Self::finish_wait(json, self.project_to_name(&project), result);
+    }
+
+    /// Prints how a wait ended, its next step naming `project` when given, and
+    /// exits with a failure unless it matched; that code is set first, so an
+    /// output that cannot be written keeps it.
+    fn finish_wait(json: bool, project: Option<&Project>, result: Result<WaitOutcome, CliError>) {
+        match result {
+            Ok(outcome) => {
+                let failed = outcome.status() != WaitStatus::Matched;
+                finish_result(json, failed, &WaitView::from(&outcome), |_| {
+                    let rows = wait_rows(
+                        &outcome,
+                        project,
+                        home_dir().as_deref(),
+                        Presenter::Plain.reason_width(),
+                    );
+                    written(Presenter::Plain.body(&rows));
+                });
+            },
+            Err(error) => fail_command(json, &error),
+        }
+    }
+
+    /// Starts the project's autostart processes, saying when it has none.
+    pub(super) fn up(&self, json: bool) {
+        self.act(
+            Presenter::detect(json),
+            json,
+            Action::Up,
+            |_, client, project, watch| {
+                let none_autostart = !self
+                    .invocation
+                    .store()?
+                    .stack(project.root())?
+                    .is_some_and(|stack| stack.autostarts_any());
+                Ok(process::up(client, project, watch)?.with_none_autostart(none_autostart))
+            },
+        );
+    }
+
+    /// Stops every process of the project.
+    pub(super) fn down(&self, json: bool) {
+        self.act(
+            Presenter::detect(json),
+            json,
+            Action::Down,
+            |_, client, project, watch| Ok(process::down(client, project, watch)?),
+        );
+    }
 }

@@ -1089,7 +1089,8 @@ hooks resolve (see [Agent names](#agent-names)), as `message_agents` and
 `muster message agents` list it; a recipient that does not read as such
 an id, exactly as typed, is refused. One never seen is accepted, and the
 send says so with `seen: false`. A body is not blank and holds at most
-2000 bytes. The sender is the agent's id, or the muster CLI for
+2000 bytes; the control characters in it, but for line breaks, are shown
+escaped by the listings. The sender is the agent's id, or the muster CLI for
 `muster message send`, which anyone on the machine can run, so no sender
 is verified. Messages and the agents seen are kept for 7 days, and at most
 10,000 messages on the machine, the oldest dropped past that, pruned on
@@ -1184,7 +1185,8 @@ it sent them over an hour ago, by name and nothing of the bodies.
 
 `muster wakes` lists the newest 500 wakes: each send's wake and the retry that
 ended a wait, with how far it got. Retries that still find the agent working
-are not logged.
+are not logged. The log is the machine's, so `muster wakes` refuses
+`--project`.
 
 A reply wakes its recipient like any other message, so two agents can keep
 each other going. muster does not cap that: the letter tells each agent to

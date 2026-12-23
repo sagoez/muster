@@ -1,8 +1,8 @@
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Delivery, EntryPage, EntryPosition, Message, Outgoing, SeenAgent, Sent,
-        SentMessage,
+        AgentId, Author, Delivery, EntryPage, EntryPosition, Message, Outgoing, Reach, SeenAgent,
+        Sent, SentMessage, WakeAttempt, WakeRecord,
     },
     terminal_workspace::PaneAddress,
     value::{EpochSeconds, ProjectRoot},
@@ -23,6 +23,24 @@ pub trait Mailbox {
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.
     fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError>;
+
+    /// Records that a wake of `recipient`'s mail got as far as `reach` on
+    /// its `attempt`, keeping only the newest of the records.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be written.
+    fn record_wake(
+        &self,
+        recipient: &AgentId,
+        reach: Reach,
+        attempt: WakeAttempt,
+    ) -> Result<(), ConfigError>;
+
+    /// At most `limit` of the recorded wakes, newest first.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read or parsed.
+    fn recent_wakes(&self, limit: usize) -> Result<Vec<WakeRecord>, ConfigError>;
 
     /// Gives up the wake of `recipient`'s mail that the message at `claim`
     /// took, as a wake that reached no one does, so the next send tries

@@ -4,8 +4,8 @@ use muster_domain::{
     config::ConfigError,
     coordination::{
         AgentId, Author, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX, MESSAGE_RETENTION,
-        MESSAGES_KEPT_MAX, Message, MessageBody, MessageKind, Outgoing, SeenAgent, Sent,
-        SentMessage, WAKE_CLAIM_LIFETIME,
+        MESSAGES_KEPT_MAX, Message, MessageBody, MessageKind, Outgoing, Reach, SeenAgent, Sent,
+        SentMessage, WAKE_CLAIM_LIFETIME, WakeAttempt, WakeRecord,
     },
     port::Mailbox,
     terminal_workspace::PaneAddress,
@@ -490,6 +490,19 @@ impl Mailbox for SqliteStore {
                 forgotten,
             )
         })
+    }
+
+    fn record_wake(
+        &self,
+        recipient: &AgentId,
+        reach: Reach,
+        attempt: WakeAttempt,
+    ) -> Result<(), ConfigError> {
+        self.insert_wake(recipient, reach, attempt)
+    }
+
+    fn recent_wakes(&self, limit: usize) -> Result<Vec<WakeRecord>, ConfigError> {
+        self.select_wakes(limit)
     }
 
     fn release_wake(&self, recipient: &AgentId, claim: EntryPosition) -> Result<(), ConfigError> {

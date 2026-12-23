@@ -5,7 +5,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use muster_domain::{
-    coordination::{MailArrival, Woken},
+    coordination::{MailArrival, Reach, WakeAttempt, Woken},
     port::Mailbox,
 };
 
@@ -102,7 +102,23 @@ impl WakeRetrier {
     fn tried_again(held: &Pending, deps: &WakeDeps) -> bool {
         Instant::now() < held.until
             && Self::mail_waits(deps.mailbox.as_ref(), &held.arrival)
-            && deps.waker.wake(&held.arrival) == Woken::Busy
+            && Self::retried(held, deps) == Woken::Busy
+    }
+
+    /// Wakes `held`'s agent again and logs how far it got unless it is still
+    /// mid-turn, which the send already logged, so a long wait fills the log
+    /// with nothing new; a log that cannot be written leaves the wake as it
+    /// was.
+    fn retried(held: &Pending, deps: &WakeDeps) -> Woken {
+        let woken = deps.waker.wake(&held.arrival);
+        if woken != Woken::Busy {
+            let _ = deps.mailbox.record_wake(
+                held.arrival.recipient(),
+                Reach::of(Some(woken)),
+                WakeAttempt::Retry,
+            );
+        }
+        woken
     }
 
     /// Whether `arrival`'s agent still has mail it has not read. A mailbox
@@ -119,7 +135,7 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Author, MessageBody, Outgoing,
+            AgentId, Author, MessageBody, Outgoing, Reach, WakeAttempt,
             testing::{FakeMailbox, RecordingWaker},
         },
         port::Mailbox,
@@ -204,6 +220,31 @@ mod tests {
 
         assert_eq!(wakes_after_quiet(&waker), settled);
         assert!(waker.woken().iter().all(|woken| *woken == arrival()));
+    }
+
+    /// A retry that still finds the agent mid-turn logs nothing; the one that
+    /// ends the wait is logged with how it ended.
+    #[test]
+    fn only_the_retry_that_ends_the_wait_is_logged() {
+        let waker = Arc::new(RecordingWaker::default());
+        waker.reach(Woken::Busy);
+        let mailbox = mailbox(true);
+        let retrier = retrier(&waker, &mailbox, AMPLE);
+
+        retrier.retry(arrival());
+        wait_until("two tries", || waker.woken().len() >= 2);
+        waker.reach(Woken::Agent);
+        wait_until("the agent reached", || {
+            mailbox
+                .recent_wakes(usize::MAX)
+                .unwrap()
+                .iter()
+                .any(|wake| wake.reach() == Reach::Prompted)
+        });
+
+        let wakes = mailbox.recent_wakes(usize::MAX).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].attempt(), WakeAttempt::Retry);
     }
 
     /// An agent that read its mail while busy is never woken for nothing.

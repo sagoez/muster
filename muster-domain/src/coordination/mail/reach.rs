@@ -1,6 +1,6 @@
 use strum::Display;
 
-use crate::coordination::{NoticeReason, Woken};
+use crate::coordination::{NoticeReason, ReachKind, Woken};
 
 /// How far a send got in making its mail known to the recipient.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
@@ -32,6 +32,29 @@ impl Reach {
             Some(Woken::User(reason)) => Self::NotifiedUser(reason),
             Some(Woken::Busy) => Self::MidTurn,
             Some(Woken::Nobody) => Self::Unreachable,
+        }
+    }
+
+    /// How far the send got, without any reason.
+    pub fn kind(self) -> ReachKind {
+        match self {
+            Self::Queued => ReachKind::Queued,
+            Self::Prompted => ReachKind::Prompted,
+            Self::NotifiedUser(_) => ReachKind::NotifiedUser,
+            Self::MidTurn => ReachKind::MidTurn,
+            Self::Unreachable => ReachKind::Unreachable,
+        }
+    }
+
+    /// The reach `kind` names, with `reason` for a notice; none for a notice
+    /// without one.
+    pub fn from_parts(kind: ReachKind, reason: Option<NoticeReason>) -> Option<Self> {
+        match (kind, reason) {
+            (ReachKind::NotifiedUser, reason) => reason.map(Self::NotifiedUser),
+            (ReachKind::Queued, _) => Some(Self::Queued),
+            (ReachKind::Prompted, _) => Some(Self::Prompted),
+            (ReachKind::MidTurn, _) => Some(Self::MidTurn),
+            (ReachKind::Unreachable, _) => Some(Self::Unreachable),
         }
     }
 

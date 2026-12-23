@@ -200,8 +200,8 @@ What each part does:
   `PendingIdleStops` from a thread of its own, is how each process last
   ended, which agent edits it raised and when each project's last shell
   left; through `Mailbox` and `MailWaker`, the `WakeRetrier` thread reads
-  whether mail still waits and tries the wake of an agent that was mid-turn
-  again; through `ShellRegistry` it deletes the record and notes of each
+  whether mail still waits, tries the wake of an agent that was mid-turn
+  again and logs the retry that ends the wait (`wake_log`, newest 500); through `ShellRegistry` it deletes the record and notes of each
   shell that has ended. Shell occupancy lives in the loop (`Occupancy`, in
   `muster-domain/src/occupancy`); a `ShellSweeper` thread checks that
   reported shells are alive, deletes the files of the ended ones and posts

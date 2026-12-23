@@ -274,6 +274,7 @@ settings.
 | `muster message [--to AGENT]` | List the messages agents sent each other on this machine, oldest first, paged with `--limit` and `--cursor` (see [Mail](#mail)) |
 | `muster message send <agent> <body>` | Send an agent a message, which its hooks show it, credited to the muster CLI |
 | `muster message agents` | List the agents seen in the last 24 hours, the most recently seen first |
+| `muster wakes [--limit N]` | List how the newest wakes of agents' mail went: prompted, mid-turn or the user told and why, each marked as a send's wake or the service's retry; the newest 500 are kept |
 | `muster worktrees [--remove]` | List the project's git worktrees, each marked main, safe (clean, every commit on a remote), dirty or unpushed; `--remove` removes every safe one and never a dirty or unpushed one |
 | `muster ledger [--todo ID] [--agent A] [--kind K]` | List what agents recorded about their work in this project, oldest first, paged with `--limit` and `--cursor` |
 | `muster coordination export\|import` | Move the coordination state as YAML |
@@ -1174,6 +1175,10 @@ shown by its hooks on its next step, and the running service also tries the
 wake again every 5 seconds for 10 minutes, nudging the agent once it idles
 while mail still waits; with no service running, the mail waits for the
 agent's next prompt or the next send to it.
+
+`muster wakes` lists the newest 500 wakes: each send's wake and the retry that
+ended a wait, with how far it got. Retries that still find the agent working
+are not logged.
 
 A reply wakes its recipient like any other message, so two agents can keep
 each other going. muster does not cap that: the letter tells each agent to

@@ -10,8 +10,8 @@ use super::guarded::lock;
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Delivery, EntryPage, EntryPosition, Message, MessageKind, Outgoing,
-        SeenAgent, Sent, SentMessage, WAKE_CLAIM_LIFETIME,
+        AgentId, Author, Delivery, EntryPage, EntryPosition, Message, MessageKind, Outgoing, Reach,
+        SeenAgent, Sent, SentMessage, WAKE_CLAIM_LIFETIME, WakeAttempt, WakeRecord,
     },
     port::Mailbox,
     terminal_workspace::PaneAddress,
@@ -39,6 +39,8 @@ pub struct FakeMailbox {
     panes: Mutex<HashMap<AgentId, PaneAddress>>,
     /// Each agent's standing wake claim: the message that took it and when.
     wake_claims: Mutex<HashMap<AgentId, (EntryPosition, EpochSeconds)>>,
+    /// Every wake recorded, oldest first.
+    wakes: Mutex<Vec<WakeRecord>>,
     /// The time the fake reads, the epoch until moved.
     clock: AtomicU64,
 }
@@ -135,6 +137,33 @@ impl Mailbox for FakeMailbox {
             .claims_wake(recipient_seen && self.claim_wake(message.recipient(), id))
             .forgotten(lock(&self.forgetting).drain(..).collect())
             .build())
+    }
+
+    fn record_wake(
+        &self,
+        recipient: &AgentId,
+        reach: Reach,
+        attempt: WakeAttempt,
+    ) -> Result<(), ConfigError> {
+        self.refusal()?;
+        let record = WakeRecord::builder()
+            .at(self.now())
+            .recipient(recipient.clone())
+            .reach(reach)
+            .attempt(attempt)
+            .build();
+        lock(&self.wakes).push(record);
+        Ok(())
+    }
+
+    fn recent_wakes(&self, limit: usize) -> Result<Vec<WakeRecord>, ConfigError> {
+        self.refusal()?;
+        Ok(lock(&self.wakes)
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect())
     }
 
     fn release_wake(&self, recipient: &AgentId, claim: EntryPosition) -> Result<(), ConfigError> {

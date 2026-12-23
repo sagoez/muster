@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use getset::Getters;
 use typed_builder::TypedBuilder;
@@ -139,9 +139,19 @@ pub fn claimable(todos: &[Todo], now: EpochSeconds) -> impl Iterator<Item = &Tod
         .filter(move |todo| todo.is_claimable(now, |id| done.get(id).copied()))
 }
 
+/// The todos among `todos` that someone waits on, named in `waited`, and an
+/// agent can claim at `now`, oldest first.
+pub fn ready_among<'a>(
+    todos: &'a [Todo],
+    waited: &'a HashSet<TodoId>,
+    now: EpochSeconds,
+) -> impl Iterator<Item = &'a Todo> {
+    claimable(todos, now).filter(move |todo| waited.contains(todo.id()))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::HashSet, slice, time::Duration};
 
     use super::*;
 
@@ -246,6 +256,72 @@ mod tests {
         let ids: Vec<_> = claimable(&all, at(50)).map(Todo::id).collect();
 
         assert_eq!(ids, vec![open.id(), ready.id(), orphan.id(), stale.id()]);
+    }
+
+    /// The ids of the todos `ready_among` yields from `all` for `waited`.
+    fn ready(all: &[Todo], waited: &[&Todo], now: EpochSeconds) -> Vec<TodoId> {
+        let waited: HashSet<TodoId> = waited.iter().map(|todo| todo.id().clone()).collect();
+        ready_among(all, &waited, now)
+            .map(|todo| todo.id().clone())
+            .collect()
+    }
+
+    /// A todo with two blockers is ready only once the second is done.
+    #[test]
+    fn ready_among_waits_for_the_last_of_two_blockers() {
+        let first = todo(TodoStatus::Done, vec![], None);
+        let second = todo(TodoStatus::Pending, vec![], None);
+        let waited = todo(
+            TodoStatus::Pending,
+            vec![first.id().clone(), second.id().clone()],
+            None,
+        );
+        let blocked = vec![first.clone(), second.clone(), waited.clone()];
+        assert!(ready(&blocked, &[&waited], at(50)).is_empty());
+
+        let second_done = todo_with_id(&second, TodoStatus::Done);
+        let unblocked = vec![first, second_done, waited.clone()];
+        assert_eq!(ready(&unblocked, &[&waited], at(50)), [waited.id().clone()]);
+    }
+
+    /// A claimable todo no one waits on is never yielded.
+    #[test]
+    fn ready_among_skips_todos_no_one_waits_on() {
+        let open = todo(TodoStatus::Pending, vec![], None);
+        assert!(ready(&[open], &[], at(50)).is_empty());
+    }
+
+    /// A blocker that no longer exists does not hold the todo back.
+    #[test]
+    fn ready_among_counts_a_deleted_blocker_as_done() {
+        let done = todo(TodoStatus::Done, vec![], None);
+        let waited = todo(
+            TodoStatus::Pending,
+            vec![done.id().clone(), TodoId::generate().unwrap()],
+            None,
+        );
+        let all = vec![done, waited.clone()];
+        assert_eq!(ready(&all, &[&waited], at(50)), [waited.id().clone()]);
+    }
+
+    /// A todo whose blockers are done but another agent holds is not ready.
+    #[test]
+    fn ready_among_skips_a_todo_held_by_another() {
+        let held = todo(TodoStatus::InProgress, vec![], Some(("claude", 100)));
+        assert!(ready(slice::from_ref(&held), &[&held], at(50)).is_empty());
+    }
+
+    /// `of` with its status set to `status`.
+    fn todo_with_id(of: &Todo, status: TodoStatus) -> Todo {
+        Todo::builder()
+            .id(of.id().clone())
+            .title(of.title().clone())
+            .status(status)
+            .deps(of.deps().clone())
+            .claim(None)
+            .author(Author::human())
+            .updated_at(at(0))
+            .build()
     }
 
     /// Another agent's live lease refuses a change unless it forces; the

@@ -110,7 +110,7 @@ vendor-web:
         cp "$work/simple-icons/icons/$slug.svg" "$assets/icons/brands/$slug.svg"
     done
     cp "$work/simple-icons/LICENSE.md" "$assets/icons/brands/LICENSE.txt"
-    for icon in folder-open sticky-note check refresh-cw triangle-alert circle-x loader-circle circle-check circle-pause x square-terminal bot user pause eye-off; do
+    for icon in folder-open sticky-note check refresh-cw triangle-alert circle-x loader-circle circle-check circle-pause x square-terminal bot user pause eye-off message-square scroll-text megaphone arrow-left; do
         cp "$work/lucide-static/icons/$icon.svg" "$assets/icons/lucide/$icon.svg"
     done
     cp "$work/lucide-static/icons/square-terminal.svg" "$assets/icons/brands/terminal.svg"
@@ -140,10 +140,12 @@ demo-view:
     NODE_VERSION={{node_version}} docs/view-demo/record/record.sh
     NODE_VERSION={{node_version}} docs/view-demo/edit/render.sh
 
-# Set the release version of every crate and its sibling pins.
+# Set the release version of every crate, its sibling pins and the agents' plugin.
 bump version:
     sed -i -E '/^\[workspace\.package\]/,/^\[/ s/^version = ".*"/version = "{{version}}"/' Cargo.toml
     sed -i -E 's/^(muster-[a-z]+ = \{ path = "[^"]+", version = )"=[^"]+"/\1"={{version}}"/' Cargo.toml
+    sed -i -E 's/^  "version": "[^"]+"/  "version": "{{version}}"/' plugin/.claude-plugin/plugin.json
+    sed -i -E 's/^      "version": "[^"]+"/      "version": "{{version}}"/' .claude-plugin/marketplace.json
     cargo update --workspace
 
 # Everything CI enforces, in its order.

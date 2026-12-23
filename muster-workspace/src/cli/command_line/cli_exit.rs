@@ -1,5 +1,11 @@
+use std::sync::atomic::{AtomicI32, Ordering};
+
 use muster_client::FailureKind;
 use strum::EnumIter;
+
+/// The code the command ends with if a write fails, set before a failed
+/// outcome is written so a closed reader cannot turn it into success.
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
 /// What a command's exit code says about how it ended, so a script can tell
 /// a failed action from an unreachable service or a typo.
@@ -34,6 +40,17 @@ impl CliExit {
             Self::InvalidInput => 4,
             Self::Interrupted => 130,
         }
+    }
+
+    /// Sets the code the command ends with, before what it reports is
+    /// written.
+    pub fn set(self) {
+        EXIT_CODE.store(self.code(), Ordering::Relaxed);
+    }
+
+    /// The code [`Self::set`] left, success by default.
+    pub fn current_code() -> i32 {
+        EXIT_CODE.load(Ordering::Relaxed)
     }
 }
 

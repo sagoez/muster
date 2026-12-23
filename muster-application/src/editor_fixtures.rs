@@ -3,6 +3,7 @@ use std::{path::PathBuf, time::Duration};
 use muster_domain::{
     color_scheme::ColorScheme,
     config::{McpStackEdits, ProcessDraft, ProcessSpec, Registration},
+    coordination::MailTrust,
     process::{RestartPolicy, StopSignal},
     project::Project,
     pty::PtySize,
@@ -50,6 +51,7 @@ pub(super) fn settings() -> Settings {
         .default_stop_grace(grace(7))
         .mcp_stack_edits(McpStackEdits::Allow)
         .idle_stop("30m".parse().unwrap())
+        .mail_trust(MailTrust::Information)
         .build()
 }
 

@@ -6,8 +6,8 @@ use muster_domain::{
 use rusqlite::params;
 
 use crate::{
-    sqlite_store::{SqliteStore, db_error, duration_from_millis, duration_millis},
-    state::project_rows::find_project,
+    sql::Field, sqlite_store::SqliteStore, state::project_rows::ProjectRows,
+    store_error::StoreError,
 };
 
 /// What a pending idle stop's leave time is called in a refusal.
@@ -22,19 +22,19 @@ impl PendingIdleStops for SqliteStore {
                      JOIN projects ON projects.id = pending_idle_stops.project_id \
                      ORDER BY projects.root",
                 )
-                .map_err(db_error)?;
-            let mut rows = statement.query([]).map_err(db_error)?;
+                .map_err(StoreError::sqlite)?;
+            let mut rows = statement.query([]).map_err(StoreError::sqlite)?;
             let mut stops = Vec::new();
-            while let Some(row) = rows.next().map_err(db_error)? {
-                let root: String = row.get(0).map_err(db_error)?;
-                let left_ms: i64 = row.get(1).map_err(db_error)?;
+            while let Some(row) = rows.next().map_err(StoreError::sqlite)? {
+                let root: String = row.get(0).map_err(StoreError::sqlite)?;
+                let left_ms: i64 = row.get(1).map_err(StoreError::sqlite)?;
                 let Ok(project) = ProjectRoot::try_new(PathBuf::from(root)) else {
                     continue;
                 };
                 stops.push(
                     PendingIdleStop::builder()
                         .project(project)
-                        .left_at(UNIX_EPOCH + duration_from_millis(LEFT_AT, left_ms)?)
+                        .left_at(UNIX_EPOCH + Field(LEFT_AT).duration(left_ms)?)
                         .build(),
                 );
             }
@@ -43,14 +43,13 @@ impl PendingIdleStops for SqliteStore {
     }
 
     fn arm_idle_stop(&self, stop: &PendingIdleStop) -> Result<(), ConfigError> {
-        let left_ms = duration_millis(
-            LEFT_AT,
+        let left_ms = Field(LEFT_AT).millis(
             stop.left_at()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default(),
         )?;
         self.write(|conn| {
-            let Some((project_id, _)) = find_project(conn, stop.project())? else {
+            let Some((project_id, _)) = ProjectRows::new(conn).find(stop.project())? else {
                 return Ok(());
             };
             conn.execute(
@@ -58,21 +57,21 @@ impl PendingIdleStops for SqliteStore {
                  ON CONFLICT (project_id) DO UPDATE SET left_at_ms = excluded.left_at_ms",
                 params![project_id, left_ms],
             )
-            .map_err(db_error)?;
+            .map_err(StoreError::sqlite)?;
             Ok(())
         })
     }
 
     fn clear_idle_stop(&self, root: &ProjectRoot) -> Result<(), ConfigError> {
         self.write(|conn| {
-            let Some((project_id, _)) = find_project(conn, root)? else {
+            let Some((project_id, _)) = ProjectRows::new(conn).find(root)? else {
                 return Ok(());
             };
             conn.execute(
                 "DELETE FROM pending_idle_stops WHERE project_id = ?1",
                 params![project_id],
             )
-            .map_err(db_error)?;
+            .map_err(StoreError::sqlite)?;
             Ok(())
         })
     }

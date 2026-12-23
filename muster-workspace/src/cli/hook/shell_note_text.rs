@@ -1,50 +1,64 @@
 //! The lines a shell's hook prints at its next prompt for what the service
 //! said about its entering a project.
 
-use muster_domain::value::printable;
+use std::fmt::{self, Display, Formatter};
+
+use muster_domain::{
+    text::{ListForm, ValueList},
+    value::printable,
+};
 use muster_protocol::service::ShellNote;
 
-use crate::cli::status::block_hint::block_hint;
+use crate::cli::status::SupervisedHolder;
 
 /// Opens every line, so a person sees which program spoke.
 const NOTE_PREFIX: &str = "muster:";
 /// Before the processes entering a project started.
 const STARTING: &str = "starting";
-/// Between the processes named on a line.
-const NAME_SEPARATOR: &str = ", ";
 /// Between a refusal and how to free the port it names.
 const HINT_SEPARATOR: &str = "; ";
 
-/// One printable line per note: what entering a project started, and each
-/// process it would have started that was refused, with how to free a held
-/// port. Every line is made printable, so no name or command line a note
-/// carries can drive the terminal.
-pub fn note_lines(notes: &[ShellNote]) -> Vec<String> {
-    notes
-        .iter()
-        .map(|note| printable(&format!("{NOTE_PREFIX} {}", note_text(note))))
-        .collect()
+/// What a note says, after the prefix: `shop: starting api, worker`, or
+/// `shop: web did not start: ...; `muster down -p admin` frees it`.
+#[derive(Clone, Copy, Debug)]
+pub struct NoteText<'a>(&'a ShellNote);
+
+impl Display for NoteText<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ShellNote::Started { project, names } => {
+                write!(
+                    f,
+                    "{project}: {STARTING} {}",
+                    ValueList::of_values(names).written(ListForm::Commas)
+                )
+            },
+            ShellNote::Refused { project, refusal } => {
+                let refused = format!("{project}: {} {}", refusal.name(), refusal.reason());
+                match refusal
+                    .block()
+                    .as_ref()
+                    .and_then(SupervisedHolder::of_block)
+                    .and_then(|holder| holder.freeing_hint(project))
+                {
+                    Some(hint) => write!(f, "{refused}{HINT_SEPARATOR}{hint}"),
+                    None => f.write_str(&refused),
+                }
+            },
+        }
+    }
 }
 
-/// What `note` says, after the prefix: `shop: starting api, worker`, or
-/// `shop: web did not start: ...; `muster down -p admin` frees it`.
-fn note_text(note: &ShellNote) -> String {
-    match note {
-        ShellNote::Started { project, names } => {
-            let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-            format!("{project}: {STARTING} {}", names.join(NAME_SEPARATOR))
-        },
-        ShellNote::Refused { project, refusal } => {
-            let refused = format!("{project}: {} {}", refusal.name(), refusal.reason());
-            match refusal
-                .block()
-                .as_ref()
-                .and_then(|block| block_hint(block, project))
-            {
-                Some(hint) => format!("{refused}{HINT_SEPARATOR}{hint}"),
-                None => refused,
-            }
-        },
+impl<'a> NoteText<'a> {
+    /// One printable line per note: what entering a project started, and each
+    /// process it would have started that was refused, with how to free a held
+    /// port. Every line is made printable, so no name or command line a note
+    /// carries can drive the terminal.
+    pub fn lines(notes: &'a [ShellNote]) -> Vec<String> {
+        notes
+            .iter()
+            .map(|note| printable(&format!("{NOTE_PREFIX} {}", NoteText(note))))
+            .collect()
     }
 }
 
@@ -129,7 +143,7 @@ mod tests {
             },
         ];
 
-        insta::assert_snapshot!(note_lines(&notes).join("\n"));
+        insta::assert_snapshot!(NoteText::lines(&notes).join("\n"));
     }
 
     /// A control character a holder's command line or a refusal's reason
@@ -137,7 +151,7 @@ mod tests {
     /// one line.
     #[test]
     fn control_characters_in_a_note_are_escaped() {
-        let lines = note_lines(&[
+        let lines = NoteText::lines(&[
             blocked(outsider("evil\u{1b}]0;owned\u{7}\nrm -rf ~")),
             ShellNote::Refused {
                 project: project("shop"),
@@ -165,7 +179,7 @@ mod tests {
     fn a_huge_holder_command_line_is_cut_in_its_note() {
         let huge = "x".repeat(OCCUPANT_COMMAND_MAX_CHARS * 1000);
 
-        let lines = note_lines(&[blocked(outsider(&huge))]);
+        let lines = NoteText::lines(&[blocked(outsider(&huge))]);
 
         let shown = format!(
             "{}{OCCUPANT_COMMAND_CUT}",

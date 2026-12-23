@@ -1,11 +1,14 @@
 use std::time::{Instant, SystemTime};
 
 use crossbeam_channel::Sender;
-use muster_domain::{coordination::Scratchpad, value::ProjectRoot};
+use muster_domain::{
+    coordination::{Message, Scratchpad},
+    value::ProjectRoot,
+};
 
 use super::subscription::Subscription;
 use crate::floor::{
-    EventsReading, LocatedLog, LogReading, LogWatch, ProjectsReading, StatusReading,
+    EventsReading, LedgerReading, LocatedLog, LogReading, LogWatch, ProjectsReading, StatusReading,
 };
 
 /// What reaches the hub, the one owner of the floor: a reading from a
@@ -25,6 +28,8 @@ pub enum HubEvent {
     /// A page of the service's events, read after a cursor, or a gap
     /// standing for events lost while it could not be read.
     Events(EventsReading),
+    /// The newest messages agents sent each other, newest first.
+    Mail(Vec<Message>),
     /// One project's notes.
     Notes {
         /// The project's folder.
@@ -32,6 +37,8 @@ pub enum HubEvent {
         /// Its notes, with their bodies.
         notes: Vec<Scratchpad>,
     },
+    /// One project's ledger.
+    Ledger(LedgerReading),
     /// The watched logs' stats.
     Logs {
         /// When they were statted.

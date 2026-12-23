@@ -9,11 +9,12 @@ use muster_client::{
 };
 use muster_domain::{
     config::ConfigError,
-    coordination::Author,
+    coordination::{Author, MailImageError, MessageBodyError, lock_name_form},
     value::{
         COMMAND_MAX_CHARS, CommandLineError, DESCRIPTION_MAX_CHARS, DescriptionError, NameProblem,
         ProcessName, ProcessNameError, ProjectName, ProjectRoot, printable, refused_name,
     },
+    worktree::WorktreeError,
 };
 use muster_protocol::{
     holder::{HolderError, PatternError},
@@ -46,25 +47,6 @@ pub const RUN_NAME_HINT: &str = "; pass --name to choose another";
 /// What `projects add` registers instead of a folder it refuses.
 const OWN_FOLDER_HINT: &str = "`muster projects add` takes a project's own folder, inside \
                                your home folder and holding no other project";
-
-/// Why `projects add` does not register `dir`: a folder inside a project is
-/// covered by it already, and any other refused folder cannot be one.
-fn refused_registration(dir: &Path, why: &RefusedFolder) -> String {
-    match why {
-        RefusedFolder::InsideProject(project) => ConfigError::InsideProject {
-            dir: dir.to_path_buf(),
-            project: project.clone(),
-        }
-        .to_string(),
-        RefusedFolder::FilesystemRoot
-        | RefusedFolder::Home
-        | RefusedFolder::AboveHome
-        | RefusedFolder::HoldsProject(_) => format!(
-            "{} is {why}, which cannot be a muster project; {OWN_FOLDER_HINT}",
-            dir.display()
-        ),
-    }
-}
 
 /// A failure while executing a CLI command.
 #[derive(Debug, Error)]
@@ -102,7 +84,7 @@ pub enum CliError {
         why: RefusedFolder,
     },
     /// `projects add` was given a folder it does not register.
-    #[error("{}", refused_registration(dir, why))]
+    #[error("{}", Self::refused_registration(dir, why))]
     RefusedRegistration {
         /// The folder.
         dir: PathBuf,
@@ -162,7 +144,7 @@ pub enum CliError {
         expires_in: Duration,
     },
     /// A lock name was not 1 to 64 characters of `[a-z0-9._-]`.
-    #[error("'{0}' is not a valid lock name; use 1 to 64 of a-z, 0-9, '.', '_' and '-'")]
+    #[error("'{0}' is not a valid lock name; use {form}", form = lock_name_form())]
     InvalidLockName(String),
     /// A key-value key was blank or whitespace-only.
     #[error("'{0}' is not a valid key")]
@@ -170,6 +152,19 @@ pub enum CliError {
     /// No value is stored under the requested key.
     #[error("no value '{0}'")]
     UnknownValue(String),
+    /// A message's recipient is no name an agent could have, exactly as
+    /// typed.
+    #[error(
+        "'{}' is not an agent's name; `muster message agents` lists them",
+        refused_name(.0)
+    )]
+    InvalidRecipient(String),
+    /// A message is blank or longer than one may be.
+    #[error(transparent)]
+    InvalidMessage(MessageBodyError),
+    /// A message cannot carry the image it was given.
+    #[error(transparent)]
+    Image(#[from] MailImageError),
     /// The derived or given process name, escaped, was empty or held a
     /// control character.
     #[error("'{name}' is not a valid process name: it {problem}")]
@@ -207,8 +202,11 @@ pub enum CliError {
     #[error(transparent)]
     Config(#[from] ConfigError),
     /// Talking to the service failed.
-    #[error("{}", client_message(.0))]
+    #[error("{}", Self::client_message(.0))]
     Client(#[from] ClientError),
+    /// A project's git worktrees could not be read.
+    #[error(transparent)]
+    Worktrees(#[from] WorktreeError),
     /// A process of the project already has the name being added.
     #[error(
         "a process named {} already exists in {project}{hint}",
@@ -280,10 +278,6 @@ pub enum CliError {
     /// in a shell script.
     #[error(transparent)]
     Unhookable(#[from] HookScriptError),
-    /// An agent other than Claude Code was asked for a scope other than the
-    /// user's.
-    #[error("{0} takes MCP servers for the user only; drop --scope or pass --scope user")]
-    UserScopeOnly(&'static str),
     /// The agent's own CLI, or what it needs to start, was not found.
     #[error("could not run {program}: {source}; once it is installed, run: {command}")]
     AgentMissing {
@@ -438,6 +432,7 @@ impl CliError {
             Self::UnknownProject(_) | Self::NotAProject { .. } => FailureKind::UnknownProject,
             Self::Config(error) => FailureKind::from(error),
             Self::Client(error) => error.kind(),
+            Self::Worktrees(_) => FailureKind::Io,
             Self::NothingRunning(_) => FailureKind::NotRunning,
             Self::OlderState(_)
             | Self::HeldByOther { .. }
@@ -454,7 +449,6 @@ impl CliError {
             Self::UnknownTodo(_) => FailureKind::UnknownTodo,
             Self::UnknownValue(_) => FailureKind::UnknownKey,
             Self::OpenFailed { .. } => FailureKind::WorkspaceFailed,
-            Self::UserScopeOnly(_) => FailureKind::InvalidInput,
             Self::AgentMissing { .. } | Self::AgentNotRunnable { .. } | Self::BinaryGone(_) => {
                 FailureKind::Io
             },
@@ -463,7 +457,8 @@ impl CliError {
             | Self::AttachLost { .. }
             | Self::ReadFile { .. }
             | Self::WriteFile { .. }
-            | Self::CurrentDir(_) => FailureKind::Io,
+            | Self::CurrentDir(_)
+            | Self::Image(MailImageError::NotKept(_)) => FailureKind::Io,
             Self::Usage(_) | Self::Cancelled | Self::NothingToChange | Self::NeedsYes(_) => {
                 FailureKind::Usage
             },
@@ -481,6 +476,9 @@ impl CliError {
             | Self::InvalidCursor(_)
             | Self::InvalidLockName(_)
             | Self::InvalidKvKey(_)
+            | Self::InvalidRecipient(_)
+            | Self::InvalidMessage(_)
+            | Self::Image(_)
             | Self::InvalidName { .. }
             | Self::EmptyCommand
             | Self::InvalidCommand
@@ -503,6 +501,7 @@ impl CliError {
             Self::Client(error) => error.candidates(),
             Self::Config(ConfigError::UnknownProcess { valid, .. }) => valid,
             Self::Config(_)
+            | Self::Worktrees(_)
             | Self::UnknownProject(_)
             | Self::OlderState(_)
             | Self::NotAProject { .. }
@@ -536,6 +535,9 @@ impl CliError {
             | Self::HeldByOther { .. }
             | Self::InvalidLockName(_)
             | Self::InvalidKvKey(_)
+            | Self::InvalidRecipient(_)
+            | Self::InvalidMessage(_)
+            | Self::Image(_)
             | Self::InvalidName { .. }
             | Self::EmptyCommand
             | Self::InvalidCommand
@@ -550,7 +552,6 @@ impl CliError {
             | Self::FileExists(_)
             | Self::Unexportable { .. }
             | Self::Unhookable(_)
-            | Self::UserScopeOnly(_)
             | Self::AgentMissing { .. }
             | Self::BinaryGone(_)
             | Self::AgentNotRunnable { .. } => &[],
@@ -569,49 +570,68 @@ impl CliError {
             (other, _) => Self::Config(other),
         }
     }
-}
 
-/// `error` worded for a person at a terminal: what to run about it, where
-/// the client's own message leaves that out.
-fn client_message(error: &ClientError) -> String {
-    match error {
-        ClientError::NotRunning(name) => {
-            format!("{error}; `muster start {}` starts it", name.shell_quoted())
-        },
-        ClientError::UnexpectedAnswer(_) | ClientError::VersionMismatch { .. } => {
-            format!("{error}; {STOP_SERVICE_HINT}")
-        },
-        ClientError::ServiceNewer { .. } => format!("{error}; {NEWER_SERVICE_HINT}"),
-        ClientError::Refused { kind, .. } => format!("{error}{}", refusal_hint(*kind)),
-        ClientError::Interrupted => format!("{error}, {INTERRUPTED_HINT}"),
-        ClientError::CursorAhead { .. } => format!("{error}; {CURSOR_HINT}"),
-        ClientError::NoStateDir(_)
-        | ClientError::SocketPathTooLong { .. }
-        | ClientError::ServiceUnavailable { .. }
-        | ClientError::ServiceIo { .. }
-        | ClientError::ServiceOlder { .. }
-        | ClientError::UnknownProcess { .. }
-        | ClientError::AmbiguousProcess { .. }
-        | ClientError::Config(_)
-        | ClientError::Log { .. }
-        | ClientError::InterruptedUnsent
-        | ClientError::NoWorkspace
-        | ClientError::Workspace(_)
-        | ClientError::BinaryGone(_) => error.to_string(),
+    /// Why `projects add` does not register `dir`: a folder inside a project is
+    /// covered by it already, and any other refused folder cannot be one.
+    fn refused_registration(dir: &Path, why: &RefusedFolder) -> String {
+        match why {
+            RefusedFolder::InsideProject(project) => ConfigError::InsideProject {
+                dir: dir.to_path_buf(),
+                project: project.clone(),
+            }
+            .to_string(),
+            RefusedFolder::FilesystemRoot
+            | RefusedFolder::Home
+            | RefusedFolder::AboveHome
+            | RefusedFolder::HoldsProject(_) => format!(
+                "{} is {why}, which cannot be a muster project; {OWN_FOLDER_HINT}",
+                dir.display()
+            ),
+        }
     }
-}
 
-/// What to try after a refusal of `kind`, or nothing when its message says
-/// enough.
-fn refusal_hint(kind: ServiceErrorKind) -> String {
-    match kind {
-        ServiceErrorKind::Busy => format!("; {BUSY_HINT}"),
-        ServiceErrorKind::InvalidRequest => format!("; {INVALID_REQUEST_HINT}"),
-        ServiceErrorKind::UnknownProcess
-        | ServiceErrorKind::UnknownProject
-        | ServiceErrorKind::NotRunning
-        | ServiceErrorKind::InvalidInput
-        | ServiceErrorKind::Internal => String::new(),
+    /// `error` worded for a person at a terminal: what to run about it, where
+    /// the client's own message leaves that out.
+    fn client_message(error: &ClientError) -> String {
+        match error {
+            ClientError::NotRunning(name) => {
+                format!("{error}; `muster start {}` starts it", name.shell_quoted())
+            },
+            ClientError::UnexpectedAnswer(_) | ClientError::VersionMismatch { .. } => {
+                format!("{error}; {STOP_SERVICE_HINT}")
+            },
+            ClientError::ServiceNewer { .. } => format!("{error}; {NEWER_SERVICE_HINT}"),
+            ClientError::Refused { kind, .. } => format!("{error}{}", Self::refusal_hint(*kind)),
+            ClientError::Interrupted => format!("{error}, {INTERRUPTED_HINT}"),
+            ClientError::CursorAhead { .. } => format!("{error}; {CURSOR_HINT}"),
+            ClientError::NoStateDir(_)
+            | ClientError::SocketPathTooLong { .. }
+            | ClientError::ServiceUnavailable { .. }
+            | ClientError::ServiceIo { .. }
+            | ClientError::ServiceOlder { .. }
+            | ClientError::UnknownProcess { .. }
+            | ClientError::AmbiguousProcess { .. }
+            | ClientError::Config(_)
+            | ClientError::Log { .. }
+            | ClientError::InterruptedUnsent
+            | ClientError::NoWorkspace
+            | ClientError::Workspace(_)
+            | ClientError::BinaryGone(_) => error.to_string(),
+        }
+    }
+
+    /// What to try after a refusal of `kind`, or nothing when its message says
+    /// enough.
+    fn refusal_hint(kind: ServiceErrorKind) -> String {
+        match kind {
+            ServiceErrorKind::Busy => format!("; {BUSY_HINT}"),
+            ServiceErrorKind::InvalidRequest => format!("; {INVALID_REQUEST_HINT}"),
+            ServiceErrorKind::UnknownProcess
+            | ServiceErrorKind::UnknownProject
+            | ServiceErrorKind::NotRunning
+            | ServiceErrorKind::InvalidInput
+            | ServiceErrorKind::Internal => String::new(),
+        }
     }
 }
 
@@ -751,5 +771,28 @@ mod tests {
             CliError::adding(ConfigError::Storage("locked".into()), Some(project), ""),
             CliError::Config(ConfigError::Storage(_))
         ));
+    }
+
+    #[test]
+    fn a_refusal_names_what_to_try() {
+        let busy = CliError::from(ClientError::Refused {
+            kind: ServiceErrorKind::Busy,
+            message: "the service is shutting down".to_string(),
+        });
+        assert!(busy.to_string().contains("run the command again"));
+        assert_eq!(busy.kind(), FailureKind::Busy);
+    }
+
+    /// A name with an apostrophe still yields a hint that pastes into a
+    /// shell as that name.
+    #[test]
+    fn a_hint_quotes_a_name_for_the_shell() {
+        let error = CliError::from(ClientError::NotRunning(name("it's")));
+        let message = error.to_string();
+        let command = message.split('`').nth(1).expect("the hint names a command");
+
+        assert_eq!(shlex::split(command).unwrap(), vec![
+            "muster", "start", "it's"
+        ]);
     }
 }

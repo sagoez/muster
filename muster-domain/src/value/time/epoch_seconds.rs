@@ -14,6 +14,12 @@ impl EpochSeconds {
         Self::new(self.into_inner().saturating_add(span.as_secs()))
     }
 
+    /// The moment `span` before this one, held at the epoch rather than
+    /// wrapping.
+    pub fn before(self, span: Duration) -> Self {
+        Self::new(self.into_inner().saturating_sub(span.as_secs()))
+    }
+
     /// How long from this moment until `later`, zero once `later` has passed.
     pub fn until(self, later: Self) -> Duration {
         Duration::from_secs(later.into_inner().saturating_sub(self.into_inner()))
@@ -34,6 +40,11 @@ mod tests {
         assert_eq!(later, EpochSeconds::new(130));
         assert_eq!(start.until(later), Duration::from_secs(30));
         assert_eq!(later.until(start), Duration::ZERO);
+        assert_eq!(later.before(Duration::from_secs(30)), start);
+        assert_eq!(
+            start.before(Duration::from_secs(1_000)),
+            EpochSeconds::new(0)
+        );
         assert_eq!(
             EpochSeconds::new(u64::MAX).after(Duration::from_secs(1)),
             EpochSeconds::new(u64::MAX)

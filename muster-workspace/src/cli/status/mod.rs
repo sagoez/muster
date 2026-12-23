@@ -1,11 +1,13 @@
 //! `muster ps` and the reports of process actions.
 
-pub(crate) mod block_hint;
-pub(crate) mod failure_reason;
-pub(crate) mod output;
-pub(crate) mod ps_context;
-pub(crate) mod ps_lines;
-pub(crate) mod ps_shape;
-pub(crate) mod reason_read;
+mod ps;
+mod reason;
+mod report;
+#[cfg(test)]
+pub(crate) mod testing;
+mod wording;
 
-pub use block_hint::*;
+pub(crate) use ps::*;
+pub(crate) use reason::*;
+pub(crate) use report::*;
+pub(crate) use wording::*;

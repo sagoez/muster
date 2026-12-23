@@ -32,6 +32,10 @@ pub enum Outcome {
     /// It was still starting or stopping when the command stopped waiting.
     #[strum(message = "still starting")]
     StillStarting,
+    /// It starts once the processes it starts after are up, which they were
+    /// not yet when the command stopped waiting.
+    #[strum(message = "waiting for the processes it starts after")]
+    Waiting,
     /// Nothing was launched; a notice says why.
     #[strum(message = "not started")]
     NotStarted,
@@ -120,14 +124,15 @@ impl Outcome {
             | Self::WasNotRunning
             | Self::Paused
             | Self::AlreadyPaused
-            | Self::Resumed => false,
+            | Self::Resumed
+            | Self::Waiting => false,
         }
     }
 
     /// Whether the process was still on its way when the wait ended.
     pub fn is_unsettled(self) -> bool {
         match self {
-            Self::StillStarting | Self::StillStopping => true,
+            Self::StillStarting | Self::StillStopping | Self::Waiting => true,
             Self::Started
             | Self::Restarted
             | Self::AlreadyRunning
@@ -161,6 +166,7 @@ fn unsettled(state: ProcessState) -> Outcome {
         | ProcessState::Restarting
         | ProcessState::Unsupervised => Outcome::StillStarting,
         ProcessState::Blocked => Outcome::NotStarted,
+        ProcessState::Waiting => Outcome::Waiting,
     }
 }
 
@@ -174,7 +180,9 @@ fn halted(was: Option<ProcessState>, now: Option<ProcessState>) -> Outcome {
         return Outcome::Stopped;
     };
     match state {
-        ProcessState::Starting | ProcessState::Stopping => Outcome::StillStopping,
+        ProcessState::Starting | ProcessState::Stopping | ProcessState::Waiting => {
+            Outcome::StillStopping
+        },
         ProcessState::Running
         | ProcessState::Paused
         | ProcessState::Restarting
@@ -199,7 +207,8 @@ fn paused(was: Option<ProcessState>, state: ProcessState) -> Outcome {
         | ProcessState::Crashed
         | ProcessState::Restarting
         | ProcessState::Unsupervised
-        | ProcessState::Blocked => Outcome::Unchanged,
+        | ProcessState::Blocked
+        | ProcessState::Waiting => Outcome::Unchanged,
     }
 }
 
@@ -216,7 +225,8 @@ fn resumed(was: Option<ProcessState>, state: ProcessState) -> Outcome {
         | ProcessState::Crashed
         | ProcessState::Restarting
         | ProcessState::Unsupervised
-        | ProcessState::Blocked => Outcome::Unchanged,
+        | ProcessState::Blocked
+        | ProcessState::Waiting => Outcome::Unchanged,
     }
 }
 
@@ -245,6 +255,7 @@ fn launched(
         ProcessState::Running | ProcessState::Paused if restart => Outcome::Restarted,
         ProcessState::Running | ProcessState::Paused => Outcome::Started,
         ProcessState::Unsupervised => Outcome::Unsupervised,
+        ProcessState::Waiting => Outcome::Waiting,
         ProcessState::Pending
         | ProcessState::Starting
         | ProcessState::Stopping

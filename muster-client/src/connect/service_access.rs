@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use muster_domain::value::ProjectRoot;
+use muster_domain::value::{ProcessName, ProjectRoot};
 use muster_protocol::service::{Notice, ProjectStatus, ServiceRequest};
 
 use crate::{
@@ -75,4 +75,19 @@ pub trait ServiceAccess: Send + Sync {
         request: &ServiceRequest,
         wait: Duration,
     ) -> Result<Asked, ClientError>;
+
+    /// Whether a service that already runs has
+    /// `project` loaded and lists `name` as possibly running. It never starts
+    /// the service, and an answer it cannot get reads as not running, since this
+    /// only tells a caller whether an edit it already made waits for a restart.
+    fn runs_now(&self, project: &ProjectRoot, name: &ProcessName) -> bool {
+        self.loaded_status(project)
+            .ok()
+            .flatten()
+            .is_some_and(|status| {
+                status.processes().iter().any(|process| {
+                    process.name().key() == name.key() && process.state().may_be_running()
+                })
+            })
+    }
 }

@@ -2,5 +2,7 @@
 
 pub(crate) mod identity;
 pub(crate) mod scope;
+pub(crate) mod served_agent;
 
 pub use scope::*;
+pub use served_agent::*;

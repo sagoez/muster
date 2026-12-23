@@ -3,6 +3,7 @@
 //! service socket or terminal workspace.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -11,6 +12,7 @@ use std::{
 use getset::{Getters, MutGetters};
 use muster_client::{fake_service::FakeService, recording_notifier::RecordingNotifier};
 use muster_domain::{
+    coordination::testing::{FakeMailFlags, FakeMailImages, RecordingWaker},
     port::{StackEditLog, TerminalWorkspace},
     value::ProjectRoot,
 };
@@ -18,8 +20,9 @@ use muster_store::SqliteStore;
 use rmcp::{
     ErrorData,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock},
+    model::{CallToolResult, ContentBlock, Tool},
 };
+use schemars::{JsonSchema, schema_for};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
@@ -28,13 +31,15 @@ use crate::{
     caller::scope::Scope,
     process::definition::process_add_arg::ProcessAddArg,
     result::tool_failure::ToolFailure,
-    runtime::{mcp_deps::McpDeps, server::MusterMcp},
+    runtime::{ToolName, mcp_deps::McpDeps, recorders::Recorders, server::MusterMcp},
 };
 
 /// The database file each test's store opens.
 const DATABASE: &str = "muster.db";
 /// The project folder each test serves, inside its temporary directory.
 const PROJECT_DIR: &str = "shop";
+/// Key of a JSON schema's properties.
+const PROPERTIES: &str = "properties";
 /// The `--as` name each test server writes under.
 pub const AGENT: &str = "test";
 /// The stand-in muster binary each test server's panes would run, inside
@@ -61,6 +66,9 @@ pub struct Fixture {
     server: MusterMcp,
     /// The binary the server reads at each open, which a test may change.
     binary: Arc<Mutex<PathBuf>>,
+    /// What the server's mail waker was asked to wake.
+    #[getset(get = "pub")]
+    waker: Arc<RecordingWaker>,
 }
 
 impl Fixture {
@@ -72,6 +80,24 @@ impl Fixture {
     /// Makes the server's next open read `binary`.
     pub fn use_binary(&self, binary: PathBuf) {
         *self.binary.lock().unwrap() = binary;
+    }
+
+    /// The recorders the fixture's servers write to.
+    fn recorders(&self) -> Recorders {
+        Recorders::builder()
+            .notifier(self.notifier.clone())
+            .waker(self.waker.clone())
+            .build()
+    }
+
+    /// The tool `name` as the server lists it, failing the test when it
+    /// serves no such tool.
+    pub fn tool(&self, name: ToolName) -> Tool {
+        self.server
+            .tool_router
+            .get(name.as_ref())
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} is not served"))
     }
 }
 
@@ -94,28 +120,35 @@ pub fn fixture_with(
     fs::create_dir_all(folder.join("frontend")).unwrap();
     let root = ProjectRoot::try_new(fs::canonicalize(&folder).unwrap()).unwrap();
     let store = SqliteStore::open(&dir.path().join(DATABASE)).unwrap();
-    let notifier = Arc::new(RecordingNotifier::default());
     let binary_path = dir.path().join(BINARY);
     fs::write(&binary_path, "").unwrap();
     let binary = Arc::new(Mutex::new(binary_path));
-    let server = serving(&root, &store, &notifier, AGENT, service, workspace, &binary);
+    let recorders = Recorders::builder()
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .waker(Arc::new(RecordingWaker::default()))
+        .build();
+    let server = serving(
+        &root, &store, &recorders, AGENT, service, workspace, &binary,
+    );
     Fixture {
         _dir: dir,
         root,
         store,
-        notifier,
+        notifier: recorders.notifier().clone(),
         server,
         binary,
+        waker: recorders.waker().clone(),
     }
 }
 
-/// A second server in `fixture`'s folder and database, writing as `agent`,
-/// reaching no service and running in no terminal workspace.
+/// A second server in `fixture`'s folder and database, writing as `agent`
+/// to the fixture's recorders, reaching no service and running in no
+/// terminal workspace.
 pub fn server_as(fixture: &Fixture, agent: &str) -> MusterMcp {
     serving(
         &fixture.root,
         &fixture.store,
-        &fixture.notifier,
+        &fixture.recorders(),
         agent,
         FakeService::default(),
         None,
@@ -123,13 +156,13 @@ pub fn server_as(fixture: &Fixture, agent: &str) -> MusterMcp {
     )
 }
 
-/// A server started in `root` over `store`, telling `notifier` of its edits,
-/// writing as `agent`, driving `service`, running in `workspace` and
-/// reading its binary from `binary` at each open.
+/// A server started in `root` over `store`, telling `recorders` of its
+/// edits and wakes, writing as `agent`, driving `service`, running in
+/// `workspace` and reading its binary from `binary` at each open.
 fn serving(
     root: &ProjectRoot,
     store: &SqliteStore,
-    notifier: &Arc<RecordingNotifier>,
+    recorders: &Recorders,
     agent: &str,
     service: FakeService,
     workspace: Option<Arc<dyn TerminalWorkspace>>,
@@ -148,11 +181,18 @@ fn serving(
         .service(Arc::new(service))
         .projects(Arc::new(store.clone()))
         .coordination(Arc::new(store.clone()))
+        .mailbox(Arc::new(store.clone()))
+        .ledger(Arc::new(store.clone()))
+        .trackers(Arc::new(store.clone()))
+        .mail_flags(Arc::new(FakeMailFlags::default()))
+        .mail_images(Arc::new(FakeMailImages::new()))
+        .mail_waker(recorders.waker().clone())
         .stacks(Arc::new(store.clone()))
         .settings(Arc::new(store.clone()))
         .edits(Arc::new(store.clone()))
-        .notifier(notifier.clone())
+        .notifier(recorders.notifier().clone())
         .terminal_workspace(workspace)
+        .served(None)
         .binary(Arc::new(move || binary.lock().unwrap().clone()))
         .build();
     MusterMcp::new(deps)
@@ -188,6 +228,25 @@ pub fn register(fixture: &Fixture) {
                 .await,
         );
     });
+}
+
+/// The top-level property names of the JSON schema `schema`.
+pub fn properties_of(schema: &Value) -> BTreeSet<String> {
+    schema
+        .get(PROPERTIES)
+        .and_then(Value::as_object)
+        .map(|properties| properties.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// The argument names an agent may give as a `T`.
+pub fn arguments_of<T: JsonSchema>() -> BTreeSet<String> {
+    properties_of(&serde_json::to_value(schema_for!(T)).unwrap())
+}
+
+/// The argument names `tool` takes.
+pub fn arguments_of_tool(tool: &Tool) -> BTreeSet<String> {
+    properties_of(&Value::Object(tool.input_schema.as_ref().clone()))
 }
 
 /// Builds a single-threaded runtime for the async tool calls.

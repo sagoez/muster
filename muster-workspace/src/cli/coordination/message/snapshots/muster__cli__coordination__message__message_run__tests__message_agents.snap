@@ -1,0 +1,14 @@
+---
+source: muster-workspace/src/cli/coordination/message.rs
+expression: steady(&agents)
+---
+bob
+---
+{
+  "agents": [
+    {
+      "name": "bob",
+      "seen_at": "<time>"
+    }
+  ]
+}

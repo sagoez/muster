@@ -46,7 +46,7 @@ impl Perform for Parsed {
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         self.completed = true;
         if intermediates.is_empty() && !ignore {
-            self.press = key_press(params, action);
+            self.press = Self::key_press(params, action);
         }
     }
 
@@ -56,27 +56,29 @@ impl Perform for Parsed {
     }
 }
 
-/// The key code and held modifier bits of a key press reported by a control
-/// sequence with `params` and `action`, in Kitty's form or xterm's
-/// modifyOtherKeys form, with lock modifiers dropped; none for a release or
-/// any other sequence.
-fn key_press(params: &Params, action: char) -> Option<KeyPress> {
-    let (code, modifiers) = match action {
-        KITTY_FINAL => {
-            let mut fields = params.iter();
-            let code = *fields.next()?.first()?;
-            let modifier = fields.next().unwrap_or_default();
-            if modifier.get(1) == Some(&RELEASE_EVENT) {
-                return None;
-            }
-            let modifiers = modifier.first().copied().unwrap_or_default();
-            (code, modifiers.max(NO_MODIFIERS))
-        },
-        MODIFY_OTHER_KEYS_FINAL => match param_values(params).collect::<Vec<_>>()[..] {
-            [MODIFY_OTHER_KEYS, modifiers, code] => (code, modifiers),
+impl Parsed {
+    /// The key code and held modifier bits of a key press reported by a control
+    /// sequence with `params` and `action`, in Kitty's form or xterm's
+    /// modifyOtherKeys form, with lock modifiers dropped; none for a release or
+    /// any other sequence.
+    fn key_press(params: &Params, action: char) -> Option<KeyPress> {
+        let (code, modifiers) = match action {
+            KITTY_FINAL => {
+                let mut fields = params.iter();
+                let code = *fields.next()?.first()?;
+                let modifier = fields.next().unwrap_or_default();
+                if modifier.get(1) == Some(&RELEASE_EVENT) {
+                    return None;
+                }
+                let modifiers = modifier.first().copied().unwrap_or_default();
+                (code, modifiers.max(NO_MODIFIERS))
+            },
+            MODIFY_OTHER_KEYS_FINAL => match param_values(params).collect::<Vec<_>>()[..] {
+                [MODIFY_OTHER_KEYS, modifiers, code] => (code, modifiers),
+                _ => return None,
+            },
             _ => return None,
-        },
-        _ => return None,
-    };
-    Some((code, modifiers.checked_sub(1)? & !LOCK_MODIFIERS))
+        };
+        Some((code, modifiers.checked_sub(1)? & !LOCK_MODIFIERS))
+    }
 }

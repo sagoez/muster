@@ -5,20 +5,16 @@ use muster_domain::{
     occupancy::RegisteredProject,
     port::ProjectStore,
     project::Project,
-    value::{
-        EpochNanos, IdleStop, ProjectName, ProjectNameError, ProjectRoot, ProjectRootError,
-        printable,
-    },
+    value::{EpochNanos, ProjectName, ProjectNameError, ProjectRoot, ProjectRootError, printable},
 };
 use muster_os::clock::nanos_now;
 use rusqlite::{Connection, Params, Row, params};
 
 use crate::{
-    sqlite_store::{SqliteStore, corrupt, db_error, nanos_param},
-    state::{
-        idle_stop_refusal::IdleStopRefusal,
-        settings_rows::{idle_stop_columns, idle_stop_from_columns},
-    },
+    sql::{BindInteger, Field, FromRow, ReadRows},
+    sqlite_store::SqliteStore,
+    state::{idle_stop_kind::IdleStopKind, idle_stop_refusal::IdleStopRefusal},
+    store_error::StoreError,
 };
 
 /// Selects a project's row id, root, name, idle-stop columns and
@@ -28,7 +24,7 @@ const SELECT_PROJECT: &str =
 /// What an unreadable project's refusal calls it, before its folder.
 const PROJECT_AT: &str = "project at ";
 /// Why a stored folder that is not absolute is refused.
-const FOLDER_NOT_ABSOLUTE: &str = "its folder is not an absolute path";
+pub(crate) const FOLDER_NOT_ABSOLUTE: &str = "its folder is not an absolute path";
 /// Why a blank stored name is refused.
 const NAME_EMPTY: &str = "its name is empty";
 /// Why a stored name that could drive a terminal is refused.
@@ -39,309 +35,281 @@ const IDLE_STOP_MISMATCHED: &str =
 /// Why a stored idle stop that is not a positive duration is refused.
 const IDLE_STOP_NOT_POSITIVE: &str = "its idle stop is not a positive whole number of milliseconds";
 
+/// A stored project, or the folder of one whose row the domain refuses and
+/// why.
+type StoredProject = Result<ProjectRow, UnreadableProject>;
+
 /// A project with the row id other tables key it by.
 pub(super) type ProjectRow = (i64, Project);
 
-/// The text a project root is stored as.
-///
-/// # Errors
-/// Returns [`ConfigError::RootNotUtf8`] for a root that is not UTF-8, which
-/// `path::project_root` never builds.
-pub(super) fn root_text(root: &ProjectRoot) -> Result<&str, ConfigError> {
-    root.as_ref()
-        .to_str()
-        .ok_or_else(|| ConfigError::RootNotUtf8 {
-            path: root.as_ref().clone(),
+impl FromRow for StoredProject {
+    /// Reads a `SELECT_PROJECT` row: the project, or, when the domain refuses
+    /// its root or name, the folder it is stored at and why.
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let id: i64 = row.get("id").map_err(StoreError::sqlite)?;
+        let root: String = row.get("root").map_err(StoreError::sqlite)?;
+        let name: String = row.get("name").map_err(StoreError::sqlite)?;
+        let idle_stop_kind: Option<String> =
+            row.get("idle_stop_kind").map_err(StoreError::sqlite)?;
+        let idle_stop_ms: Option<i64> = row.get("idle_stop_ms").map_err(StoreError::sqlite)?;
+        let unreadable = |reason: &str| {
+            UnreadableProject::builder()
+                .root(PathBuf::from(&root))
+                .reason(reason.to_string())
+                .build()
+        };
+        let project_root = match ProjectRoot::try_new(PathBuf::from(&root)) {
+            Ok(project_root) => project_root,
+            Err(ProjectRootError::PredicateViolated) => {
+                return Ok(Err(unreadable(FOLDER_NOT_ABSOLUTE)));
+            },
+        };
+        let name = match ProjectName::try_new(name) {
+            Ok(name) => name,
+            Err(ProjectNameError::NotEmptyViolated) => return Ok(Err(unreadable(NAME_EMPTY))),
+            Err(ProjectNameError::PredicateViolated) => return Ok(Err(unreadable(NAME_UNSAFE))),
+        };
+        let idle_stop = match idle_stop_kind
+            .map(|kind| IdleStopKind::idle_stop(&kind, idle_stop_ms))
+            .transpose()
+        {
+            Ok(idle_stop) => idle_stop,
+            Err(IdleStopRefusal::Mismatched) => return Ok(Err(unreadable(IDLE_STOP_MISMATCHED))),
+            Err(IdleStopRefusal::NotPositive) => {
+                return Ok(Err(unreadable(IDLE_STOP_NOT_POSITIVE)));
+            },
+        };
+        Ok(Ok((
+            id,
+            Project::builder()
+                .root(project_root)
+                .name(name)
+                .idle_stop(idle_stop)
+                .build(),
+        )))
+    }
+}
+
+/// The projects stored, reached inside one transaction.
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectRows<'a> {
+    /// The transaction every statement runs in.
+    conn: &'a Connection,
+}
+
+impl<'a> ProjectRows<'a> {
+    /// The rows reached through `conn`.
+    pub(crate) fn new(conn: &'a Connection) -> Self {
+        Self { conn }
+    }
+
+    /// Every project row `sql` selects with `values`, each read or refused.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] when SQLite fails.
+    fn stored_where(
+        &self,
+        sql: &str,
+        values: impl Params,
+    ) -> Result<Vec<StoredProject>, ConfigError> {
+        self.conn.read_rows(sql, values, StoredProject::from_row)
+    }
+
+    /// Every project row `sql` selects with `values` that reads, the others
+    /// left out.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] when SQLite fails.
+    fn readable_where(
+        &self,
+        sql: &str,
+        values: impl Params,
+    ) -> Result<Vec<ProjectRow>, ConfigError> {
+        Ok(self
+            .stored_where(sql, values)?
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect())
+    }
+
+    /// The one project row `sql` selects with `values`, if any.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::CorruptRow`] naming the project's folder when its
+    /// row does not read, or a [`ConfigError`] when SQLite fails.
+    fn one_where(&self, sql: &str, values: impl Params) -> Result<Option<ProjectRow>, ConfigError> {
+        match self.stored_where(sql, values)?.pop() {
+            None => Ok(None),
+            Some(Ok(project)) => Ok(Some(project)),
+            Some(Err(unreadable)) => Err(Self::refusal(&unreadable)),
+        }
+    }
+
+    /// The project registered at `root`, if any.
+    pub(crate) fn find(&self, root: &ProjectRoot) -> Result<Option<ProjectRow>, ConfigError> {
+        self.one_where(&format!("{SELECT_PROJECT} WHERE root = ?1"), params![
+            Self::root_text(root)?
+        ])
+    }
+
+    /// The project registered at `root`.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::UnknownProject`] when `root` is not registered.
+    pub(crate) fn require(&self, root: &ProjectRoot) -> Result<ProjectRow, ConfigError> {
+        self.find(root)?.ok_or_else(|| ConfigError::UnknownProject {
+            root: root.as_ref().clone(),
         })
-}
-
-/// Reads a `SELECT_PROJECT` row: the project, or, when the domain refuses
-/// its root or name, the folder it is stored at and why.
-///
-/// # Errors
-/// Returns a [`ConfigError`] when SQLite fails.
-fn project_from_row(row: &Row) -> Result<Result<ProjectRow, UnreadableProject>, ConfigError> {
-    let id: i64 = row.get("id").map_err(db_error)?;
-    let root: String = row.get("root").map_err(db_error)?;
-    let name: String = row.get("name").map_err(db_error)?;
-    let idle_stop_kind: Option<String> = row.get("idle_stop_kind").map_err(db_error)?;
-    let idle_stop_ms: Option<i64> = row.get("idle_stop_ms").map_err(db_error)?;
-    let unreadable = |reason: &str| {
-        UnreadableProject::builder()
-            .root(PathBuf::from(&root))
-            .reason(reason.to_string())
-            .build()
-    };
-    let project_root = match ProjectRoot::try_new(PathBuf::from(&root)) {
-        Ok(project_root) => project_root,
-        Err(ProjectRootError::PredicateViolated) => {
-            return Ok(Err(unreadable(FOLDER_NOT_ABSOLUTE)));
-        },
-    };
-    let name = match ProjectName::try_new(name) {
-        Ok(name) => name,
-        Err(ProjectNameError::NotEmptyViolated) => return Ok(Err(unreadable(NAME_EMPTY))),
-        Err(ProjectNameError::PredicateViolated) => return Ok(Err(unreadable(NAME_UNSAFE))),
-    };
-    let idle_stop = match idle_stop_kind
-        .map(|kind| idle_stop_from_columns(&kind, idle_stop_ms))
-        .transpose()
-    {
-        Ok(idle_stop) => idle_stop,
-        Err(IdleStopRefusal::Mismatched) => return Ok(Err(unreadable(IDLE_STOP_MISMATCHED))),
-        Err(IdleStopRefusal::NotPositive) => return Ok(Err(unreadable(IDLE_STOP_NOT_POSITIVE))),
-    };
-    Ok(Ok((
-        id,
-        Project::builder()
-            .root(project_root)
-            .name(name)
-            .idle_stop(idle_stop)
-            .build(),
-    )))
-}
-
-/// Writes `idle_stop` as the project `project_id`'s own, or clears it.
-///
-/// # Errors
-/// Returns [`ConfigError::TooLarge`] for a duration too long to store, or a
-/// storage failure.
-pub(super) fn store_idle_stop(
-    conn: &Connection,
-    project_id: i64,
-    idle_stop: Option<&IdleStop>,
-) -> Result<(), ConfigError> {
-    let (kind, millis) = match idle_stop.map(idle_stop_columns).transpose()? {
-        Some((kind, millis)) => (Some(kind.to_string()), millis),
-        None => (None, None),
-    };
-    conn.execute(
-        "UPDATE projects SET idle_stop_kind = ?1, idle_stop_ms = ?2 WHERE id = ?3",
-        params![kind, millis, project_id],
-    )
-    .map_err(db_error)?;
-    Ok(())
-}
-
-/// Every project row `sql` selects with `values`, each read or refused.
-///
-/// # Errors
-/// Returns a [`ConfigError`] when SQLite fails.
-fn stored_where(
-    conn: &Connection,
-    sql: &str,
-    values: impl Params,
-) -> Result<Vec<Result<ProjectRow, UnreadableProject>>, ConfigError> {
-    rows_where(conn, sql, values, project_from_row)
-}
-
-/// Every row `sql` selects with `values`, each as `read` reads it.
-///
-/// # Errors
-/// Returns a [`ConfigError`] when SQLite fails or `read` does.
-fn rows_where<T>(
-    conn: &Connection,
-    sql: &str,
-    values: impl Params,
-    read: impl Fn(&Row) -> Result<T, ConfigError>,
-) -> Result<Vec<T>, ConfigError> {
-    let mut statement = conn.prepare(sql).map_err(db_error)?;
-    let mut rows = statement.query(values).map_err(db_error)?;
-    let mut read_rows = Vec::new();
-    while let Some(row) = rows.next().map_err(db_error)? {
-        read_rows.push(read(row)?);
     }
-    Ok(read_rows)
-}
 
-/// When a `SELECT_PROJECT` row's project was registered, `None` when its
-/// stored time is no moment.
-fn registered_from_row(row: &Row) -> Option<EpochNanos> {
-    row.get::<_, i64>("registered_ns")
-        .ok()
-        .and_then(|nanos| u64::try_from(nanos).ok())
-        .map(EpochNanos::new)
-}
-
-/// Every project row `sql` selects with `values` that reads, the others
-/// left out.
-///
-/// # Errors
-/// Returns a [`ConfigError`] when SQLite fails.
-fn readable_where(
-    conn: &Connection,
-    sql: &str,
-    values: impl Params,
-) -> Result<Vec<ProjectRow>, ConfigError> {
-    Ok(stored_where(conn, sql, values)?
-        .into_iter()
-        .filter_map(Result::ok)
-        .collect())
-}
-
-/// The one project row `sql` selects with `values`, if any.
-///
-/// # Errors
-/// Returns [`ConfigError::CorruptRow`] naming the project's folder when its
-/// row does not read, or a [`ConfigError`] when SQLite fails.
-fn one_where(
-    conn: &Connection,
-    sql: &str,
-    values: impl Params,
-) -> Result<Option<ProjectRow>, ConfigError> {
-    match stored_where(conn, sql, values)?.pop() {
-        None => Ok(None),
-        Some(Ok(project)) => Ok(Some(project)),
-        Some(Err(unreadable)) => Err(unreadable_row(&unreadable)),
-    }
-}
-
-/// The refusal of the project `unreadable`, naming its folder.
-fn unreadable_row(unreadable: &UnreadableProject) -> ConfigError {
-    corrupt(
-        &format!(
-            "{PROJECT_AT}{}",
-            printable(&unreadable.root().to_string_lossy())
-        ),
-        unreadable.reason(),
-    )
-}
-
-/// The project registered at `root`, if any.
-pub(crate) fn find_project(
-    conn: &Connection,
-    root: &ProjectRoot,
-) -> Result<Option<ProjectRow>, ConfigError> {
-    one_where(conn, &format!("{SELECT_PROJECT} WHERE root = ?1"), params![
-        root_text(root)?
-    ])
-}
-
-/// The project registered at `root`.
-///
-/// # Errors
-/// Returns [`ConfigError::UnknownProject`] when `root` is not registered.
-pub(crate) fn require_project(
-    conn: &Connection,
-    root: &ProjectRoot,
-) -> Result<ProjectRow, ConfigError> {
-    find_project(conn, root)?.ok_or_else(|| ConfigError::UnknownProject {
-        root: root.as_ref().clone(),
-    })
-}
-
-/// The project at `root`, registering it first under the first free name
-/// [`ProjectName::candidates`] yields. Runs inside the caller's write
-/// transaction, so the name stays free, and no project is registered inside
-/// `root`, until it commits: of two folders registered at once, one inside
-/// the other, the outer one is refused whichever commits first. With
-/// `alone`, a registration with no process, `root` may not lie inside a
-/// registered project either, so a parent registered since `root` was
-/// resolved still refuses it.
-///
-/// # Errors
-/// Returns [`ConfigError::HoldsProject`] when a registered project lies
-/// inside `root`, [`ConfigError::InsideProject`] when `alone` and one lies
-/// around it, or a store failure.
-pub(super) fn register(
-    conn: &Connection,
-    root: &ProjectRoot,
-    alone: bool,
-) -> Result<(i64, Registration), ConfigError> {
-    if let Some((id, project)) = find_project(conn, root)? {
-        return Ok((
+    /// The project at `root`, registering it first under the first free name
+    /// [`ProjectName::candidates`] yields. Runs inside the caller's write
+    /// transaction, so the name stays free, and no project is registered inside
+    /// `root`, until it commits: of two folders registered at once, one inside
+    /// the other, the outer one is refused whichever commits first. With
+    /// `alone`, a registration with no process, `root` may not lie inside a
+    /// registered project either, so a parent registered since `root` was
+    /// resolved still refuses it.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::HoldsProject`] when a registered project lies
+    /// inside `root`, [`ConfigError::InsideProject`] when `alone` and one lies
+    /// around it, or a store failure.
+    pub(crate) fn register(
+        &self,
+        root: &ProjectRoot,
+        alone: bool,
+    ) -> Result<(i64, Registration), ConfigError> {
+        if let Some((id, project)) = self.find(root)? {
+            return Ok((
+                id,
+                Registration::builder()
+                    .project(project)
+                    .newly_registered(false)
+                    .build(),
+            ));
+        }
+        let registered = self.readable_where(SELECT_PROJECT, [])?;
+        if let Some((_, held)) = registered
+            .iter()
+            .find(|(_, other)| other.root().as_ref().starts_with(root.as_ref()))
+        {
+            return Err(ConfigError::HoldsProject {
+                dir: root.as_ref().clone(),
+                project: held.name().clone(),
+            });
+        }
+        if let Some((_, parent)) = registered
+            .iter()
+            .find(|(_, other)| alone && other.root().contains(root.as_ref()))
+        {
+            return Err(ConfigError::InsideProject {
+                dir: root.as_ref().clone(),
+                project: parent.name().clone(),
+            });
+        }
+        let mut taken = self
+            .conn
+            .prepare("SELECT 1 FROM projects WHERE name = ?1")
+            .map_err(StoreError::sqlite)?;
+        let mut name = None;
+        for candidate in ProjectName::candidates(root) {
+            if !taken
+                .exists(params![candidate.as_ref()])
+                .map_err(StoreError::sqlite)?
+            {
+                name = Some(candidate);
+                break;
+            }
+        }
+        let name =
+            name.ok_or_else(|| Field("project names").corrupt("every candidate is taken"))?;
+        let id = self
+            .conn
+            .query_row(
+                "INSERT INTO projects (root, name, registered_ns) VALUES (?1, ?2, ?3) RETURNING id",
+                params![Self::root_text(root)?, name.as_ref(), nanos_now().bound()],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::sqlite)?;
+        let project = Project::builder().root(root.clone()).name(name).build();
+        Ok((
             id,
             Registration::builder()
                 .project(project)
-                .newly_registered(false)
+                .newly_registered(true)
                 .build(),
-        ));
+        ))
     }
-    let registered = readable_where(conn, SELECT_PROJECT, [])?;
-    if let Some((_, held)) = registered
-        .iter()
-        .find(|(_, other)| other.root().as_ref().starts_with(root.as_ref()))
-    {
-        return Err(ConfigError::HoldsProject {
-            dir: root.as_ref().clone(),
-            project: held.name().clone(),
-        });
+
+    /// The refusal of the project `unreadable`, naming its folder.
+    fn refusal(unreadable: &UnreadableProject) -> ConfigError {
+        Field(&format!(
+            "{PROJECT_AT}{}",
+            printable(&unreadable.root().to_string_lossy())
+        ))
+        .corrupt(unreadable.reason())
     }
-    if let Some((_, parent)) = registered
-        .iter()
-        .find(|(_, other)| alone && other.root().contains(root.as_ref()))
-    {
-        return Err(ConfigError::InsideProject {
-            dir: root.as_ref().clone(),
-            project: parent.name().clone(),
-        });
+
+    /// The text a project root is stored as.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::RootNotUtf8`] for a root that is not UTF-8, which
+    /// `path::project_root` never builds.
+    pub(crate) fn root_text(root: &ProjectRoot) -> Result<&str, ConfigError> {
+        root.as_ref()
+            .to_str()
+            .ok_or_else(|| ConfigError::RootNotUtf8 {
+                path: root.as_ref().clone(),
+            })
     }
-    let mut taken = conn
-        .prepare("SELECT 1 FROM projects WHERE name = ?1")
-        .map_err(db_error)?;
-    let mut name = None;
-    for candidate in ProjectName::candidates(root) {
-        if !taken
-            .exists(params![candidate.as_ref()])
-            .map_err(db_error)?
-        {
-            name = Some(candidate);
-            break;
-        }
+
+    /// When a `SELECT_PROJECT` row's project was registered, `None` when its
+    /// stored time is no moment.
+    fn registered(row: &Row) -> Option<EpochNanos> {
+        row.get::<_, i64>("registered_ns")
+            .ok()
+            .and_then(|nanos| u64::try_from(nanos).ok())
+            .map(EpochNanos::new)
     }
-    let name = name.ok_or_else(|| corrupt("project names", "every candidate is taken"))?;
-    let id = conn
-        .query_row(
-            "INSERT INTO projects (root, name, registered_ns) VALUES (?1, ?2, ?3) RETURNING id",
-            params![root_text(root)?, name.as_ref(), nanos_param(nanos_now())],
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    let project = Project::builder().root(root.clone()).name(name).build();
-    Ok((
-        id,
-        Registration::builder()
-            .project(project)
-            .newly_registered(true)
-            .build(),
-    ))
 }
 
 impl ProjectStore for SqliteStore {
     fn projects(&self) -> Result<Vec<Project>, ConfigError> {
         self.read(|conn| {
-            Ok(
-                readable_where(conn, &format!("{SELECT_PROJECT} ORDER BY name"), [])?
-                    .into_iter()
-                    .map(|(_, project)| project)
-                    .collect(),
-            )
+            Ok(ProjectRows::new(conn)
+                .readable_where(&format!("{SELECT_PROJECT} ORDER BY name"), [])?
+                .into_iter()
+                .map(|(_, project)| project)
+                .collect())
         })
     }
 
     fn unreadable_projects(&self) -> Result<Vec<UnreadableProject>, ConfigError> {
         self.read(|conn| {
-            Ok(
-                stored_where(conn, &format!("{SELECT_PROJECT} ORDER BY root"), [])?
-                    .into_iter()
-                    .filter_map(Result::err)
-                    .collect(),
-            )
+            Ok(ProjectRows::new(conn)
+                .stored_where(&format!("{SELECT_PROJECT} ORDER BY root"), [])?
+                .into_iter()
+                .filter_map(Result::err)
+                .collect())
         })
     }
 
     fn project_at(&self, root: &ProjectRoot) -> Result<Option<Project>, ConfigError> {
-        self.read(|conn| Ok(find_project(conn, root)?.map(|(_, project)| project)))
+        self.read(|conn| {
+            Ok(ProjectRows::new(conn)
+                .find(root)?
+                .map(|(_, project)| project))
+        })
     }
 
     fn project_named(&self, name: &ProjectName) -> Result<Option<Project>, ConfigError> {
         self.read(|conn| {
-            Ok(
-                one_where(conn, &format!("{SELECT_PROJECT} WHERE name = ?1"), params![
+            Ok(ProjectRows::new(conn)
+                .one_where(&format!("{SELECT_PROJECT} WHERE name = ?1"), params![
                     name.as_ref()
                 ])?
-                .map(|(_, project)| project),
-            )
+                .map(|(_, project)| project))
         })
     }
 
@@ -353,18 +321,19 @@ impl ProjectStore for SqliteStore {
         dir: &Path,
     ) -> Result<Option<RegisteredProject>, ConfigError> {
         self.read(|conn| {
-            let deepest = rows_where(conn, SELECT_PROJECT, [], |row| {
-                Ok((project_from_row(row)?, registered_from_row(row)))
-            })?
-            .into_iter()
-            .filter(|(stored, _)| match stored {
-                Ok((_, project)) => project.root().contains(dir),
-                Err(unreadable) => dir.starts_with(unreadable.root()),
-            })
-            .max_by_key(|(stored, _)| match stored {
-                Ok((_, project)) => project.root().as_ref().components().count(),
-                Err(unreadable) => unreadable.root().components().count(),
-            });
+            let deepest = conn
+                .read_rows(SELECT_PROJECT, [], |row| {
+                    Ok((StoredProject::from_row(row)?, ProjectRows::registered(row)))
+                })?
+                .into_iter()
+                .filter(|(stored, _)| match stored {
+                    Ok((_, project)) => project.root().contains(dir),
+                    Err(unreadable) => dir.starts_with(unreadable.root()),
+                })
+                .max_by_key(|(stored, _)| match stored {
+                    Ok((_, project)) => project.root().as_ref().components().count(),
+                    Err(unreadable) => unreadable.root().components().count(),
+                });
             match deepest {
                 None => Ok(None),
                 Some((Ok((_, project)), registered)) => Ok(Some(
@@ -373,7 +342,7 @@ impl ProjectStore for SqliteStore {
                         .registered(registered)
                         .build(),
                 )),
-                Some((Err(unreadable), _)) => Err(unreadable_row(&unreadable)),
+                Some((Err(unreadable), _)) => Err(ProjectRows::refusal(&unreadable)),
             }
         })
     }
@@ -381,10 +350,10 @@ impl ProjectStore for SqliteStore {
     fn remove_project(&self, root: &ProjectRoot) -> Result<bool, ConfigError> {
         self.write(|conn| {
             let removed = conn
-                .execute("DELETE FROM projects WHERE root = ?1", params![root_text(
-                    root
-                )?])
-                .map_err(db_error)?;
+                .execute("DELETE FROM projects WHERE root = ?1", params![
+                    ProjectRows::root_text(root)?
+                ])
+                .map_err(StoreError::sqlite)?;
             Ok(removed > 0)
         })
     }
@@ -394,10 +363,8 @@ impl ProjectStore for SqliteStore {
             return Ok(false);
         };
         self.write(|conn| {
-            let still_unreadable =
-                stored_where(conn, &format!("{SELECT_PROJECT} WHERE root = ?1"), params![
-                    text
-                ])?
+            let still_unreadable = ProjectRows::new(conn)
+                .stored_where(&format!("{SELECT_PROJECT} WHERE root = ?1"), params![text])?
                 .iter()
                 .any(Result::is_err);
             if !still_unreadable {
@@ -405,7 +372,7 @@ impl ProjectStore for SqliteStore {
             }
             let removed = conn
                 .execute("DELETE FROM projects WHERE root = ?1", params![text])
-                .map_err(db_error)?;
+                .map_err(StoreError::sqlite)?;
             Ok(removed > 0)
         })
     }
@@ -419,7 +386,7 @@ mod tests {
         config::Environment,
         coordination::{Author, KvKey, KvValue},
         port::{CoordinationStore, StackReader, StackStore},
-        value::{EnvName, EnvValue, PositiveDuration},
+        value::{EnvName, EnvValue, IdleStop, PositiveDuration},
     };
     use tempfile::TempDir;
 
@@ -443,7 +410,7 @@ mod tests {
                 conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                     row.get(0)
                 })
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap()
     }
@@ -558,7 +525,7 @@ mod tests {
                     "UPDATE projects SET root = 'relative/blog' WHERE name = 'blog'",
                     [],
                 )
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -593,7 +560,7 @@ mod tests {
             .write(|conn| {
                 conn.execute("UPDATE projects SET name = 'x\u{7}' WHERE name = 'blog'", [
                 ])
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -659,7 +626,7 @@ mod tests {
             if outer_added.is_ok() {
                 let id = |root: &ProjectRoot| {
                     store
-                        .read(|conn| Ok(require_project(conn, root)?.0))
+                        .read(|conn| Ok(ProjectRows::new(conn).require(root)?.0))
                         .unwrap()
                 };
                 assert!(
@@ -719,7 +686,7 @@ mod tests {
                 .write(|conn| {
                     conn.execute(&format!("UPDATE projects SET registered_ns = {corrupt}"), [
                     ])
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
                 })
                 .unwrap();
 
@@ -789,7 +756,7 @@ mod tests {
                          UPDATE projects SET {columns};
                          PRAGMA ignore_check_constraints = OFF;"
                     ))
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
                 })
                 .unwrap();
             let unreadable = store.unreadable_projects().unwrap();

@@ -1,14 +1,19 @@
 use std::path::Path;
 
-use muster_domain::{port::CoordinationStore, value::ProjectRoot};
+use muster_domain::{
+    port::CoordinationStore,
+    text::{ListForm, ValueList},
+    value::ProjectRoot,
+};
 use muster_os::bounded_read::read_bounded;
 use serde_json::json;
+use typed_builder::TypedBuilder;
 
 use crate::{
     cli::{
         failure::error::CliError,
-        rows::{answer::Answer, row::Row, row_kind::RowKind},
-        transfer::{coordination_command::CoordinationCommand, text_file::write_privately},
+        rows::{answer::Answer, noun::Noun, row::Row, row_kind::RowKind},
+        transfer::{coordination_command::CoordinationCommand, text_file::TextFile},
     },
     exchange::{CoordinationSnapshot, SNAPSHOT_VERSION},
 };
@@ -25,122 +30,134 @@ const SCRATCHPADS: &str = "scratchpads";
 const TODOS: &str = "todos";
 /// The JSON key of how many values moved.
 const VALUES: &str = "values";
+/// Opens the line saying what an export wrote.
+const EXPORTED: &str = "exported";
+/// Opens the line saying what an import restored.
+const IMPORTED: &str = "imported";
 
-/// Runs a `muster coordination` action against `store` for `project`, returning
-/// what to print.
-///
-/// # Errors
-/// Returns [`CliError`] when the file cannot be read or written, the snapshot is
-/// not valid YAML, its version is unsupported, or the store fails.
-pub fn coordination(
-    command: CoordinationCommand,
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-) -> Result<Answer, CliError> {
-    match command {
-        CoordinationCommand::Export { file } => export(store, project, &file),
-        CoordinationCommand::Import { file } => import(store, project, &file),
+/// A project's coordination state, as `muster coordination` moves it to and
+/// from a file.
+#[derive(Clone, Copy, TypedBuilder)]
+pub struct CoordinationState<'a> {
+    /// Where it is kept.
+    store: &'a dyn CoordinationStore,
+    /// The project.
+    project: &'a ProjectRoot,
+}
+
+impl CoordinationState<'_> {
+    /// Runs a `muster coordination` action, returning what to print.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when the file cannot be read or written, the snapshot is
+    /// not valid YAML, its version is unsupported, or the store fails.
+    pub fn run(&self, command: CoordinationCommand) -> Result<Answer, CliError> {
+        match command {
+            CoordinationCommand::Export { file } => self.export(&file),
+            CoordinationCommand::Import { file } => self.import(&file),
+        }
     }
-}
 
-/// What moving `snapshot` through `file` answers: `summary` for a person,
-/// the file and the counts for `--json`.
-///
-/// # Errors
-/// Returns [`CliError::Output`] when the JSON cannot be rendered.
-fn moved(
-    snapshot: &CoordinationSnapshot,
-    file: &Path,
-    summary: String,
-) -> Result<Answer, CliError> {
-    Answer::of(
-        vec![Row::unlabeled(RowKind::Ok, summary)],
-        &json!({
-            FILE: file,
-            SCRATCHPADS: snapshot.scratchpads().len(),
-            TODOS: snapshot.todos().len(),
-            VALUES: snapshot.values().len(),
-        }),
-    )
-}
-
-/// Writes this project's coordination state to `file` as YAML, readable by
-/// its owner alone, since notes and values may hold tokens.
-///
-/// # Errors
-/// Returns [`CliError`] when the store cannot be read or the file written.
-fn export(
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    file: &Path,
-) -> Result<Answer, CliError> {
-    let snapshot = CoordinationSnapshot::builder()
-        .scratchpads(store.scratchpads(project)?)
-        .todos(store.todos(project)?)
-        .values(store.values(project)?)
-        .build();
-    let summary = format!(
-        "exported {} scratchpads, {} todos, {} values to {}",
-        snapshot.scratchpads().len(),
-        snapshot.todos().len(),
-        snapshot.values().len(),
-        file.display(),
-    );
-    let text = serde_yaml_ng::to_string(&snapshot).map_err(|error| CliError::SnapshotFile {
-        path: file.to_path_buf(),
-        reason: error.to_string(),
-    })?;
-    write_privately(file, &text).map_err(|source| CliError::WriteFile {
-        path: file.to_path_buf(),
-        source,
-    })?;
-    moved(&snapshot, file, summary)
-}
-
-/// Restores entries from `file` into this project, preserving ids, authors, and
-/// timestamps. Entries merge: one sharing a key or id replaces what is there,
-/// and entries absent from the file are left alone. Only a regular file of at
-/// most [`MAX_SNAPSHOT_BYTES`] is read.
-///
-/// # Errors
-/// Returns [`CliError`] when the file cannot be read, is not a regular file
-/// or is too large, is not a valid snapshot,
-/// carries an unsupported version, or the store cannot be written.
-fn import(
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    file: &Path,
-) -> Result<Answer, CliError> {
-    let raw = read_bounded(file, MAX_SNAPSHOT_BYTES).map_err(|source| CliError::ReadFile {
-        path: file.to_path_buf(),
-        source,
-    })?;
-    let invalid = |reason: String| CliError::SnapshotFile {
-        path: file.to_path_buf(),
-        reason,
-    };
-    let snapshot: CoordinationSnapshot =
-        serde_yaml_ng::from_str(&raw).map_err(|error| invalid(error.to_string()))?;
-    if snapshot.version() != SNAPSHOT_VERSION {
-        return Err(invalid(format!(
-            "version {} is not the version {SNAPSHOT_VERSION} this muster reads",
-            snapshot.version()
-        )));
+    /// Writes this project's coordination state to `file` as YAML, readable by
+    /// its owner alone, since notes and values may hold tokens.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when the store cannot be read or the file written.
+    fn export(&self, file: &Path) -> Result<Answer, CliError> {
+        let snapshot = CoordinationSnapshot::builder()
+            .scratchpads(self.store.scratchpads(self.project)?)
+            .todos(self.store.todos(self.project)?)
+            .values(self.store.values(self.project)?)
+            .build();
+        let summary = format!(
+            "{EXPORTED} {} to {}",
+            Self::counted(&snapshot),
+            file.display()
+        );
+        let text = serde_yaml_ng::to_string(&snapshot).map_err(|error| CliError::SnapshotFile {
+            path: file.to_path_buf(),
+            reason: error.to_string(),
+        })?;
+        TextFile(file)
+            .write_privately(&text)
+            .map_err(|source| CliError::WriteFile {
+                path: file.to_path_buf(),
+                source,
+            })?;
+        Self::moved(&snapshot, file, summary)
     }
-    store.import(
-        project,
-        snapshot.scratchpads(),
-        snapshot.todos(),
-        snapshot.values(),
-    )?;
-    let summary = format!(
-        "imported {} scratchpads, {} todos, {} values from {}",
-        snapshot.scratchpads().len(),
-        snapshot.todos().len(),
-        snapshot.values().len(),
-        file.display(),
-    );
-    moved(&snapshot, file, summary)
+
+    /// Restores entries from `file` into this project, preserving ids, authors, and
+    /// timestamps. Entries merge: one sharing a key or id replaces what is there,
+    /// and entries absent from the file are left alone. Only a regular file of at
+    /// most [`MAX_SNAPSHOT_BYTES`] is read.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when the file cannot be read, is not a regular file
+    /// or is too large, is not a valid snapshot,
+    /// carries an unsupported version, or the store cannot be written.
+    fn import(&self, file: &Path) -> Result<Answer, CliError> {
+        let raw = read_bounded(file, MAX_SNAPSHOT_BYTES).map_err(|source| CliError::ReadFile {
+            path: file.to_path_buf(),
+            source,
+        })?;
+        let invalid = |reason: String| CliError::SnapshotFile {
+            path: file.to_path_buf(),
+            reason,
+        };
+        let snapshot: CoordinationSnapshot =
+            serde_yaml_ng::from_str(&raw).map_err(|error| invalid(error.to_string()))?;
+        if snapshot.version() != SNAPSHOT_VERSION {
+            return Err(invalid(format!(
+                "version {} is not the version {SNAPSHOT_VERSION} this muster reads",
+                snapshot.version()
+            )));
+        }
+        self.store.import(
+            self.project,
+            snapshot.scratchpads(),
+            snapshot.todos(),
+            snapshot.values(),
+        )?;
+        let summary = format!(
+            "{IMPORTED} {} from {}",
+            Self::counted(&snapshot),
+            file.display()
+        );
+        Self::moved(&snapshot, file, summary)
+    }
+
+    /// What moving `snapshot` through `file` answers: `summary` for a person,
+    /// the file and the counts for `--json`.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Output`] when the JSON cannot be rendered.
+    fn moved(
+        snapshot: &CoordinationSnapshot,
+        file: &Path,
+        summary: String,
+    ) -> Result<Answer, CliError> {
+        Answer::of(
+            vec![Row::unlabeled(RowKind::Ok, summary)],
+            &json!({
+                FILE: file,
+                SCRATCHPADS: snapshot.scratchpads().len(),
+                TODOS: snapshot.todos().len(),
+                VALUES: snapshot.values().len(),
+            }),
+        )
+    }
+
+    /// How many notes, todos and values `snapshot` holds, each counted with its
+    /// singular or plural noun, as `muster export` counts processes.
+    fn counted(snapshot: &CoordinationSnapshot) -> String {
+        ValueList::of_values([
+            Noun::Note.counted(snapshot.scratchpads().len()),
+            Noun::Todo.counted(snapshot.todos().len()),
+            Noun::Value.counted(snapshot.values().len()),
+        ])
+        .written(ListForm::Commas)
+    }
 }
 
 #[cfg(test)]
@@ -150,7 +167,10 @@ mod tests {
         os::unix::fs::PermissionsExt,
     };
 
-    use muster_domain::{coordination::Author, port::StackStore};
+    use muster_domain::{
+        coordination::{Author, KvKey, KvValue, NewTodoTitle, TodoDeps},
+        port::StackStore,
+    };
     use muster_os::test_fifo::make_fifo;
     use muster_store::{
         SqliteStore,
@@ -179,6 +199,14 @@ mod tests {
         (store, scratch, root)
     }
 
+    /// The coordination state of the project at `root` in `store`.
+    fn state<'a>(store: &'a SqliteStore, root: &'a ProjectRoot) -> CoordinationState<'a> {
+        CoordinationState::builder()
+            .store(store)
+            .project(root)
+            .build()
+    }
+
     /// An import refuses a FIFO without blocking on it, and a file past the
     /// cap without reading it.
     #[test]
@@ -193,12 +221,9 @@ mod tests {
             .unwrap();
 
         for file in [fifo, huge] {
-            let refused = coordination(
-                CoordinationCommand::Import { file: file.clone() },
-                &store,
-                &root,
-            )
-            .unwrap_err();
+            let refused = state(&store, &root)
+                .run(CoordinationCommand::Import { file: file.clone() })
+                .unwrap_err();
             assert!(
                 matches!(&refused, CliError::ReadFile { path, .. } if path == &file),
                 "{refused}"
@@ -215,15 +240,56 @@ mod tests {
         fs::write(&file, "old").unwrap();
         fs::set_permissions(&file, Permissions::from_mode(WORLD_READABLE)).unwrap();
 
-        coordination(
-            CoordinationCommand::Export { file: file.clone() },
-            &store,
-            &root,
-        )
-        .unwrap();
+        state(&store, &root)
+            .run(CoordinationCommand::Export { file: file.clone() })
+            .unwrap();
 
         let mode = fs::metadata(&file).unwrap().permissions().mode() & PERMISSION_BITS;
         assert_eq!(mode, OWNER_ONLY);
-        coordination(CoordinationCommand::Import { file }, &store, &root).unwrap();
+        state(&store, &root)
+            .run(CoordinationCommand::Import { file })
+            .unwrap();
+    }
+
+    /// Both directions count notes, todos and values by the names their
+    /// commands use, one in the singular.
+    #[test]
+    fn a_move_counts_each_kind_by_its_own_noun() {
+        let (store, scratch, root) = project();
+        let human = Author::human();
+        store
+            .add_todo(
+                &root,
+                &human,
+                &NewTodoTitle::try_new("ship").unwrap(),
+                &TodoDeps::try_new(Vec::new()).unwrap(),
+            )
+            .unwrap();
+        for key in ["port", "host"] {
+            store
+                .set_value(
+                    &root,
+                    &human,
+                    &KvKey::try_new(key).unwrap(),
+                    &KvValue::try_new("x").unwrap(),
+                )
+                .unwrap();
+        }
+        let file = scratch.path().join("snapshot.yml");
+
+        let exported = state(&store, &root)
+            .run(CoordinationCommand::Export { file: file.clone() })
+            .unwrap();
+        assert_eq!(
+            exported.rows()[0].detail(),
+            &format!("exported 0 notes, 1 todo, 2 values to {}", file.display())
+        );
+        let imported = state(&store, &root)
+            .run(CoordinationCommand::Import { file: file.clone() })
+            .unwrap();
+        assert_eq!(
+            imported.rows()[0].detail(),
+            &format!("imported 0 notes, 1 todo, 2 values from {}", file.display())
+        );
     }
 }

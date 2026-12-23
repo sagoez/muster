@@ -16,27 +16,13 @@ use muster_os::path::home_dir;
 
 use crate::cli::{
     command_line::cli_ports::CliPorts, failure::error::CliError,
-    hook::shell_registration::name_in_hooked_shell, rows::report::print_note,
+    hook::shell_registration::ShellRegistration, rows::row::Row,
 };
 
 /// Between the project acted on and the one the current folder is in.
 const NOT_HERE: &str = "acting on it, not on";
 /// Follows the name of the project the current folder is in.
 const HERE: &str = "which this folder is in";
-
-/// The note that `MUSTER_PROJECT` made a command act on `target` rather than
-/// `here`, the project the current folder lies in.
-fn override_note(target: &ProjectTarget, here: &Project) -> String {
-    let root = target.root().as_ref().display();
-    let named = match target {
-        ProjectTarget::Registered(project) => format!("{} ({root})", project.name()),
-        ProjectTarget::Unregistered(_) => root.to_string(),
-    };
-    format!(
-        "{MUSTER_PROJECT_ENV} names {named}; {NOT_HERE} {}, {HERE}",
-        here.name()
-    )
-}
 
 /// One run of the CLI: the global `--project` and the ports it runs on,
 /// through which every command finds its state and its project the same way.
@@ -206,7 +192,7 @@ impl<'a> Invocation<'a> {
         target: &ProjectTarget,
     ) -> Result<(), CliError> {
         if let Some(here) = self.overridden(store, target)? {
-            print_note(&override_note(target, &here));
+            Row::warning(Self::override_note(target, &here)).print_on_stderr();
         }
         Ok(())
     }
@@ -238,15 +224,33 @@ impl<'a> Invocation<'a> {
     pub fn in_cwd(&self, path: &Path) -> Result<PathBuf, CliError> {
         Ok(self.cwd()?.join(path))
     }
+
+    /// The note that `MUSTER_PROJECT` made a command act on `target` rather than
+    /// `here`, the project the current folder lies in.
+    fn override_note(target: &ProjectTarget, here: &Project) -> String {
+        let root = target.root().as_ref().display();
+        let named = match target {
+            ProjectTarget::Registered(project) => format!("{} ({root})", project.name()),
+            ProjectTarget::Unregistered(_) => root.to_string(),
+        };
+        format!(
+            "{MUSTER_PROJECT_ENV} names {named}; {NOT_HERE} {}, {HERE}",
+            here.name()
+        )
+    }
 }
 
 impl StateChangeNotifier for Invocation<'_> {
     /// Also names the project in the record of the hooked shell this
-    /// command runs straight from, as [`name_in_hooked_shell`] allows.
+    /// command runs straight from, as [`ShellRegistration::name_in_hooked_shell`] allows.
     fn project_registered(&self, root: &ProjectRoot) {
         self.notifier.project_registered(root);
         if let Ok(cwd) = self.cwd() {
-            name_in_hooked_shell(self.ports, root, &cwd);
+            ShellRegistration::builder()
+                .root(root)
+                .cwd(&cwd)
+                .build()
+                .name_in_hooked_shell(self.ports);
         }
     }
 

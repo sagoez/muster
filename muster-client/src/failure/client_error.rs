@@ -5,11 +5,16 @@ use std::{
 
 use muster_domain::{
     config::ConfigError,
+    project::Project,
     terminal_workspace::WorkspaceError,
+    text::{ListForm, ValueList},
     value::{OutputCursor, ProcessName, ProjectName},
 };
 use muster_os::{no_state_dir::NoStateDir, private_dir::RUNTIME_DIR_ENV};
-use muster_protocol::service::ServiceErrorKind;
+use muster_protocol::{
+    holder::HolderError,
+    service::{ServiceErrorBody, ServiceErrorKind, ServiceResponse},
+};
 use thiserror::Error;
 
 use crate::{failure::failure_kind::FailureKind, startup::unavailable_reason::UnavailableReason};
@@ -177,6 +182,87 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    /// The failure for `response`, which the caller did not expect: the refusal
+    /// it carries, or an answer the caller cannot use.
+    pub fn unexpected(
+        response: ServiceResponse,
+        project: &Project,
+        name: Option<&ProcessName>,
+    ) -> Self {
+        match response {
+            ServiceResponse::Error(body) => Self::refusal(body, Some(project), name),
+            other @ (ServiceResponse::Hello { .. }
+            | ServiceResponse::Ok
+            | ServiceResponse::Batch(_)
+            | ServiceResponse::Log(_)
+            | ServiceResponse::Status(_)
+            | ServiceResponse::Located(_)
+            | ServiceResponse::Screen(_)
+            | ServiceResponse::ShellNotes(_)
+            | ServiceResponse::Notices(_)
+            | ServiceResponse::Waited(_)
+            | ServiceResponse::Events(_)) => Self::UnexpectedAnswer((&other).into()),
+        }
+    }
+
+    /// The failure for the service's refusal `body` of a request about
+    /// `project` and the process `name`.
+    pub(crate) fn refusal(
+        body: ServiceErrorBody,
+        project: Option<&Project>,
+        name: Option<&ProcessName>,
+    ) -> Self {
+        match (body.kind(), project, name) {
+            (ServiceErrorKind::UnknownProject, Some(project), _) => {
+                Self::Config(ConfigError::UnknownProject {
+                    root: project.root().as_ref().clone(),
+                })
+            },
+            (ServiceErrorKind::UnknownProcess, Some(project), Some(name)) => Self::UnknownProcess {
+                name: name.to_string(),
+                project: project.name().clone(),
+                valid: body.candidates().clone(),
+            },
+            (ServiceErrorKind::NotRunning, _, Some(name)) => Self::NotRunning(name.clone()),
+            (kind, ..) => Self::Refused {
+                kind: *kind,
+                message: body.message().clone(),
+            },
+        }
+    }
+
+    /// The failure of reading the log at `path`.
+    pub fn log(path: &Path, source: io::Error) -> Self {
+        Self::Log {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
+    /// The failure the log reader met reading the log at `path`: a cursor past
+    /// its end is the caller's, anything else a failure reading it.
+    pub fn log_read(path: &Path, error: HolderError) -> Self {
+        match error {
+            HolderError::CursorAhead { cursor, end } => Self::CursorAhead { cursor, end },
+            HolderError::Io(source) => Self::log(path, source),
+            other @ (HolderError::Pty(_)
+            | HolderError::Json(_)
+            | HolderError::UnexpectedFrame(_)
+            | HolderError::MalformedPayload(_)
+            | HolderError::MissingProject
+            | HolderError::MissingChildPid
+            | HolderError::UnrecordablePid(_)
+            | HolderError::MissingChildInput
+            | HolderError::InsecureSocketDir { .. }
+            | HolderError::SocketWithoutFolder(_)
+            | HolderError::NotReady(_)
+            | HolderError::NoSnapshot(_)
+            | HolderError::FailedToStart { .. }) => {
+                Self::log(path, io::Error::other(other.to_string()))
+            },
+        }
+    }
+
     /// The kind of failure, for JSON output, the exit code and whether the
     /// caller is at fault.
     pub fn kind(&self) -> FailureKind {
@@ -257,11 +343,7 @@ fn valid_names(valid: &[ProcessName]) -> String {
 
 /// `names` each quoted for a shell and joined by commas.
 fn quoted(names: &[ProcessName]) -> String {
-    names
-        .iter()
-        .map(ProcessName::shell_quoted)
-        .collect::<Vec<_>>()
-        .join(", ")
+    ValueList::of_values(names.iter().map(ProcessName::shell_quoted)).written(ListForm::Commas)
 }
 
 #[cfg(test)]

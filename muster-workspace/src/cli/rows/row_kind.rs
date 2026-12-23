@@ -1,6 +1,8 @@
 use std::str::FromStr;
 
 use anstyle::{AnsiColor, Style};
+use muster_client::Outcome;
+use muster_protocol::service::NoticeLevel;
 use strum::{EnumIter, EnumMessage, EnumString};
 
 /// Style of a mark that says something worked.
@@ -36,6 +38,27 @@ pub enum RowKind {
     Plain,
     /// De-emphasized content.
     Dim,
+}
+
+impl From<Outcome> for RowKind {
+    /// The kind of a line saying a process came to `outcome`.
+    fn from(outcome: Outcome) -> Self {
+        if outcome.is_failure() {
+            Self::Fail
+        } else {
+            Self::Ok
+        }
+    }
+}
+
+impl From<NoticeLevel> for RowKind {
+    /// The kind of a notice of `level`.
+    fn from(level: NoticeLevel) -> Self {
+        match level {
+            NoticeLevel::Error => Self::Fail,
+            NoticeLevel::Warning => Self::Hint,
+        }
+    }
 }
 
 impl RowKind {
@@ -74,27 +97,27 @@ impl RowKind {
         }
     }
 
+    /// `text` dimmed, as detail under a mark is.
+    pub fn dimmed(text: &str) -> String {
+        format!("{DIM_STYLE}{text}{DIM_STYLE:#}")
+    }
+
+    /// `text` dimmed as a frame draws it on stderr, or as it is when the
+    /// terminal library does not colour stderr.
+    pub fn frame_dimmed(text: &str) -> String {
+        if console::colors_enabled_stderr() {
+            Self::dimmed(text)
+        } else {
+            text.to_string()
+        }
+    }
+
     /// The kind a strum `kind` property names, or [`RowKind::Plain`] when it
     /// names none.
     pub fn of_property(property: Option<&str>) -> Self {
         property
             .and_then(|kind| Self::from_str(kind).ok())
             .unwrap_or(Self::Plain)
-    }
-}
-
-/// `text` dimmed, as detail under a mark is.
-pub fn dimmed(text: &str) -> String {
-    format!("{DIM_STYLE}{text}{DIM_STYLE:#}")
-}
-
-/// `text` dimmed as a frame draws it on stderr, or as it is when the
-/// terminal library does not colour stderr.
-pub fn frame_dimmed(text: &str) -> String {
-    if console::colors_enabled_stderr() {
-        dimmed(text)
-    } else {
-        text.to_string()
     }
 }
 

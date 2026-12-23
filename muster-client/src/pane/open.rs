@@ -14,13 +14,8 @@ use muster_protocol::service::{ServiceRequest, ServiceResponse};
 use shlex::Quoter;
 
 use crate::{
-    connect::{
-        asked::Asked,
-        service_access::ServiceAccess,
-        service_client::{ServiceClient, other_version},
-    },
+    connect::{asked::Asked, service_access::ServiceAccess, service_client::ServiceClient},
     failure::client_error::ClientError,
-    lifecycle::process::{locate, unexpected},
     pane::{open_request::OpenRequest, open_view::OpenView},
     startup::this_binary::runnable,
 };
@@ -91,7 +86,7 @@ pub fn open_beside(
     workspace: &dyn TerminalWorkspace,
     request: &OpenRequest,
 ) -> Result<OpenView, ClientError> {
-    locate(client, project, name)?;
+    client.for_project(project).locate(name)?;
     let binary = runnable(request.binary())
         .ok_or_else(|| ClientError::BinaryGone(request.binary().clone()))?;
     let root = project.root();
@@ -128,8 +123,8 @@ pub fn unopenable_here(
     };
     match service.ask_if_running(&request) {
         Ok(Asked::Answered(ServiceResponse::Located(_))) => ClientError::NoWorkspace,
-        Ok(Asked::Answered(other)) => unexpected(other, project, Some(name)),
-        Ok(Asked::OtherVersion(running)) => other_version(running),
+        Ok(Asked::Answered(other)) => ClientError::unexpected(other, project, Some(name)),
+        Ok(Asked::OtherVersion(running)) => running.refused(),
         Ok(Asked::Starting | Asked::Absent) => ClientError::NotRunning(name.clone()),
         Err(error) => error,
     }

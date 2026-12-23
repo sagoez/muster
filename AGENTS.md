@@ -11,7 +11,7 @@ per-user service runs each project's dev processes (servers, workers, watchers)
 under their own holder processes, keeps their logs and screens, and restarts
 them by policy. One SQLite database, `muster.db` in the state directory, holds
 every project's stack, the machine's settings, the shared coordination state
-(notes, todos, key-value, locks), a short log of the stack edits agents
+(notes, todos, key-value, locks, the agents' mail), a short log of the stack edits agents
 made, and how each process last ended. A project is a folder, registered by
 the first process added to it, or with no process by `muster projects add`
 (or the MCP tool `project_register`). Users and agents drive muster through
@@ -60,23 +60,23 @@ muster-service   muster-holder   the two processes muster runs
      |                |
 muster-protocol                  what service, holders and clients exchange
      |
-muster-terminal  muster-store  muster-herdr  muster-application
+muster-terminal  muster-store  muster-herdr  muster-tracker  muster-application
      |
 muster-os                        unix helpers
 muster-domain                    pure model and ports
 ```
 
 The diagram shows layers, not every edge. Exactly (`cargo tree -p <crate> -e
-normal --depth 1`): os, terminal and application use domain; store and herdr
-use domain and os; protocol uses domain, os and terminal; holder and client
+normal --depth 1`): os, terminal and application use domain; store, herdr
+and tracker use domain and os; protocol uses domain, os and terminal; holder and client
 use domain, os, protocol and terminal; service uses those and application;
 mcp uses those, application and client; web uses domain, os, protocol and
-client; `muster-workspace` uses all twelve.
+client; `muster-workspace` uses all thirteen.
 
 | Crate | Holds | Why it is a crate |
 |---|---|---|
 | `muster-domain` | entities, value objects, ports, crate-wide constants | Its dependencies must stay out: no I/O, no async, no framework types. Cargo only enforces that across a crate boundary. |
-| `muster-application` | `StackEditor`, `StackSync`, `Workspace`, `ProcessLifecycle` | Use cases reach the world only through ports; as a crate it cannot import an adapter. |
+| `muster-application` | `StackEditor`, `StackSync`, `Workspace`, `ProcessLifecycle`, `MailRoom` | Use cases reach the world only through ports; as a crate it cannot import an adapter. |
 | `muster-os` | private state and socket dirs, process groups and signals, detached spawns, bounded reads, sanitizing, clocks | Shared by every crate but domain, application and terminal, and keeps rustix, signal-hook and directories out of the domain. |
 | `muster-terminal` | VT emulator, keyboard tracker, `BoundedParser`, log rendering | alacritty_terminal stays out of domain, os, application, store, herdr and web. Every other crate above protocol renders a log or a screen, so it links it. |
 | `muster-store` | `SqliteStore`, migrations | Bundled SQLite is linked only where state is stored; the holder and the service cannot reach it. |
@@ -86,8 +86,9 @@ client; `muster-workspace` uses all twelve.
 | `muster-client` | the service client, process use cases, reports, views, `ClientError` | Shared by the drivers, which never import each other. |
 | `muster-mcp` | the MCP server | tokio, rmcp and schemars stay inside it. |
 | `muster-web` | `muster view`: the floor model, the live hub and its pollers, its HTTP server, gate and token, routes, the embedded page | httparse and the embedded front end stay inside it. |
-| `muster-herdr` | `HerdrWorkspace` | An outside system's adapter that knows only a domain port; stands alone. |
-| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, notifier, metrics, listening ports | It ships. |
+| `muster-herdr` | `HerdrWorkspace`, `HerdrMailWaker` | An outside system's adapter that knows only domain ports; stands alone. |
+| `muster-tracker` | `PublicTrackers`, the `Trackers` over Linear's GraphQL API and Jira Cloud's REST API, which share one HTTP client; `ShellToken`, which runs a token command | The TLS stack stays inside it, and it knows only domain ports. |
+| `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, the mail notice, metrics, listening ports, git worktrees | It ships. |
 
 **Crate or module?** Default to a module. A new crate needs one of: its
 dependencies must stay out of the rest; it stands alone; it runs or ships on
@@ -99,15 +100,18 @@ What each part does:
 - **`muster-domain`** - the core. Entities, value objects, and **ports**
   (traits the core needs the outside world to fulfil, e.g. `ProcessRunner`,
   `StackStore`, `Notifier`). `LocalState` is the state a driver reads and
-  writes, as one handle: projects, stacks, settings, coordination and the
-  edit log (`ProjectStore`, `StackStore`, `SettingsStore`,
-  `CoordinationStore`, `StackEditLog`). `RunHistory`, `RaisedEdits` and
-  `PendingIdleStops` stay out of it: only the service writes them. Only
+  writes, as one handle: projects, stacks, settings, coordination, the
+  agents' mail, the ledger with the tracker it is sent to, and the edit log
+  (`ProjectStore`, `StackStore`, `SettingsStore`, `CoordinationStore`,
+  `Mailbox`, `Ledger`, `TrackerStore`, `StackEditLog`).
+  `RunHistory`, `RaisedEdits`,
+  `PendingIdleStops` and `DeliveryQueue` stay out of it: only the service writes them. Only
   `StackStore` registers a project (`add_process`, `import`, `register`); a
   coordination write never does. The domain has no I/O, no framework types
   and no `async`, and is fully unit-testable in isolation.
 - **`muster-application`** - use-cases that orchestrate the domain through
-  ports (`StackEditor`, `StackSync`, `Workspace`, `ProcessLifecycle`).
+  ports (`StackEditor`, `StackSync`, `Workspace`, `ProcessLifecycle`,
+  `MailRoom`).
 - **Driving adapters** - the CLI (`muster-workspace/src/cli`: clap commands,
   `attach`) and the MCP server (`muster-mcp`). Both edit stored state through
   `StackEditor` and drive the service through `muster-client`, which holds
@@ -118,8 +122,37 @@ What each part does:
   `StateChangeNotifier`) from the composition root, so a test injects fakes
   and never reaches the user's real database or socket. The CLI also takes
   the `ShellRegistry` port, for the shell records and notes its hidden
-  `__shell-report` command keeps. `muster mcp add|remove` hands off to the
-  agent's own CLI by `exec`, with no port between. The third driver,
+  `__shell-report` command keeps, and the `AgentMarkers` port, for the
+  marker each MCP server leaves for its agent (`agents/` beside the
+  service socket), through which
+  the agent's hooks name it from its session and read back the name its
+  server writes as (`cli/mcp/hook_agent.rs`), and the `MailFlags` port, the
+  flag each send raises for its recipient (`mail/` beside the service
+  socket) so a mail hook opens the database only when mail waits, and the
+  `MailImages` port, muster's own copies of the images messages carry
+  (`mail-images/` in the state directory), each named on its message's
+  last line.
+  `muster mcp add|remove` is
+  a passthrough to the agent's own plugin commands, with no port between
+  (`cli/mcp/registration`): they install or uninstall the plugin in
+  `plugin/`, listed by the repository's own marketplace
+  (`.claude-plugin/marketplace.json`, pinned to the `release` branch), which
+  both Claude Code and Codex read. muster edits no agent config file. The
+  plugin brings the MCP server, the `muster` skill (`skills/muster`), a
+  SessionStart hook running `muster mcp context`, which prints the
+  project's notes, open todos and held locks and the other registered
+  projects, reading the database read-only and writing only the agent's
+  marker (`cli/mcp/context`), and nothing on any failure, and a PreToolUse
+  hook running the hidden `muster mcp guard` (`cli/mcp/guard`), which
+  reads and names the same way and refuses edits and tree-changing git until the
+  agent holds an in-progress todo and, for git, the checkout's lock, and
+  sends a fact about the work bound for Claude Code's own memory to a
+  muster note, the memory every agent shares; both quote shared text
+  through `cli/mcp/quoted`. SessionStart, PostToolUse, UserPromptSubmit
+  and Stop also run the hidden `muster mcp inbox` (`cli/mcp/inbox`), which
+  shows the agent its mail, fenced, and marks it delivered only once
+  printed. The guard and the inbox share their stdin, watchdog and output
+  plumbing in `cli/mcp/hook_run.rs`. The third driver,
   `muster view` (`muster-web`), only reads: the CLI hands its launch to
   `CliPorts::serve_view`, and the composition root builds its `ViewDeps`
   (a read-only state opener over the database file it watches,
@@ -128,8 +161,8 @@ What each part does:
   and `ask_waiting_if_running`, so it never starts the service. One hub
   thread owns the `Floor`, a pure model that turns each reading into the
   page's numbered messages, and sends them to every open stream; pollers on
-  threads of their own feed it: the projects every 5 s and the notes every
-  2 s through the read-only opener, which opens the database again when its
+  threads of their own feed it: the projects every 5 s and the notes and
+  ledgers, with the newest mail between agents, every 2 s through the read-only opener, which opens the database again when its
   file is replaced, when no stack reads or when one fails beyond its own
   rows, the status every second or at once after an event, each answer
   stamped with the newest event it reflects, the events long-polled up to
@@ -171,30 +204,47 @@ What each part does:
   what changed. What it writes, through `RunHistory`, `RaisedEdits` and
   `PendingIdleStops` from a thread of its own, is how each process last
   ended, which agent edits it raised and when each project's last shell
-  left; through `ShellRegistry` it deletes the record and notes of each
-  shell that has ended. Shell occupancy lives in the loop (`Occupancy`, in
-  `muster-domain/src/occupancy`); a `ShellSweeper` thread checks that
-  reported shells are alive, deletes the files of the ended ones and posts
-  them back as an event, and the loop starts an entered project and stops
-  an idle one. Its `holder_client` launches and adopts holders and drives
-  each through a `HolderHandle`.
+  left; through `Mailbox` and `MailWaker`, the `WakeRetrier` thread reads
+  whether mail still waits, tries the wake of an agent that was mid-turn
+  again and logs the retry that ends the wait (`wake_log`, newest 500), and
+  on start resumes the retries that log shows unfinished; through
+  `DeliveryQueue`, `Trackers` and `TokenSource`, the `LedgerSender` thread
+  posts what waits in `ledger_deliveries` as comments on the issues todos are
+  linked to, looking for a comment whose answer was lost before it posts it
+  again, and pauses a project whose token is rejected twice or may not
+  comment, telling the user through `PauseNotice`; through `ShellRegistry` it
+  deletes the record and notes of each shell that has ended. Shell occupancy
+  lives in the loop (`Occupancy`, in `muster-domain/src/occupancy`); a
+  `ShellSweeper` thread checks that reported shells are alive, deletes the
+  files of the ended ones and posts them back as an event, and the loop starts
+  an entered project and stops an idle one. Its `holder_client` launches and
+  adopts holders and drives each through a `HolderHandle`.
 - **`muster-holder`** - the detached process that owns one child's PTY,
   emulator and log, and outlives the service. It spawns its child through
   the `ProcessRunner` the composition root hands it; `PortablePtyRunner`
   (portable-pty) is that runner.
 - **The shell hook** (`muster-workspace/src/shell`) - the hook each shell
-  loads (`hook_script`, over the scripts in `shell/scripts`) and
+  loads (`HookShell::script`, over the scripts in `shell/scripts`) and
   `ShellFiles`, the shell records and pending notes kept under `shells/` in
   the state directory, behind the `ShellRegistry` port.
   `muster __shell-report` is the hidden command the hook runs.
-- **Driven adapters** - `muster-store` (one `SqliteStore` implements every
-  store port; its schema holds the `process_ports` table of declared ports
-  and the `idle_stop_*` columns of `settings` and `projects`),
-  `muster-terminal` (the VT emulator, keyboard tracker and log line
-  renderer), `muster-herdr` (the `TerminalWorkspace` port over the herdr
-  CLI, each call bounded and its child killed and reaped), and in
-  `muster-workspace`: `exchange` (the export file), `detect` (stack
-  detection for `muster init`), notifier, metrics, listening ports.
+- **Driven adapters** - `muster-tracker` (`Trackers` over Linear's and Jira Cloud's APIs and
+  `TokenSource` over the shell), `muster-store` (one `SqliteStore` implements
+  every store port; its schema holds the `process_ports` table of declared
+  ports, the `process_after` table of each process's start order and the
+  `idle_stop_*` columns of `settings` and `projects`), `muster-terminal` (the
+  VT emulator, keyboard tracker and log line renderer), `muster-herdr` (the
+  `TerminalWorkspace` and `MailWaker` ports over the herdr CLI, each call
+  bounded and its child killed and reaped), and in `muster-workspace`:
+  `exchange` (the export file), `detect` (stack detection for `muster init`),
+  `agents` (`AgentMarkerFiles` behind `AgentMarkers`: one marker per running
+  agent in `agents/` of the runtime folder; `MailFlagFiles` behind
+  `MailFlags`: one flag per agent with mail in `mail/` of it; `MailImageFiles`
+  behind `MailImages`: the images messages carry, in `mail-images/` of the
+  state directory; all three folders checked owner-only through `muster-os`'s
+  `PrivateSubdir`), notifier, the pause notice (`DesktopPauseNotice`), the
+  mail notice (`DesktopMailNotice`, the `MailNotice` herdr falls back to),
+  metrics, listening ports.
 - **`muster-workspace/src/main.rs`** - the composition root. The only place
   that knows every concrete adapter; it constructs them, wires them to
   ports, and runs. It hands the CLI its ports through `CliPorts`, builds the
@@ -230,20 +280,22 @@ muster-domain/src/
   lib.rs, constants.rs   # the domain's modules; crate-wide named constants (app identity, ...)
   process/             # Process, ProcessState, ProcessIcon; policy/ (restart, stop), ready_check/ (readiness checks, log patterns)
   config/              # definition/ (Stack, ProcessSpec), edit/ (ProcessDraft, ProcessChange, StackEdit), import/, ports/, settings/ (setting keys), stored/
-  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions)
+  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), tracking/ (what sends the ledger to a tracker: connection/, issue/, delivery/), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags, FakeMailImages, RecordingWaker, RecordingRetry, RecordingNotice)
   occupancy/           # which shell is in which project: Occupancy; shells/ (ShellRecord), projects/
   pty/                 # SpawnRequest, PtySize, process output and exit outcomes
   terminal_workspace/  # SplitDirection, PaneFocus, PaneCommand, PaneRequest, OpenedPane, PaneLeft, WorkspaceProbe, WorkspaceError, ...: what a pane beside the caller needs
-  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, ...), sampling/, user/ (Notifier, TerminalWorkspace)
+  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), tracking/ (TrackerStore, DeliveryQueue, IssueTracker, Trackers, TokenSource), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker, MailNotice, PauseNotice, WakeRetry)
+  text/                # ValueList, ListForm, Mark: values listed in a sentence, never joined by hand
   value/               # validated newtypes: naming/ (ProcessName, ...), definition/ (EnvName, ...), terminal/, log/, time/, ids/ (ProjectRoot, Pid, ...)
   project.rs, settings.rs, color_scheme.rs, notification.rs
-muster-application/src/  # StackEditor, StackSync, Workspace, ProcessLifecycle
-muster-os/src/         # clock, sanitize; process/ (child groups, spawns, signals), files/ (private_dir, no_state_dir, bounded reads)
+muster-application/src/  # StackEditor, StackSync, Workspace, ProcessLifecycle, MailRoom
+muster-os/src/         # clock, sanitize; process/ (child groups, bounded helper calls, spawns, signals), files/ (private_dir, no_state_dir, bounded reads)
   testing/             # `testing`: the poll, scratch dirs and FIFOs every test shares
 muster-terminal/src/   # parser/ (the bounded vte parser), emulation/ (the VT emulator), snapshot/, keys/ (keyboard tracker), log/ and drawing/ (log line renderer)
 muster-store/src/      # SqliteStore; its row modules in state/, coordination/ and history/
   migrations/          # the numbered schema migrations
-muster-herdr/src/      # TerminalWorkspace via the herdr CLI; the code that runs the herdr binary
+muster-tracker/src/    # Trackers via Linear's GraphQL API (linear/) and Jira Cloud's REST API (jira/) over one HTTP client (http.rs), TokenSource via a shell command
+muster-herdr/src/      # TerminalWorkspace and MailWaker via the herdr CLI; the code that runs the herdr binary
 muster-protocol/src/
   wire/                # the DTOs domain values travel as: encoding/ (WireForm, the serde with-modules), coordination/ (the export file's entries), process/, project/, shell/
   ipc.rs               # framed requests over Unix sockets
@@ -255,18 +307,18 @@ muster-holder/src/     # the launcher; serve/ (the holder loop), clients/, child
   pty/                 # ProcessRunner via portable-pty
 muster-service/src/    # the per-user service
   event_loop/          # the runtime loop, its events and deps
-  instance/, events/, notice/, wait/, readiness/, output/, recording/, shells/, sampling/
+  instance/, events/, notice/, wait/, wake/ (retries the wake of an agent mid-turn when mail arrived), tracking/ (sends ledgers to their trackers), readiness/, output/, recording/, shells/, sampling/
   supervisor/          # one supervisor per loaded project: adopt/, launch/, run/, stack/, wait/, log_read/, screen/, usage/, testing/
   holder_client/       # the service's side of its holders: connection/, launch/, pool/
 muster-client/src/     # what both drivers share: connect/ (ServiceAccess, the client), startup/, lifecycle/ (process use cases), wait/, logs/, project/ (resolving -p, and the command words a pasted command names a project and a process with), OpenedState (what opening the state read-only found), and each feature's views
-muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/, result/, and one folder per tool family (process/, stack/, coordination/, config/, open/)
+muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/ (who a connection writes as, and the agent it serves), result/, and one folder per tool family (process/, stack/, coordination/, mail/, ledger/, tracking/, config/, open/)
 muster-web/
   src/                 # driving: `muster view`; ViewDeps, ViewServer, RunningView, ManifestReader and the browser launch at the top
     http/              # access/ (the gate, its token and one-time code), connection/ (the server, request heads), reply/ (whole and streamed answers, StreamOut, the SSE frames, statuses, and the test clients' reply_head)
     routes/            # the site behind the gate: routes, the shell, embedded assets, the event stream, log/ (the log tail)
     live/              # the hub thread that owns the floor, the pages' streams, and poll/ (the pollers that feed it)
     icon/              # each process's and project's icon, each note author's mark
-    floor/             # the pure floor model, crate-private: reading/ (what it is told, and the health of its sources), view/ (rooms, faces, next steps, notes), message/ (the numbered messages)
+    floor/             # the pure floor model, crate-private: reading/ (what it is told, and the health of its sources), view/ (rooms, faces, next steps, notes, ledgers, mail), message/ (the numbered messages)
   assets/              # the page's shell and front end, embedded in the binary
   page-tests/          # dev only: Playwright tests of the page against a fake stream
 muster-workspace/
@@ -274,16 +326,21 @@ muster-workspace/
     main.rs            # composition root: CliPorts, the MCP server, the view, service and holder entry points
     lib.rs             # the library the binary and integration tests link
     error.rs           # MusterError (transparent aggregate of every crate's errors)
-    cli/               # driving: dispatch.rs routes each command to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, project/, hook/, mcp/, view/, ...)
+    cli/               # driving: dispatch/ parses the command line (parsing.rs), and its Dispatcher routes each command (route.rs), through its methods in one file per concern, to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, tracker/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; session_start/, the input it reads; inbox/, the mail hook's answer; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, Claude Code's memory files in memory/, the call judged against the database and the refusals at the top; quoted.rs, the quoting both share; hook_agent.rs, who a hook works for; hook_run.rs, the stdin, watchdog and output the guard and the inbox share; hook_event.rs, the events they answer; hook_session.rs, the session id every hook is handed), view/, ...)
     exchange/          # the `muster export` / `muster import` file
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
+    agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail; MailImages via one copy per image sent
     detect/            # stack detection for `muster init`
-    listening.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs
+    process_tree/      # walks up (ProcessTable, Ancestor) and down (ProcessTree) the running processes
+    worktrees/         # `Worktrees` via the git binary (GitWorktrees)
+    listening.rs, mail_notice.rs, manifest_files.rs, metrics.rs, notifier.rs, pause_notice.rs, port_occupants.rs, sleeper.rs (cfg(test): the child every process test watches)
   tests/
     exec/              # one integration test crate running the built binary
       main.rs          # declares the suites and their fixtures
       cli.rs, holder.rs, service.rs, herdr.rs, shell_hook.rs, view.rs  # the suites
       common/          # what they share: the Scratch, entries and waits, herdr/ (the herdr stand-in), process/ (launchers, process lookups), session/ (PTY, shell, MCP and view sessions)
+.claude-plugin/marketplace.json  # the repository as the marketplace Claude Code and Codex install muster's plugin from
+plugin/                # that plugin: .claude-plugin/plugin.json, .mcp.json (the server), hooks/hooks.json (the session and tool hooks), skills/muster/SKILL.md (the skill)
 ```
 
 ## Dependencies and libraries
@@ -318,9 +375,11 @@ Chosen libraries (extend deliberately, same rules apply):
 | Desktop notifications | `notify-rust` |
 | Process usage | `sysinfo` |
 | Listening sockets of a process tree, and who holds a port | `listeners` |
-| Readiness and wait HTTP probes | `ureq` |
+| Readiness and wait HTTP probes; the tracker's API, over `rustls` in `muster-tracker` alone | `ureq` |
 | `muster view`'s request heads, on its own std `TcpListener` server (no async runtime, no HTTP framework) | `httparse` |
 | Opening the view in the default browser | std `Command` over a non-empty `$BROWSER` alone (its failure is reported), and only when it is unset or empty `xdg-open`, `wslview`, `sensible-browser` and `x-www-browser` (`open` on macOS) until one works, in a process group of its own, which no crate offers |
+| The basic authorization Jira takes | `base64` |
+| Reading when a Jira comment was created | `chrono` |
 | Decoding the view's log query values, exactly once | `percent-encoding` |
 | The view's page | Preact, htm and @preact/signals, vendored as ES modules under `muster-web/assets` with each licence beside it, embedded in the binary; no build step, no bundler, no Node at install |
 | The view's page tests (dev only, `muster-web/page-tests`) | `@playwright/test` on Node through mise |
@@ -329,12 +388,12 @@ Chosen libraries (extend deliberately, same rules apply):
 | Shell words of a command line | `shlex` |
 | Platform state and config directories | `directories` |
 | Service version comparison | `semver` |
-| Todo and holder ids | `uuid` |
-| Display width and text normalization | `unicode-width`, `unicode-normalization`, `unicode-properties` |
+| Todo and holder ids, and the session context's fence | `uuid` |
+| Display width and text normalization, and the general categories the session context escapes | `unicode-width`, `unicode-normalization`, `unicode-properties` |
 | State: projects, stacks, settings, coordination, the edit log | `rusqlite` |
 | Export file and wire (de)serialize | `serde` + `serde_yaml_ng`, `serde_json` |
 | Durations | `humantime` + `humantime-serde` |
-| Atomic file writes | `atomic-write-file` |
+| Atomic file writes | `atomic-write-file`; agent markers, which need no fsync, through `tempfile` |
 | Errors | `thiserror` |
 | Builders / getters | `typed-builder` + `getset` |
 | Enum ergonomics | `strum` |
@@ -353,6 +412,69 @@ Chosen libraries (extend deliberately, same rules apply):
   are fine; the rule targets values that carry meaning.
 
 ## Code Style
+
+### OOP organizes, FP computes
+The code reads like good Scala: types organize it, functions compute.
+Spaghetti code, stringly lists and tangled functions are bugs, not taste.
+
+- **Organize with types.** A value type owns the behaviour that belongs to
+  it as methods. Data that travels together is a struct built with a fluent
+  `TypedBuilder`, never a run of positional arguments.
+- **Every function is total, deterministic and free of side effects**, as
+  far as its job allows. This is practical, not an effect system: no effect
+  types, no monad stacks, no wrapping I/O in an abstraction only to call it
+  pure. A function whose job is a side effect does it plainly; the rule is
+  that effects stay visible and at the edges, and everything around them is
+  plain values and functions.
+  - *Total*: it answers every input with a value or a `Result`. No panics,
+    and no `unreachable` arm standing for a state the types allow: make the
+    bad state unrepresentable with a newtype or an enum.
+  - *Deterministic*: the same inputs give the same output. The clock, the
+    environment, randomness, the filesystem and processes are passed in
+    through a port or an argument, never reached for from inside.
+  - *Free of side effects*: I/O lives in adapters at the edge of the hexagon,
+    and the core only computes values. A function that does I/O does that
+    and little else, and its name and signature say so.
+- **Expression-oriented.** Build values with iterator, `Option` and `Result`
+  combinators and exhaustive `match`. Mutation is local and short-lived;
+  prefer returning a new value to threading `&mut` flags through a loop.
+
+### One typed source of truth
+- **What is named once is named in one place.** A `strum` enum, or the type
+  itself, is the source. Lists, help text, tool descriptions and tests are
+  derived from it through `EnumIter`, `EnumProperty` and `EnumMessage`.
+- **Never a hand-kept list mirroring something defined elsewhere**: no
+  `[&str; N]` of tool, command, column or field names, no hand-counted array
+  length, no parallel tables that must stay in step. A test enumerates the
+  variants; it never restates them.
+- **No string matching on a closed set.** If code compares a string against
+  known values, those values are an enum.
+- **Fragments that combine into text are one enum, never loose consts.**
+  Separators, marks, joiners and keywords a module glues together (`", "`,
+  `" or "`, a backtick, `":"`, `" = "`, `" AND "`) form a small grammar: one
+  enum whose variants carry the pieces as strum props and a method that
+  writes them (`ListForm`, `Mark`, `ColumnForm`, `SqlList`). "No magic values"
+  names one literal; it never turns such a set into a row of `const`s.
+
+### Shapes
+- **More than three parameters, or two of one type in a row, is a struct**
+  built with `TypedBuilder`.
+- **No boolean-flag parameters.** Two behaviours are two functions or an
+  enum argument (`AttachMode::ReadOnly`, not `read_only: bool`); a call site
+  never reads `f(x, true, false)`.
+- **No anonymous tuples across a function boundary.** Name the result
+  (`OutputPosition { cursor, run_start }`, not `(OutputCursor,
+  Option<OutputCursor>)`); a caller never writes `.0`.
+- **No closures bound to locals** (`let f = |..| ..; f(x)`, or an
+  immediately invoked `(|| ..)()`). Use a named function, a method or an
+  associated constructor. A closure is for passing inline to a combinator.
+- **Short functions.** A function that runs past about 40 lines, or nests
+  past three levels, has steps; name each one as a method.
+- **The same shape twice is a helper.** Never paste a block; extract it
+  the second time it appears.
+- **Tests follow the same rules.** Fixtures are named functions and builders
+  shared through each crate's testing module, never closures in a test or
+  copies across modules.
 
 ### Comments and Documentation
 - **No trivial comments.** No obvious or redundant comments (e.g. `// set x`,
@@ -407,7 +529,19 @@ whose `match` maps each variant to a constant.
 **Enum case is always kebab-case.** Whichever of `strum` or `serde` an enum
 uses, its case attribute is kebab-case: `#[strum(serialize_all =
 "kebab-case")]`, `#[serde(rename_all = "kebab-case")]`. Never `lowercase`,
-`snake_case` or any other casing.
+`snake_case` or any other casing. The only exception is a name a program
+outside muster fixes, spelled on each variant with `#[strum(serialize =
+"...")]`: `muster_mcp::ToolName`, MCP tool names agents call in snake_case,
+muster-mcp's `ArgField`, the snake_case argument names agents pass them,
+muster-tracker's `LinearErrorType`, the types Linear gives its errors, and
+`InternalProjectType`, the types Jira gives its projects, the
+guard's `HookTool`, the tool names agents send its hook, the hooks'
+`HookEvent`, the hook event names agents send them, and the store's column
+enums (`ProcessColumn`, `SettingsColumn`), the column names a shipped
+migration fixed. A statement on those tables names its columns through the
+enum, and one that writes a whole row binds each value by its column's name
+(`RowValues` from a `RowSource` whose `match` covers every column), never by
+its place in a list.
 
 ### Newtypes over primitives (via `nutype`)
 Wrap meaningful primitives in validated newtypes rather than passing bare
@@ -498,10 +632,14 @@ custom `Debug` that prints `[REDACTED]` (never `#[derive(Debug)]`).
   The only tolerated panics are in tests and a top-level panic hook that gives
   an attached terminal back before reporting.
 
-### Prefer methods, but free functions are fine when they fit
-Default to methods on a struct. But leave a free function free when it reads
-better: pure helpers with no natural owner, small stateless utilities,
-conversion/parse helpers. Do not invent a struct just to host one function.
+### Methods, not free functions
+A function belongs to a type: a method on the value it reads, an associated
+constructor (`Args::from_command_line`), a `From`/`TryFrom` for a conversion,
+or a method on the struct that runs the work (`Dispatcher`). A run of
+functions passing the same first argument is a type waiting to be written. A
+free function needs a concrete reason, such as a signature a framework fixes
+(serde's `with` modules, a clap value parser), `main`, or a macro. Never
+wrap functions in a struct that holds nothing just to say they are methods.
 
 ### Name functions for what they do
 A function's name says what it does or returns, never who calls it or where
@@ -566,9 +704,13 @@ pub use state::*;
   other thread (socket acceptor, client readers, PTY reader, timers, the
   view's pollers and connections) only sends events to that loop over a
   `crossbeam-channel`, an ask with a reply channel of its own; none of them
-  touches the state. The one thing the view's pollers read from the hub is
-  its `watched` flag, an `AtomicBool` the hub alone sets as the first page
-  connects and the last one goes, which the parking pollers wait on.
+  touches the state. The exceptions are the service's `LedgerSender`, which
+  works from the stored delivery queue alone, and its `WakeRetrier`, a
+  thread with a pending list of its own, fed arrivals over a channel, that
+  asks the mailbox and the waker directly and answers no event. The one
+  thing the view's pollers read from the hub is its `watched` flag, an
+  `AtomicBool` the hub alone sets as the first page connects and the last
+  one goes, which the parking pollers wait on.
 - Nothing blocking runs on a loop. A socket read, a holder round trip or a
   bounded wait goes to a helper thread whose result comes back as an event.
 - The only async runtime is the one `rmcp` needs inside `muster mcp`. It is
@@ -594,37 +736,18 @@ pub use state::*;
   more; only holders an earlier muster started still have their sockets in
   its `holders/sock`. A record names its socket's full path, so a holder is
   adopted wherever it bound.
-- A timer thread asks the holder loop to look at its socket every
-  `SOCKET_CHECK_INTERVAL`; the look, a local stat and a bind only when the
-  socket is gone, runs on the loop, and saves the holder's record again if
-  something deleted it. The socket is the holder's own while the path's
-  device and inode are the ones it bound, which the open listener its
-  acceptor holds keeps from reuse; the two are only replaced together. A
-  missing socket is bound again under the same folder checks; the new one
-  counts as the holder's only once its acceptor runs, the old acceptor is
-  woken to stop and never joined, takes the connections already waiting,
-  and open connections carry on. A path something else holds is never
-  taken. Trouble seen while no supervisor is connected is owed to the next.
-- A missing socket is not death: a holder is alive while it is the same
-  process by its start token in the boot its record names, the socket
-  deciding only where no token tells, and every wait that reaches a holder
-  (`ABANDON_TIMEOUT`, adoption's connect included) outlasts several checks.
-  A holder whose child exited, that no connected supervisor can collect
-  from and that cannot get its socket back leaves the exit beside its record
-  and finishes. The next service adopts that record like any other, so the
-  exit lands once as a collected one: its last exit, its stored end and its
-  restart policy. It is dropped instead, with a notice, when another record
-  of its process is live or began later, or `RunHistory` says a service
-  settled a run of it after this run began. An exit beside a holder that is
-  alive by its token never overrides it, and every path that collects a
-  holder takes a left exit instead of dialling a socket nothing serves.
+- A holder binds its socket once and never binds it again. Deleting a live
+  holder's socket, by hand or by a tmp cleaner, leaves that holder
+  unreachable for good: a supervisor already connected keeps its
+  connection and still collects the exit, but once it is gone nothing can
+  connect anew. A later service finds the child only as running
+  unsupervised and stops it by signal, and the holder itself never exits
+  on its own: it stays, holding an exit no one can collect, until it is
+  killed or the machine reboots.
 - Service start reads the holder records once, as a `RecordScan`, and
-  judges every holder by it with the adoption rule (`is_serving`: alive by
-  its start token, or, where no token tells, pid alive and socket accepts),
-  sorting each into serving, unserved and stranded, in that adoption
-  order; adoption, both sweeps and `muster doctor` share that one rule, and
-  a project loaded later takes a scan of its own records only. Every sweep
-  keeps the socket of a holder whose record cannot be read,
+  judges every holder by it with the adoption rule (`is_serving`: pid alive
+  and socket accepts); adoption and both sweeps share that one reading.
+  Every sweep keeps the socket of a holder whose record cannot be read,
   named by the record file's stem, since that holder may well be running;
   such a holder is reported as unreadable, never as running.
 - Service start sweeps the folder in the state directory an earlier muster
@@ -663,7 +786,9 @@ pub use state::*;
   enables `testing` only from its dev-dependencies. A fake is shared, not
   copied: one `ChannelSink` and one `ThreadLauncher` with its `Holders` and
   one holder `Harness` (`muster-holder`), one `FakeService`
-  (`muster-client`), one raw HTTP client with its `HttpReply`
+  (`muster-client`), one `FakeAgentMarkers`, `FakeMailbox`,
+  `FakeMailFlags` and `FakeMailImages` (`muster-domain`'s
+  `coordination/testing/`), one raw HTTP client with its `HttpReply`
   (`muster-web/src/http/reply/http_reply.rs`) and one event-stream reader,
   `EventReader` (`muster-web/src/http/reply/event_reader.rs`), which share
   the request they send and the head they parse (`reply_head.rs`), one `wait_until`
@@ -727,9 +852,53 @@ one would otherwise rediscover.
 
 A release is a version bump on `main`: `just bump <version>` on a branch,
 merge it, and the release workflow publishes every crate not yet at that
-version through crates.io Trusted Publishing, then tags it. Before any
-upload it looks every crate up, and fails at once if one has never been
-published, because Trusted Publishing cannot create a crate name.
+version through crates.io Trusted Publishing, then tags it. A version
+whose `v<version>` tag sits on another commit at that version is
+released, so the run does nothing, a revert back to it included; a tag on
+a commit at another version is a stray one, and the run fails until it is
+gone. Otherwise only the commit that set the version releases it, so the
+crates, the tag and the `release` branch come from one tree, and a re-run
+of that commit's run finishes a release that failed part way. Any other
+commit fails loudly, naming that commit: re-run its release run. GitHub
+re-runs a run only within 30 days, and a later merge can cancel a bump's
+run while it waits behind another, so re-run it promptly; once it cannot
+be re-run, the way out is a new version bump. Before any upload it looks
+every crate up, and fails at once if one has never been published,
+because Trusted Publishing cannot create a crate name. It also fails when
+the plugin's version in `plugin.json` or `marketplace.json` is not the
+release's. The publish job, where dependency build scripts run, holds a
+read-only token and the Trusted Publishing id token; the GitHub release
+and its tag come from `create-release`, a job that builds nothing and
+alone may write to the repository.
+
+Last, a job of its own, `push-release-branch`, fast-forwards the `release`
+branch to the released commit, which is what `muster mcp add` pins every
+agent's marketplace to. It runs no cargo and builds nothing, reads the
+repository with a read-only token, and is the only job that sees the
+deploy key:
+
+- The ruleset "Release branch" on `refs/heads/release` blocks creating,
+  updating, deleting and force-pushing it for everyone but deploy keys.
+  Its bypass covers every deploy key and lifts the no-rewind rule too, so
+  forward-only rests on the workflow's plain push, which git refuses to
+  run as anything but a fast-forward.
+- The ruleset "Release tags" on `refs/tags/v*` blocks updating, deleting
+  and force-pushing a tag; creating one stays open, so `create-release`
+  can tag. A `v<version>` tag someone creates early on a commit not at
+  that version fails that version's release run until the tag is gone,
+  which takes turning the ruleset off.
+- The write deploy key's private half is `RELEASE_DEPLOY_KEY`, a secret of
+  the `release-branch` environment, which only `main` can deploy from.
+  The job fails at once, before any push, when the secret is empty, writes
+  it to a 0600 file in `$RUNNER_TEMP`, pushes over SSH against GitHub's
+  published ed25519 host key, and removes the file.
+- Keep it the only write deploy key: the bypass would let any other one
+  rewrite `release`. And no `pull_request_target`, `workflow_run` or other
+  workflow that runs on `main` for outside input may name the
+  `release-branch` environment, which checks only the branch.
+
+The first release creates the branch the same way; until then `mcp add`
+fails at its marketplace add, changing nothing.
 
 ### First release of the split crates
 
@@ -805,6 +974,15 @@ is done once by hand, as above:
    against the published sha as the split crates' step 7, `muster-web`
    added to the paths. The workflow finds every library at `<v>` and
    publishes only `muster-workspace`.
+
+### First release of muster-tracker
+
+`muster-tracker` is a new crate name too. The first release that includes it
+follows the steps of muster-web's, with `muster-tracker` in its place and two
+differences. In step 4, publish by hand only `muster-domain`, `muster-os` and
+then `muster-tracker` at `<v>`, the two it needs before it. In step 7, check
+those three paths against the published sha; the workflow then finds them at
+`<v>` and publishes every other crate.
 
 ## Review gate
 

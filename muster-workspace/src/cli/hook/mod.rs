@@ -8,4 +8,4 @@ pub(crate) mod shell_registration;
 pub(crate) mod shell_report;
 mod shell_report_skip;
 
-pub use hooked_shell::hooked_shell_in;
+pub use hooked_shell::ExportedShell;

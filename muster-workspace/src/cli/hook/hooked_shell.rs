@@ -9,85 +9,65 @@ use muster_domain::{
     value::{Pid, ProjectRoot},
 };
 use rustix::process::getpid;
-use sysinfo::System;
 
-use crate::process_tree::{named_ancestors, working_dir};
+use crate::process_tree::{Ancestor, ProcessTable};
 
 /// Most of this process's ancestors searched for the hooked shell: past any
 /// chain of wrappers it runs under.
 pub(crate) const HOOK_SEARCH_DEPTH: usize = 16;
 /// The ancestors a registration looks at: only its direct parent.
 const PARENT_ONLY: usize = 1;
-/// Names of the programs that are shells: the nearest of this process's
-/// ancestors running one is the shell it runs in, and wrappers such as
-/// `env`, `timeout` or `mise` between them are passed over.
-const SHELL_NAMES: &[&str] = &[
-    "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "ksh93", "mksh", "oksh", "pdksh", "yash",
-    "posh", "csh", "tcsh", "nu", "elvish", "xonsh", "pwsh", "osh", "ysh", "rc", "es",
-];
-/// What a login shell's name starts with.
-const LOGIN_SHELL_MARK: char = '-';
 
-/// The hooked shell this process runs straight from, its direct parent when
-/// that is the shell its hook exported, while that shell works in `root` or
-/// a folder inside it.
-pub fn hooked_shell_in(root: &ProjectRoot) -> Option<Pid> {
-    parent_hooked_shell(
-        env::var(MUSTER_SHELL_ENV).ok().as_deref(),
-        &ancestors_up_to(PARENT_ONLY),
-    )
-    .filter(|shell| working_dir(*shell).is_some_and(|dir| root.contains(&dir)))
-}
+/// The pid a shell's hook exported, as the environment holds it, if any.
+#[derive(Clone, Copy, Debug)]
+pub struct ExportedShell<'a>(pub Option<&'a str>);
 
-/// At most `limit` of this process's ancestors, nearest first, each a pid
-/// and its process name.
-pub(crate) fn ancestors_up_to(limit: usize) -> Vec<(Pid, String)> {
-    u32::try_from(getpid().as_raw_nonzero().get())
-        .ok()
-        .and_then(|this| Pid::try_new(this).ok())
-        .map(|this| named_ancestors(&mut System::new(), this, limit))
-        .unwrap_or_default()
-}
+impl ExportedShell<'_> {
+    /// The hooked shell this process runs straight from, its direct parent
+    /// when that is the shell its hook exported, while that shell works in
+    /// `root` or a folder inside it.
+    pub fn working_in(root: &ProjectRoot) -> Option<Pid> {
+        ExportedShell(env::var(MUSTER_SHELL_ENV).ok().as_deref())
+            .parent_in(&Self::ancestors(PARENT_ONLY))
+            .filter(|shell| {
+                ProcessTable::working_dir(*shell).is_some_and(|dir| root.contains(&dir))
+            })
+    }
 
-/// The shell the hook exported as `exported`, only when it is the first of
-/// `ancestors`, the direct parent: a program such as `npm` or `xargs` that
-/// runs muster as its child passes no hooked shell on.
-fn parent_hooked_shell(exported: Option<&str>, ancestors: &[(Pid, String)]) -> Option<Pid> {
-    nearest_hooked_shell(exported, ancestors.get(..PARENT_ONLY).unwrap_or(ancestors))
-}
+    /// At most `limit` of this process's ancestors, nearest first, among
+    /// which the shell is looked for.
+    pub(crate) fn ancestors(limit: usize) -> Vec<Ancestor> {
+        u32::try_from(getpid().as_raw_nonzero().get())
+            .ok()
+            .and_then(|this| Pid::try_new(this).ok())
+            .map(|this| ProcessTable::default().ancestors(this, limit))
+            .unwrap_or_default()
+    }
 
-/// The shell the hook exported as `exported`, when it is the nearest shell
-/// among `ancestors`, each a pid and its process name: so under `env`,
-/// `timeout` or `mise exec` it is still found, while a shell started inside
-/// it, which inherits the exported pid, is not taken for it.
-pub(crate) fn nearest_hooked_shell(
-    exported: Option<&str>,
-    ancestors: &[(Pid, String)],
-) -> Option<Pid> {
-    let nearest = ancestors
-        .iter()
-        .find(|(_, name)| is_shell(name))
-        .map(|(pid, _)| *pid)?;
-    let exported = exported?.trim().parse::<u32>().ok()?;
-    (nearest.into_inner() == exported).then_some(nearest)
-}
+    /// The shell, only when it is the first of `ancestors`, the direct
+    /// parent: a program such as `npm` or `xargs` that runs muster as its
+    /// child passes no hooked shell on.
+    fn parent_in(self, ancestors: &[Ancestor]) -> Option<Pid> {
+        self.nearest_in(ancestors.get(..PARENT_ONLY).unwrap_or(ancestors))
+    }
 
-/// Whether a process named `name` runs a shell, a login shell's leading
-/// mark aside.
-fn is_shell(name: &str) -> bool {
-    SHELL_NAMES.contains(&name.trim_start_matches(LOGIN_SHELL_MARK))
+    /// The shell, when it is the nearest shell among `ancestors`: so under
+    /// `env`, `timeout` or `mise exec` it is still found, while a shell
+    /// started inside it, which inherits the exported pid, is not taken for
+    /// it.
+    pub(crate) fn nearest_in(self, ancestors: &[Ancestor]) -> Option<Pid> {
+        let nearest = ancestors
+            .iter()
+            .find(|ancestor| ancestor.is_shell())
+            .map(Ancestor::pid)?;
+        let exported = self.0?.trim().parse::<u32>().ok()?;
+        (nearest.into_inner() == exported).then_some(nearest)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The ancestors `raw` names, each a pid and its process name.
-    fn pids(raw: &[(u32, &str)]) -> Vec<(Pid, String)> {
-        raw.iter()
-            .map(|(pid, name)| (Pid::try_new(*pid).unwrap(), (*name).to_string()))
-            .collect()
-    }
 
     /// The exported shell is found only as the nearest shell, past wrappers;
     /// a shell inside it, a non-shell on its pid, or a pid that does not
@@ -101,7 +81,7 @@ mod tests {
             (4242, "-bash"),
         ]] {
             assert_eq!(
-                nearest_hooked_shell(Some("4242"), &pids(ancestors)),
+                ExportedShell(Some("4242")).nearest_in(&Ancestor::listed(ancestors)),
                 Some(hooked),
                 "{ancestors:?}"
             );
@@ -114,7 +94,7 @@ mod tests {
             (Some("4242"), &[]),
         ] {
             assert_eq!(
-                nearest_hooked_shell(exported, &pids(ancestors)),
+                ExportedShell(exported).nearest_in(&Ancestor::listed(ancestors)),
                 None,
                 "{exported:?} {ancestors:?}"
             );
@@ -129,7 +109,7 @@ mod tests {
         let hooked = Pid::try_new(4242).unwrap();
         for ancestors in [&[(4242, "zsh"), (300, "systemd")][..], &[(4242, "-bash")]] {
             assert_eq!(
-                parent_hooked_shell(Some("4242"), &pids(ancestors)),
+                ExportedShell(Some("4242")).parent_in(&Ancestor::listed(ancestors)),
                 Some(hooked),
                 "{ancestors:?}"
             );
@@ -142,22 +122,10 @@ mod tests {
             &[],
         ] {
             assert_eq!(
-                parent_hooked_shell(Some("4242"), &pids(ancestors)),
+                ExportedShell(Some("4242")).parent_in(&Ancestor::listed(ancestors)),
                 None,
                 "{ancestors:?}"
             );
-        }
-    }
-
-    /// A process is a shell by its name, a login shell's leading mark
-    /// aside; wrappers and other programs are not.
-    #[test]
-    fn shells_are_told_by_name() {
-        for shell in ["bash", "zsh", "fish", "sh", "dash", "ksh", "-bash", "-zsh"] {
-            assert!(is_shell(shell), "{shell}");
-        }
-        for other in ["env", "timeout", "mise", "muster", "sudo", ""] {
-            assert!(!is_shell(other), "{other}");
         }
     }
 }

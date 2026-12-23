@@ -1,21 +1,46 @@
-//! The project tools: registering a folder as a project with no process.
+//! The project tools: listing every registered project, and registering a
+//! folder as a project with no process.
 
 use muster_client::{ProjectIdentityView, ProjectTarget};
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 
 use crate::{
-    project::project_register_arg::ProjectRegisterArg,
-    result::tool_result::ToolResult,
-    runtime::server::{MusterMcp, json, object, structured, with_field, with_registered},
+    project::{
+        listed_project::ListedProject, project_register_arg::ProjectRegisterArg,
+        project_view::ProjectView, projects_view::ProjectsView,
+    },
+    result::{
+        registered::Registered,
+        tool_result::{ToolResult, structured},
+    },
+    runtime::{ToolName, server::MusterMcp},
 };
-
-/// The tool a read-only refusal names.
-const PROJECT_REGISTER: &str = "project_register";
-/// Key of the project in the result.
-const PROJECT: &str = "project";
 
 #[tool_router(router = project_router, vis = "pub(crate)")]
 impl MusterMcp {
+    /// Lists every registered project, marking the one calls default to.
+    #[tool(
+        description = "Every registered muster project, by name: {projects: [{name, root, \
+            current}]}, current true for the one a call naming no project acts on. Projects are \
+            often related repositories in other folders: every note, todo, value, lock and \
+            process tool takes project, a project's name or folder, so what you learn about another \
+            project is written to that project, where its agents read it."
+    )]
+    pub(crate) async fn project_list(&self) -> ToolResult {
+        let projects = self
+            .blocking(|deps| {
+                let current = deps.project(None).ok();
+                Ok(deps
+                    .projects()
+                    .projects()?
+                    .iter()
+                    .map(|project| ListedProject::of(project, current.as_ref()))
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        structured(&ProjectsView::builder().projects(projects).build())
+    }
+
     /// Registers a folder as a project with no process.
     #[tool(
         description = "Register a folder as a muster project with no process, so notes, todos, \
@@ -32,7 +57,7 @@ impl MusterMcp {
         &self,
         Parameters(arg): Parameters<ProjectRegisterArg>,
     ) -> ToolResult {
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let (project, newly) = self
             .blocking(move |deps| {
                 let target = deps
@@ -41,7 +66,7 @@ impl MusterMcp {
                 Ok(match target {
                     ProjectTarget::Registered(project) => (project, false),
                     ProjectTarget::Unregistered(root) => {
-                        deps.allow_stack_edit(PROJECT_REGISTER)?;
+                        deps.allow_stack_edit(ToolName::ProjectRegister)?;
                         let registration = deps.editor().register(&root, &author)?;
                         let newly = *registration.newly_registered();
                         (registration.project().clone(), newly)
@@ -49,17 +74,10 @@ impl MusterMcp {
                 })
             })
             .await?;
-        structured(
-            with_registered(
-                with_field(
-                    object(),
-                    PROJECT,
-                    json(&ProjectIdentityView::from(&project))?,
-                ),
-                newly.then_some(&project),
-            )?,
-            false,
-        )
+        let view = ProjectView::builder()
+            .project(ProjectIdentityView::from(&project))
+            .build();
+        structured(&Registered::of(view, newly.then_some(&project)))
     }
 }
 
@@ -68,14 +86,21 @@ mod tests {
     use muster_domain::{
         config::{McpStackEdits, SettingChange},
         coordination::Author,
-        port::{ProjectStore, SettingsStore, StackReader},
+        port::{ProjectStore, SettingsStore, StackReader, StackStore},
+        value::ProjectRoot,
     };
+    use serde_json::Value;
+    use tempfile::TempDir;
 
     use super::*;
     use crate::runtime::test_support::{AGENT, content, edits, fixture, refusal, runtime};
 
     /// The key naming the project a call registered.
     const REGISTERED: &str = "registered";
+    /// The key of the project in the result.
+    const PROJECT: &str = "project";
+    /// The key of the listed projects in the result.
+    const PROJECTS: &str = "projects";
 
     /// `project_register` of the folder `project` names, or the server's.
     fn register_arg(project: Option<&str>) -> Parameters<ProjectRegisterArg> {
@@ -113,6 +138,40 @@ mod tests {
         )]);
     }
 
+    /// project_list lists every registered project by name and folder,
+    /// marking only the one the server's folder is in as current.
+    #[test]
+    fn project_list_lists_every_project_and_marks_the_current_one() {
+        let fixture = fixture();
+        let elsewhere = TempDir::new().unwrap();
+        let api = ProjectRoot::try_new(elsewhere.path().canonicalize().unwrap()).unwrap();
+        fixture.store().register(&api, &Author::human()).unwrap();
+
+        let listed = runtime().block_on(async {
+            content(fixture.server().project_register(register_arg(None)).await);
+            content(fixture.server().project_list().await)
+        });
+
+        let projects = listed[PROJECTS].as_array().unwrap();
+        assert_eq!(projects.len(), 2, "{listed}");
+        let current: Vec<&Value> = projects
+            .iter()
+            .filter(|project| project["current"] == true)
+            .collect();
+        assert_eq!(current.len(), 1, "{listed}");
+        assert_eq!(current[0]["name"], "shop");
+        assert_eq!(
+            current[0]["root"],
+            fixture.root().as_ref().display().to_string()
+        );
+        assert!(
+            projects
+                .iter()
+                .any(|project| project["root"] == api.as_ref().display().to_string()),
+            "{listed}"
+        );
+    }
+
     /// A folder inside a project is refused, and so is any registration
     /// while mcp-stack-edits is read-only; neither registers anything.
     #[test]
@@ -128,7 +187,10 @@ mod tests {
 
         runtime().block_on(async {
             let refused = refusal(fixture.server().project_register(register_arg(None)).await);
-            assert!(refused.contains(PROJECT_REGISTER), "{refused}");
+            assert!(
+                refused.contains(ToolName::ProjectRegister.as_ref()),
+                "{refused}"
+            );
             assert!(refused.contains("mcp-stack-edits"), "{refused}");
         });
         assert!(fixture.store().projects().unwrap().is_empty());
@@ -150,7 +212,8 @@ mod tests {
             );
             assert!(nested.contains("inside the project 'shop'"), "{nested}");
             assert!(nested.contains("already cover it"), "{nested}");
-            assert!(!nested.contains("process_add"), "{nested}");
+            let process_add = ToolName::ProcessAdd.as_ref();
+            assert!(!nested.contains(process_add), "{nested}");
             let outside = refusal(
                 fixture
                     .server()
@@ -161,7 +224,7 @@ mod tests {
                 outside.contains("only this server's folder or one inside it is registered"),
                 "{outside}"
             );
-            assert!(!outside.contains("process_add"), "{outside}");
+            assert!(!outside.contains(process_add), "{outside}");
         });
         assert_eq!(fixture.store().projects().unwrap().len(), 1);
     }

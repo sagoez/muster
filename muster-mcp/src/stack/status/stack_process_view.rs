@@ -67,6 +67,10 @@ pub struct StackProcessView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get = "pub")]
     blocked_on: Option<BlockedView>,
+    /// The processes it starts after that are not up yet, while it waits.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[getset(get = "pub")]
+    waiting_on: Vec<ProcessName>,
 }
 
 impl From<&ProcessStatus> for StackProcessView {
@@ -86,6 +90,7 @@ impl From<&ProcessStatus> for StackProcessView {
             memory_bytes: usage.map(|usage| *usage.memory_bytes()),
             last_exit: status.last_exit().as_ref().map(LastExitView::from),
             blocked_on: status.blocked_on().as_ref().map(BlockedView::from),
+            waiting_on: status.waiting_on().clone(),
         }
     }
 }

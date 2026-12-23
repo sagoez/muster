@@ -7,10 +7,8 @@ use muster_client::LogText;
 use muster_domain::value::OutputCursor;
 use muster_terminal::{escape::LINE_FEED, log_line::LogLine, placed_renderer::PlacedRenderer};
 
-use super::{
-    followed_output::FollowedOutput,
-    rendered_log::{PENDING_LINE_IDLE, gap_line},
-};
+use super::{followed_output::FollowedOutput, rendered_log::PENDING_LINE_IDLE};
+use crate::cli::logs::rotated_away::RotatedAway;
 
 /// A writer that turns a followed log's bytes into one JSON [`LogText`] line
 /// per log line, for `muster logs -f --json`, each carrying the cursor just
@@ -121,7 +119,7 @@ impl FollowedOutput for JsonLogLines<'_> {
         self.renderer.finish();
         self.write_lines()?;
         self.renderer.skip_to(resumed);
-        let object = self.object(gap_line(skipped), resumed, Some(skipped));
+        let object = self.object(RotatedAway(skipped).to_string(), resumed, Some(skipped));
         self.write_object(&object)
     }
 
@@ -232,7 +230,7 @@ mod tests {
         assert_eq!(objects[0]["process"], "api");
         assert_eq!(objects[2]["text"], "cut sh");
         assert_eq!(objects[3]["skipped_bytes"], 50);
-        assert_eq!(objects[3]["text"], gap_line(50));
+        assert_eq!(objects[3]["text"], RotatedAway(50).to_string());
         assert!(objects[4].get("skipped_bytes").is_none());
     }
 

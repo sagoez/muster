@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     time::Instant,
 };
 
@@ -13,7 +14,6 @@ use muster_domain::{
     settings::Settings,
     value::{OutputCursor, PaneId, ProcessName, ProjectRoot},
 };
-use muster_protocol::holder::HolderRecord;
 
 use super::{
     adopt::{adopter::HolderAdopter, adoption_retries::AdoptionRetries},
@@ -22,7 +22,7 @@ use super::{
     launch::{launch_book::LaunchBook, spawn_generation::SpawnGeneration},
     log_read::pending_read::PendingRead,
     pane::Pane,
-    run::{restart_book::RestartBook, run_readiness::RunReadiness},
+    run::{restart_book::RestartBook, run_readiness::RunReadiness, waiting_start::WaitingStart},
     screen::attach_book::AttachBook,
     usage::metrics_book::MetricsBook,
     wait::{held_answer::HeldAnswer, held_wait::HeldWait},
@@ -71,10 +71,10 @@ pub struct Supervisor {
     pub(super) settings: Settings,
     /// Tries port and HTTP probes off the loop.
     pub(super) probes: Option<ProbeWorker>,
-    /// The record of each holder whose adoption a stop of the pane's
+    /// The socket of each holder whose adoption a stop of the pane's
     /// unsupervised child superseded, whose exit is collected once that
     /// stop has ended the child.
-    pub(super) collect_after_stop: HashMap<PaneId, HolderRecord>,
+    pub(super) collect_after_stop: HashMap<PaneId, PathBuf>,
     /// Each pane's output as lines, across its runs.
     pub(super) taps: HashMap<PaneId, OutputTap>,
     /// Where the log an adopted pane's handle replays ends, so a wait with
@@ -99,6 +99,8 @@ pub struct Supervisor {
     pub(super) next_wait_group: u64,
     /// The readiness of each pane's current run that has a check.
     pub(super) readiness: HashMap<PaneId, RunReadiness>,
+    /// The launches held until the processes their pane starts after are up.
+    pub(super) waiting: HashMap<PaneId, WaitingStart>,
     /// Stores how each run ends, so a later service shows it; absent where
     /// nothing is stored.
     pub(super) runs: Option<StoreRecorder>,
@@ -155,6 +157,7 @@ impl Supervisor {
             wait_groups: HashMap::new(),
             next_wait_group: 0,
             readiness: HashMap::new(),
+            waiting: HashMap::new(),
             runs,
             occupants: 0,
             left_at: None,

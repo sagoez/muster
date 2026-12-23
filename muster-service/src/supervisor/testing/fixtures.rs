@@ -7,6 +7,7 @@ use bytesize::ByteSize as RawByteSize;
 use muster_domain::{
     color_scheme::ColorScheme,
     config::{Environment, McpStackEdits, ProcessSpec, Stack},
+    coordination::MailTrust,
     port::ProcessHandle,
     process::{RestartPolicy, StopPolicy, StopSignal},
     project::Project,
@@ -54,6 +55,8 @@ pub(crate) const REPLAY_STREAM_START: u64 = 4096;
 const WORKER_WAIT: Duration = Duration::from_secs(5);
 /// Why a refusing adopter fails.
 pub(crate) const REFUSAL: &str = "holder unreachable";
+/// Why a failing handle's signal fails.
+pub(crate) const SIGNAL_FAILURE: &str = "signal failed";
 /// Longest a test waits for an unsupervised stop to settle.
 pub(crate) const SETTLE_WAIT: Duration = Duration::from_secs(10);
 
@@ -118,6 +121,7 @@ pub(crate) fn test_settings() -> Settings {
         .idle_stop(IdleStop::After(
             PositiveDuration::try_new(TEST_IDLE_STOP).unwrap(),
         ))
+        .mail_trust(MailTrust::Information)
         .build()
 }
 

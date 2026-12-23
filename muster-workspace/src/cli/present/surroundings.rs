@@ -41,7 +41,9 @@ impl Surroundings {
             .stdin_terminal(io::stdin().is_terminal())
             .stdout_terminal(io::stdout().is_terminal())
             .stderr_terminal(io::stderr().is_terminal())
-            .no_color(asks_for_no_color(env::var_os(NO_COLOR_ENV).as_deref()))
+            .no_color(Self::asks_for_no_color(
+                env::var_os(NO_COLOR_ENV).as_deref(),
+            ))
             .dumb_terminal(env::var_os(TERM_ENV).is_some_and(|term| term == DUMB_TERM))
             .build()
     }
@@ -56,12 +58,12 @@ impl Surroundings {
             && !self.no_color
             && !self.dumb_terminal
     }
-}
 
-/// Whether `NO_COLOR` set to `value` asks for output without color: only a
-/// non-empty value does, as no-color.org defines it.
-fn asks_for_no_color(value: Option<&OsStr>) -> bool {
-    value.is_some_and(|value| !value.is_empty())
+    /// Whether `NO_COLOR` set to `value` asks for output without color: only a
+    /// non-empty value does, as no-color.org defines it.
+    fn asks_for_no_color(value: Option<&OsStr>) -> bool {
+        value.is_some_and(|value| !value.is_empty())
+    }
 }
 
 #[cfg(test)]
@@ -71,9 +73,9 @@ mod tests {
     /// An empty `NO_COLOR` is the same as an unset one.
     #[test]
     fn only_a_non_empty_no_color_counts() {
-        assert!(!asks_for_no_color(None));
-        assert!(!asks_for_no_color(Some(OsStr::new(""))));
-        assert!(asks_for_no_color(Some(OsStr::new("1"))));
+        assert!(!Surroundings::asks_for_no_color(None));
+        assert!(!Surroundings::asks_for_no_color(Some(OsStr::new(""))));
+        assert!(Surroundings::asks_for_no_color(Some(OsStr::new("1"))));
     }
 
     /// Surroundings where everything favors the interactive layout.

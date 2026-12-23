@@ -1,12 +1,11 @@
 use std::{
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
     path::PathBuf,
 };
 
 use muster_domain::value::OutputCursor;
-use muster_protocol::holder::{live_start, rotated_path};
+use muster_protocol::holder::{ProcessLog, rotated_path};
 
 use super::{file_identity::FileIdentity, followed_output::FollowedOutput};
 
@@ -49,7 +48,7 @@ impl LogFollower {
             Err(error) => return Err(error),
         };
         if let Some((file, followed)) = &mut self.file
-            && *followed == identity(&current)
+            && *followed == FileIdentity::from(&current)
         {
             if current.len() < file.stream_position()? {
                 file.seek(SeekFrom::Start(0))?;
@@ -59,8 +58,8 @@ impl LogFollower {
         }
         copied += self.drain(out)?;
         let mut file = File::open(&self.path)?;
-        let opened = identity(&file.metadata()?);
-        let start = live_start(&self.path, &file)?;
+        let opened = FileIdentity::from(&file.metadata()?);
+        let start = ProcessLog::at(&self.path).live_start(&file)?;
         copied += self.catch_up(start, out)?;
         file.seek(SeekFrom::Start(self.next.bytes_since(start)))?;
         self.file = Some((file, opened));
@@ -123,11 +122,6 @@ impl LogFollower {
     }
 }
 
-/// The device and inode `metadata` describes.
-fn identity(metadata: &Metadata) -> FileIdentity {
-    (metadata.dev(), metadata.ino())
-}
-
 #[cfg(test)]
 mod tests {
     use std::{fs::OpenOptions, io::Write, path::Path};
@@ -139,7 +133,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::cli::logs::rendered_log::{RenderedLog, gap_line};
+    use crate::cli::logs::{rendered_log::RenderedLog, rotated_away::RotatedAway};
 
     /// The cap of the logs these tests rotate.
     const CAP_BYTES: u64 = 8;
@@ -217,7 +211,7 @@ mod tests {
 
         assert_eq!(
             pump(&mut follower),
-            format!("{}\ndddddd\n", gap_line(14)),
+            format!("{}\ndddddd\n", RotatedAway(14)),
             "the two lines rotated away unread are named, the live one follows"
         );
     }
@@ -239,7 +233,7 @@ mod tests {
 
         assert_eq!(
             pump(&mut follower),
-            format!("{}\ncccccc\ndddddd\n", gap_line(7))
+            format!("{}\ncccccc\ndddddd\n", RotatedAway(7))
         );
         assert_eq!(follower.next, log.end());
     }

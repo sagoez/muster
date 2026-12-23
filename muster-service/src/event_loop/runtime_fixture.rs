@@ -172,6 +172,8 @@ impl Fixture {
                 .edits(Box::new(store))
                 .listening(None)
                 .shells(Arc::new(shells))
+                .wakes(None)
+                .trackers(None)
                 .exit_signals(None)
                 .build();
             ServiceRuntime::run(singleton, deps)

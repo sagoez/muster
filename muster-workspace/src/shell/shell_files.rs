@@ -67,7 +67,7 @@ impl ShellFiles {
     fn note_path(&self, shell: &ShellId, stamp: ReportStamp) -> PathBuf {
         self.dir.join(format!(
             "{}{:0width$}{NOTE_SEPARATOR}{:0pid_width$}{NOTE_SEPARATOR}{:0width$}{NOTE_SUFFIX}",
-            note_prefix(shell),
+            Self::note_prefix(shell),
             stamp.load().started().into_inner(),
             stamp.load().pid().into_inner(),
             stamp.seq().into_inner(),
@@ -79,12 +79,12 @@ impl ShellFiles {
     /// The record stored for whichever shell ran as `pid`, none when absent
     /// or unreadable.
     fn stored(&self, pid: Pid) -> Option<ShellRecord> {
-        read_record(&self.record_path(pid))
+        Self::read_record(&self.record_path(pid))
     }
 
     /// The note files waiting for `shell`.
     fn notes_of(&self, shell: &ShellId) -> Vec<PathBuf> {
-        let prefix = note_prefix(shell);
+        let prefix = Self::note_prefix(shell);
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -137,6 +137,23 @@ impl ShellFiles {
         flock(&dir, FlockOperation::LockExclusive)?;
         Ok(dir)
     }
+
+    /// What every note file of `shell` is named from: its pid, which the hook
+    /// globs on, then its start token.
+    fn note_prefix(shell: &ShellId) -> String {
+        format!(
+            "{}{NOTE_SEPARATOR}{}{NOTE_SEPARATOR}",
+            shell.pid(),
+            shell.start()
+        )
+    }
+
+    /// The record in the file at `path`, none when it cannot be read or parsed.
+    fn read_record(path: &Path) -> Option<ShellRecord> {
+        let bytes = fs::read(path).ok()?;
+        let wire: ShellRecordWire = serde_json::from_slice(&bytes).ok()?;
+        ShellRecord::from_wire(wire).ok()
+    }
 }
 
 impl ShellRegistry for ShellFiles {
@@ -166,7 +183,7 @@ impl ShellRegistry for ShellFiles {
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.ends_with(RECORD_SUFFIX))
             })
-            .filter_map(|path| read_record(&path))
+            .filter_map(|path| Self::read_record(&path))
             .collect()
     }
 
@@ -255,29 +272,11 @@ impl ShellRegistry for ShellFiles {
     }
 }
 
-/// What every note file of `shell` is named from: its pid, which the hook
-/// globs on, then its start token.
-fn note_prefix(shell: &ShellId) -> String {
-    format!(
-        "{}{NOTE_SEPARATOR}{}{NOTE_SEPARATOR}",
-        shell.pid(),
-        shell.start()
-    )
-}
-
-/// The record in the file at `path`, none when it cannot be read or parsed.
-fn read_record(path: &Path) -> Option<ShellRecord> {
-    let bytes = fs::read(path).ok()?;
-    let wire: ShellRecordWire = serde_json::from_slice(&bytes).ok()?;
-    ShellRecord::from_wire(wire).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
         os::unix::fs::{PermissionsExt, symlink},
-        process::{self, Command, Stdio},
-        thread,
+        process, thread,
         time::Duration,
     };
 
@@ -288,15 +287,12 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::sleeper::Sleeper;
 
     /// The permission bits of a mode.
     const PERMISSION_BITS: u32 = 0o777;
     /// A mode only the owner can enter.
     const PRIVATE_DIR_MODE: u32 = 0o700;
-    /// A program that runs until it is killed.
-    const SLEEPER: &str = "sleep";
-    /// How long the sleeper would run, in seconds.
-    const SLEEP_SECONDS: &str = "30";
     /// A start token no live process has.
     const WRONG_START: u64 = 1;
     /// The hook load the records are reported from.
@@ -437,7 +433,7 @@ mod tests {
         assert!(files.amend(&shell, &moved).unwrap());
         assert!(fs::symlink_metadata(&path).unwrap().file_type().is_file());
         assert_eq!(
-            read_record(&target),
+            ShellFiles::read_record(&target),
             Some(named(record(shell, 5, None))),
             "the link's target was written through"
         );
@@ -602,19 +598,14 @@ mod tests {
     #[test]
     fn identify_names_a_live_child_and_is_live_turns_false_once_it_exits() {
         let (_scratch, files) = files();
-        let mut child = Command::new(SLEEPER)
-            .arg(SLEEP_SECONDS)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = Pid::try_new(child.id()).unwrap();
+        let mut child = Sleeper::start();
+        let pid = child.pid();
 
         let shell = files.identify(pid).unwrap();
         assert_eq!(shell.pid(), pid);
         assert!(files.is_live(&shell));
 
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.stop();
         assert!(!files.is_live(&shell));
         assert_eq!(files.identify(pid), None);
     }

@@ -8,9 +8,10 @@ use typed_builder::TypedBuilder;
 
 use super::{
     faces_shown::FacesShown,
+    message::FloorMessage,
     occupant::Occupant,
     reading::ProjectReading,
-    view::{FloorView, NoteView, Unconfirmed},
+    view::{FloorView, LedgerView, NoteView, Unconfirmed},
 };
 
 /// One project on the floor and what the floor keeps of it between readings.
@@ -30,17 +31,27 @@ pub(super) struct Tenant {
     /// Its notes, as last read.
     #[getset(get = "pub(super)")]
     notes: Vec<NoteView>,
+    /// Its ledger, as last read.
+    #[getset(get = "pub(super)")]
+    ledger: LedgerView,
 }
 
 impl Tenant {
     /// The project as `reading` shows it, keeping what `before`, the same
-    /// project as the floor last held it, knew of its notes and of each
+    /// project as the floor last held it, knew of its notes, its ledger and each
     /// process still in it. A stack that did not read keeps every process
     /// and the icon `before` held, since it says nothing of them.
     pub(super) fn of(reading: &ProjectReading, before: Option<Self>) -> Self {
-        let (icon, mut kept, notes) = before.map_or_else(
-            || (*reading.icon(), Vec::new(), Vec::new()),
-            |tenant| (tenant.icon, tenant.occupants, tenant.notes),
+        let (icon, mut kept, notes, ledger) = before.map_or_else(
+            || {
+                (
+                    *reading.icon(),
+                    Vec::new(),
+                    Vec::new(),
+                    LedgerView::default(),
+                )
+            },
+            |tenant| (tenant.icon, tenant.occupants, tenant.notes, tenant.ledger),
         );
         let unreadable = *reading.unreadable();
         if unreadable {
@@ -50,6 +61,7 @@ impl Tenant {
                 .unreadable(unreadable)
                 .occupants(kept)
                 .notes(notes)
+                .ledger(ledger)
                 .build();
         }
         let occupants = reading
@@ -72,6 +84,7 @@ impl Tenant {
             .unreadable(unreadable)
             .occupants(occupants)
             .notes(notes)
+            .ledger(ledger)
             .build()
     }
 
@@ -137,6 +150,31 @@ impl Tenant {
             return false;
         }
         self.notes = notes;
+        true
+    }
+
+    /// What agents wrote in it, as the messages that hand a page its notes
+    /// and its ledger under the name it has now.
+    pub(super) fn written(&self) -> [FloorMessage; 2] {
+        let project = self.project.name();
+        [
+            FloorMessage::Notes {
+                project: project.clone(),
+                notes: self.notes.clone(),
+            },
+            FloorMessage::Ledger {
+                project: project.clone(),
+                ledger: self.ledger.clone(),
+            },
+        ]
+    }
+
+    /// Takes in its ledger as just read; says whether it changed.
+    pub(super) fn read_ledger(&mut self, ledger: LedgerView) -> bool {
+        if self.ledger == ledger {
+            return false;
+        }
+        self.ledger = ledger;
         true
     }
 

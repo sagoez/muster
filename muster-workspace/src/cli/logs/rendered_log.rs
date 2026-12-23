@@ -13,17 +13,12 @@ use muster_terminal::{
 };
 
 use super::followed_output::FollowedOutput;
+use crate::cli::logs::rotated_away::RotatedAway;
 
 /// How long a line without its newline is held back once nothing more
 /// arrives: long enough to join a line written in pieces, short enough that a
 /// prompt shows while it waits.
 pub const PENDING_LINE_IDLE: Duration = Duration::from_millis(500);
-
-/// The line `muster logs -f` prints where `skipped` bytes were rotated away
-/// before they were read.
-pub fn gap_line(skipped: u64) -> String {
-    format!("[muster: {skipped} bytes of output were rotated away before they were read]")
-}
 
 /// A log written as the lines a log reader shows, colored as `coloring`
 /// asks, with a line naming each gap: what `muster logs` prints, whole or
@@ -146,7 +141,8 @@ impl FollowedOutput for RenderedLog<'_> {
     fn gap(&mut self, skipped: u64, _resumed: OutputCursor) -> io::Result<()> {
         self.finish()?;
         self.renderer.restart();
-        self.out.write_all(gap_line(skipped).as_bytes())?;
+        self.out
+            .write_all(RotatedAway(skipped).to_string().as_bytes())?;
         self.out.write_all(&[LINE_FEED])
     }
 
@@ -167,8 +163,7 @@ mod tests {
         value::{ProcessName, ProjectName, ProjectRoot},
     };
     use muster_protocol::holder::{
-        FULL_SCREEN_LINE, LineLimit, LogQuery, gated_log::GatedLog, last_lines, read_log,
-        read_log_stream,
+        FULL_SCREEN_LINE, LineLimit, LogQuery, ProcessLog, gated_log::GatedLog,
     };
     use muster_service::OutputTap;
     use muster_terminal::render_fault;
@@ -222,7 +217,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
-            format!("partial\n{}\nnext\n", gap_line(42))
+            format!("partial\n{}\nnext\n", RotatedAway(42))
         );
     }
 
@@ -343,7 +338,7 @@ mod tests {
         }
         let second_start = log.start_run();
         let second_sent = log.write(&second);
-        let (_, stream) = read_log_stream(&path).unwrap();
+        let (_, stream) = ProcessLog::at(&path).stream().unwrap();
         let expected = [
             "before",
             FULL_SCREEN_LINE,
@@ -404,21 +399,21 @@ mod tests {
             .end(Some(log.end()))
             .bytes(stream.clone())
             .build();
-        let newest = read_log(
-            &path,
-            &LogQuery::builder()
-                .lines(LineLimit::try_new(expected.len()).unwrap())
-                .build(),
-        )
-        .unwrap();
-        let scanned = last_lines(
-            &path,
-            OutputCursor::new(0),
-            log.end(),
-            expected.len(),
-            stream.len() as u64,
-        )
-        .unwrap();
+        let newest = ProcessLog::at(&path)
+            .slice(
+                &LogQuery::builder()
+                    .lines(LineLimit::try_new(expected.len()).unwrap())
+                    .build(),
+            )
+            .unwrap();
+        let scanned = ProcessLog::at(&path)
+            .last_lines(
+                OutputCursor::new(0),
+                log.end(),
+                expected.len(),
+                stream.len() as u64,
+            )
+            .unwrap();
         let mut tap = OutputTap::new(OutputCursor::new(0));
         let mut tapped = Vec::new();
         tap.begin_run_at(first_start);

@@ -1,18 +1,23 @@
 use std::{path::PathBuf, sync::Arc};
 
 use getset::Getters;
-use muster_application::StackEditor;
+use muster_application::{MailRoom, StackEditor};
 use muster_client::{ProjectTarget, ServiceAccess};
 use muster_domain::{
     port::{
-        CoordinationStore, ProjectStore, SettingsStore, StackEditLog, StackStore,
-        StateChangeNotifier, TerminalWorkspace,
+        CoordinationStore, Ledger, MailFlags, MailImages, MailWaker, Mailbox, ProjectStore,
+        SettingsStore, StackEditLog, StackStore, StateChangeNotifier, TerminalWorkspace,
+        TrackerStore,
     },
     project::Project,
 };
 use typed_builder::TypedBuilder;
 
-use crate::{caller::scope::Scope, result::tool_error::ToolError};
+use crate::{
+    caller::{identity::Identity, scope::Scope, served_agent::ServedAgent},
+    result::tool_error::ToolError,
+    runtime::ToolName,
+};
 
 /// What the MCP server works with: where it resolves projects from, the
 /// identity it was given, the service it drives, the stores and notifier
@@ -31,6 +36,19 @@ pub struct McpDeps {
     projects: Arc<dyn ProjectStore + Send + Sync>,
     /// The shared notes, todos and key-values.
     coordination: Arc<dyn CoordinationStore + Send + Sync>,
+    /// The messages agents send each other.
+    mailbox: Arc<dyn Mailbox + Send + Sync>,
+    /// The flags telling an agent's hooks mail waits.
+    mail_flags: Arc<dyn MailFlags>,
+    /// The copies of the images messages carry.
+    mail_images: Arc<dyn MailImages>,
+    /// What agents recorded about their work.
+    ledger: Arc<dyn Ledger + Send + Sync>,
+    /// Where each project's ledger is sent, and the issues its todos are
+    /// linked to.
+    trackers: Arc<dyn TrackerStore + Send + Sync>,
+    /// What wakes an agent mail was sent to.
+    mail_waker: Arc<dyn MailWaker + Send + Sync>,
     /// Each project's stack definition.
     stacks: Arc<dyn StackStore + Send + Sync>,
     /// The machine's settings.
@@ -41,6 +59,9 @@ pub struct McpDeps {
     notifier: Arc<dyn StateChangeNotifier + Send + Sync>,
     /// The terminal workspace the agent's own pane is in, if any.
     terminal_workspace: Option<Arc<dyn TerminalWorkspace>>,
+    /// The running agent this server serves, whose hooks name it; none when
+    /// it cannot be identified.
+    served: Option<ServedAgent>,
     /// Reads the muster binary a pane runs to attach, at each open, so one
     /// replaced since the server started is never handed to a pane.
     binary: Arc<dyn Fn() -> PathBuf + Send + Sync>,
@@ -53,6 +74,14 @@ impl McpDeps {
             .stacks(self.stacks.as_ref())
             .settings(self.settings.as_ref())
             .notifier(self.notifier.as_ref())
+            .build()
+    }
+
+    /// The mail room over the mailbox and its flags.
+    pub fn mail_room(&self) -> MailRoom<'_> {
+        MailRoom::builder()
+            .mailbox(self.mailbox.as_ref())
+            .flags(self.mail_flags.as_ref())
             .build()
     }
 
@@ -71,7 +100,7 @@ impl McpDeps {
     /// # Errors
     /// Returns [`ToolError::StackEditsReadOnly`] naming `tool` when the
     /// setting is read-only, or the store's failure.
-    pub fn allow_stack_edit(&self, tool: &'static str) -> Result<(), ToolError> {
+    pub fn allow_stack_edit(&self, tool: ToolName) -> Result<(), ToolError> {
         if self.settings.load()?.mcp_stack_edits().allows() {
             Ok(())
         } else {
@@ -88,5 +117,11 @@ impl McpDeps {
     pub fn target(&self, project: Option<&str>) -> Result<ProjectTarget, ToolError> {
         self.scope
             .registering_target(project, self.projects.as_ref())
+    }
+
+    /// Releases the locks taken through `identity`'s session, and only those,
+    /// as its connection ends. They lapse by their TTL when the release fails.
+    pub fn release_session_locks(&self, identity: &Identity) {
+        let _ = self.coordination().release_locks_of(identity.session());
     }
 }

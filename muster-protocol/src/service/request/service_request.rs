@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use muster_domain::{
+    coordination::MailArrival,
     occupancy::ShellRecord,
     value::{ProcessName, ProjectRoot},
 };
@@ -140,6 +141,13 @@ pub enum ServiceRequest {
         /// without it entering starts nothing.
         environment: Option<LaunchEnvironment>,
     },
+    /// Tries a mail wake again once its agent, which was mid-turn when the
+    /// mail arrived, idles, for as long as mail waits.
+    RetryWake {
+        /// The agent the mail is for, and where its session runs.
+        #[serde(with = "crate::wire::form")]
+        arrival: MailArrival,
+    },
     /// Exits so a newer service can take over; every process keeps running.
     Replace,
     /// Exits; every process keeps running.
@@ -157,6 +165,28 @@ mod tests {
 
     use super::*;
     use crate::service::{PortBlock, PortHolder, PortOwner, Refusal, ServiceResponse, ShellNote};
+
+    /// A wake retry round-trips as JSON, its arrival as an agent and a pane.
+    #[test]
+    fn a_wake_retry_round_trips_as_json() {
+        let retry = ServiceRequest::RetryWake {
+            arrival: MailArrival::builder()
+                .recipient(muster_domain::coordination::AgentId::exactly("reviewer").unwrap())
+                .address(None)
+                .build(),
+        };
+
+        let json = serde_json::to_string(&retry).unwrap();
+
+        assert_eq!(
+            json,
+            r#"{"retry-wake":{"arrival":{"recipient":"reviewer","pane":null}}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServiceRequest>(&json).unwrap(),
+            retry
+        );
+    }
 
     #[test]
     fn shell_report_and_notes_round_trip_as_json() {

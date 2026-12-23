@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use muster_client::{LockView, NoticeView, ProjectIdentityView, Unwatched, process};
+use muster_client::{LockView, NoticeView, ProjectIdentityView, Unwatched};
 use muster_domain::{coordination::Lock, value::EpochSeconds};
 use muster_os::clock::epoch_now;
 use muster_protocol::service::{EventKind, EventSeq, Notice, ProjectStatus, WaitSpec};
@@ -11,12 +11,18 @@ use rmcp::{
 };
 
 use crate::{
-    process::{definition::process_fields::choice, lifecycle::agent_wait_view::AgentWaitView},
-    result::{tool_error::ToolError, tool_result::ToolResult},
+    process::lifecycle::agent_wait_view::AgentWaitView,
+    result::{
+        alerted::Alerted,
+        standing::Standing,
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
+    },
     runtime::{
-        bounds::{CALL_BOUND, DEFAULT_WAIT, TIMEOUT_FIELD, WAIT_S_FIELD, wait_bound},
+        arg_field::ArgField,
+        bounds::{CALL_BOUND, DEFAULT_WAIT},
         progress::with_progress,
-        server::{MusterMcp, json, structured, with_alerts},
+        server::MusterMcp,
     },
     stack::{
         events::{events_view::EventsView, stack_events_arg::StackEventsArg},
@@ -30,10 +36,6 @@ use crate::{
 
 /// Most notices `stack_status` returns.
 const STATUS_NOTICES: usize = 10;
-/// The `since` field of `stack_events`.
-const SINCE_FIELD: &str = "since";
-/// The `kinds` field of `stack_events`.
-const KINDS_FIELD: &str = "kinds";
 
 #[tool_router(router = stack_router, vis = "pub(crate)")]
 impl MusterMcp {
@@ -45,11 +47,13 @@ impl MusterMcp {
             you are unsure what is running. Returns {project, you, occupancy: {shells, \
             idle_stop, stops_in_s}, processes: [{name, state, ready, pid, uptime_s, restarts, \
             ports, urls, run_start, cpu_percent, memory_bytes, last_exit: {status, signal, \
-            reason, at}, blocked_on: {port, holder, hint}}], notices, locks, events_cursor, \
+            reason, at}, blocked_on: {port, holder, hint}, waiting_on: [names]}], notices, \
+            locks, events_cursor, \
             alerts}; a field with no value is left out. occupancy counts the user's shells in \
             the project; with none, the project is stopped idle_stop seconds after the last \
             one left (null idle_stop: never), stops_in_s from now. blocked_on names the first declared or readiness port that \
-            was held when its start was refused. Pass run_start as since to process_logs to \
+            was held when its start was refused; waiting_on, while its state is waiting, the \
+            processes it starts after that are not up yet. Pass run_start as since to process_logs to \
             read only the current run."
     )]
     pub(super) async fn stack_status(&self, Parameters(arg): Parameters<ProjectArg>) -> ToolResult {
@@ -57,14 +61,14 @@ impl MusterMcp {
         let edits = self.deps.edits().clone();
         let ((status, notices, locks), alerts) = self
             .ask(arg.project().clone(), move |client, project| {
-                let status = process::status(client, project)?;
-                let notices = process::notices(client, edits.as_ref(), project)?;
+                let status = client.for_project(project).status()?;
+                let notices = client.for_project(project).notices(edits.as_ref())?;
                 let locks = coordination.locks(project.root())?;
                 Ok((status, notices, locks))
             })
             .await?;
         let view = self.status_view(&status, &notices, &locks, epoch_now());
-        structured(with_alerts(json(&view)?, &alerts)?, false)
+        structured(&Alerted::of(view, &alerts))
     }
 
     /// Starts every autostart process of one project.
@@ -153,7 +157,7 @@ impl MusterMcp {
     /// # Errors
     /// Returns the caller's mistake or a fault of muster's.
     pub(super) async fn up(&self, arg: StackUpArg) -> ToolResult {
-        let bound = wait_bound(TIMEOUT_FIELD, arg.timeout_s(), DEFAULT_WAIT)?;
+        let bound = ArgField::TimeoutS.wait_bound(arg.timeout_s(), DEFAULT_WAIT)?;
         let wait = arg
             .wait()
             .unwrap_or(false)
@@ -162,10 +166,14 @@ impl MusterMcp {
             .ask(arg.project().clone(), move |client, project| {
                 Ok(match &wait {
                     Some(spec) => {
-                        process::up_waiting(client, project, CALL_BOUND, spec, &mut Unwatched)?
+                        client
+                            .for_project(project)
+                            .up_waiting(CALL_BOUND, spec, &mut Unwatched)?
                     },
                     None => (
-                        process::up_within(client, project, CALL_BOUND, &mut Unwatched)?,
+                        client
+                            .for_project(project)
+                            .up_within(CALL_BOUND, &mut Unwatched)?,
                         Vec::new(),
                     ),
                 })
@@ -174,7 +182,7 @@ impl MusterMcp {
         let failed = report.failed() || waits.iter().any(|wait| wait.status().is_failure());
         let view =
             UpView::from(&report).with_waits(waits.iter().map(AgentWaitView::from).collect());
-        structured(with_alerts(json(&view)?, &alerts)?, failed)
+        Alerted::of(view, &alerts).flagged(Standing::from(failed))
     }
 
     /// What `stack_events` does, without its progress notifications.
@@ -189,25 +197,25 @@ impl MusterMcp {
             .map(|raw| raw.parse::<EventSeq>())
             .transpose()
             .map_err(|reason| ToolError::InvalidField {
-                field: SINCE_FIELD,
+                field: ArgField::Since,
                 reason,
             })?;
         let kinds = arg
             .kinds()
             .iter()
             .flatten()
-            .map(|raw| choice::<EventKind>(KINDS_FIELD, raw))
+            .map(|raw| ArgField::Kinds.choice::<EventKind>(raw))
             .collect::<Result<Vec<_>, _>>()?;
-        let wait = wait_bound(WAIT_S_FIELD, arg.wait_s(), Duration::ZERO)?;
+        let wait = ArgField::WaitS.wait_bound(arg.wait_s(), Duration::ZERO)?;
         let project = arg.project().clone();
         let page = self
             .blocking(move |deps| {
                 let project = deps.project(project.as_deref())?;
                 let client = deps.service().connect()?;
-                Ok(process::events(&client, &project, since, &kinds, wait)?)
+                Ok(client.for_project(&project).events(since, &kinds, wait)?)
             })
             .await?;
-        structured(json(&EventsView::from(&page))?, false)
+        structured(&EventsView::from(&page))
     }
 }
 
@@ -229,7 +237,10 @@ mod tests {
     use strum::IntoEnumIterator;
 
     use super::*;
-    use crate::runtime::test_support::{Fixture, answered, fixture, refusal, register, runtime};
+    use crate::runtime::{
+        ToolName,
+        test_support::{Fixture, answered, fixture, refusal, register, runtime},
+    };
 
     /// The fixture's registered project with `processes` in it and
     /// `occupancy`.
@@ -391,13 +402,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(unreachable.code, ErrorCode::INTERNAL_ERROR);
         });
-        let tool = fixture
-            .server()
-            .tool_router
-            .list_all()
-            .into_iter()
-            .find(|tool| tool.name == "stack_events")
-            .unwrap();
+        let tool = fixture.tool(ToolName::StackEvents);
         let description = tool.description.unwrap_or_default();
         for kind in EventKind::iter() {
             assert!(
@@ -428,12 +433,7 @@ mod tests {
     fn stack_up_describes_the_refused_shape() {
         let fixture = fixture();
         let description = fixture
-            .server()
-            .tool_router
-            .list_all()
-            .into_iter()
-            .find(|tool| tool.name == "stack_up")
-            .unwrap()
+            .tool(ToolName::StackUp)
             .description
             .unwrap_or_default();
         let port = LocalPort::try_new(5173).unwrap();

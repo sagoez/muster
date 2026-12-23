@@ -8,33 +8,7 @@ use rmcp::{
 };
 use serde_json::Value;
 
-use super::tool_error::ToolError;
-
-/// What an agent does about a muster service that runs another version, since
-/// no tool can fix it.
-const RESTART_SERVER: &str = "restart the muster MCP server";
-/// What an agent does about an older muster service left running.
-const CALL_STACK_STATUS: &str =
-    "call stack_status, which replaces it while every process keeps running, then call again";
-/// What an agent does about a service that is shutting down.
-const CALL_AGAIN: &str = "the muster service is shutting down; call the tool again";
-/// What an agent does about a process that is not running.
-const CALL_PROCESS_START: &str = "call process_start to start it";
-/// What an agent does in a folder that is not a project.
-const CALL_PROJECT_REGISTER: &str =
-    "call project_register to register this folder as a project, which needs no process";
-/// What an agent does about a name the project already has.
-const CHOOSE_ANOTHER_NAME: &str = "choose another name";
-/// What an agent does about a note key that names no note.
-const CALL_NOTE_READ: &str = "note_read without key lists the notes";
-/// What an agent does about a todo id that names no todo.
-const CALL_TODO_LIST: &str = "todo_list lists the todos";
-/// What an agent does about a key that names no value.
-const CALL_KV_READ: &str = "kv_read without key lists the entries";
-/// What an agent does about a project name that names no project.
-const PASS_PROJECT: &str = "pass a registered project's name or a folder as project";
-/// What an agent does about a cursor past the end of the output.
-const PASS_CURSOR: &str = "pass a cursor from an earlier result";
+use super::{agent_hint::AgentHint, tool_error::ToolError};
 
 /// Why a tool call did not succeed. The caller's mistake is answered as a
 /// result flagged `isError`, which the agent reads and can act on; a fault of
@@ -57,12 +31,57 @@ impl ToolFailure {
     pub fn answer(self) -> Result<CallToolResult, ErrorData> {
         match self {
             Self::Caller(error) => {
-                let message = agent_message(&error);
-                let mut result = CallToolResult::structured_error(failure(&error, &message));
+                let message = error.agent_message();
+                let mut result = CallToolResult::structured_error(error.reported(&message));
                 result.content = vec![ContentBlock::text(message)];
                 Ok(result)
             },
             Self::Server(error) => Err(error),
+        }
+    }
+}
+
+impl ToolError {
+    /// This error as the JSON object a failure is reported as, with `message`.
+    fn reported(&self, message: &str) -> Value {
+        FailureView::builder()
+            .kind(self.kind())
+            .message(message.to_string())
+            .candidates(self.candidates())
+            .build()
+            .to_json()
+    }
+
+    /// This error worded for an agent: what to do names a tool to call, never a
+    /// command line, and a version skew asks for the MCP server to be restarted.
+    pub(crate) fn agent_message(&self) -> String {
+        match self {
+            ToolError::Client(client) => client_message(client),
+            ToolError::Config(config) => config_message(config),
+            ToolError::UnknownNote { .. } => format!("{self}; {}", AgentHint::ListNotes),
+            ToolError::UnknownTodo { .. } => format!("{self}; {}", AgentHint::ListTodos),
+            ToolError::UnknownValue { .. } => format!("{self}; {}", AgentHint::ListValues),
+            ToolError::UnknownProject { .. } => format!("{self}; {}", AgentHint::PassProject),
+            ToolError::Image(_)
+            | ToolError::NoProjectHere { .. }
+            | ToolError::Unregistrable { .. }
+            | ToolError::InvalidProject(_)
+            | ToolError::OutsideBase { .. }
+            | ToolError::ProjectRequired { .. }
+            | ToolError::InvalidName { .. }
+            | ToolError::EmptyCommand
+            | ToolError::InvalidField { .. }
+            | ToolError::InvalidPattern { .. }
+            | ToolError::NothingToChange(_)
+            | ToolError::InvalidNoteKey(_)
+            | ToolError::InvalidTodoTitle(_)
+            | ToolError::InvalidTodoId(_)
+            | ToolError::HeldByOther { .. }
+            | ToolError::InvalidKvKey(_)
+            | ToolError::StackEditsReadOnly(_)
+            | ToolError::SettingNotForAgents(_)
+            | ToolError::WorkingDirOutsideProject { .. }
+            | ToolError::NotOpened { .. } => self.to_string(),
         }
     }
 }
@@ -72,8 +91,8 @@ impl From<ToolError> for ToolFailure {
         if error.answers_as_result() {
             return Self::Caller(error);
         }
-        let message = agent_message(&error);
-        let data = failure(&error, &message);
+        let message = error.agent_message();
+        let data = error.reported(&message);
         Self::Server(ErrorData::internal_error(message, Some(data)))
     }
 }
@@ -104,60 +123,22 @@ impl IntoCallToolResult for ToolFailure {
     }
 }
 
-/// `error` as the JSON object a failure is reported as, with `message`.
-fn failure(error: &ToolError, message: &str) -> Value {
-    FailureView::builder()
-        .kind(error.kind())
-        .message(message.to_string())
-        .candidates(error.candidates())
-        .build()
-        .to_json()
-}
-
-/// `error` worded for an agent: what to do names a tool to call, never a
-/// command line, and a version skew asks for the MCP server to be restarted.
-pub fn agent_message(error: &ToolError) -> String {
-    match error {
-        ToolError::Client(client) => client_message(client),
-        ToolError::Config(config) => config_message(config),
-        ToolError::UnknownNote { .. } => format!("{error}; {CALL_NOTE_READ}"),
-        ToolError::UnknownTodo { .. } => format!("{error}; {CALL_TODO_LIST}"),
-        ToolError::UnknownValue { .. } => format!("{error}; {CALL_KV_READ}"),
-        ToolError::UnknownProject { .. } => format!("{error}; {PASS_PROJECT}"),
-        ToolError::NoProjectHere { .. }
-        | ToolError::Unregistrable { .. }
-        | ToolError::InvalidProject(_)
-        | ToolError::OutsideBase { .. }
-        | ToolError::ProjectRequired { .. }
-        | ToolError::InvalidName { .. }
-        | ToolError::EmptyCommand
-        | ToolError::InvalidField { .. }
-        | ToolError::InvalidPattern { .. }
-        | ToolError::NothingToChange(_)
-        | ToolError::InvalidNoteKey(_)
-        | ToolError::InvalidTodoTitle(_)
-        | ToolError::InvalidTodoId(_)
-        | ToolError::HeldByOther { .. }
-        | ToolError::InvalidKvKey(_)
-        | ToolError::StackEditsReadOnly(_)
-        | ToolError::SettingNotForAgents(_)
-        | ToolError::WorkingDirOutsideProject { .. }
-        | ToolError::NotOpened { .. } => error.to_string(),
-    }
-}
-
 /// A failure reaching the service worded for an agent. Every variant is
 /// matched, so a new one must be worded here before it compiles.
 fn client_message(error: &ClientError) -> String {
     match error {
-        ClientError::NotRunning(_) => format!("{error}; {CALL_PROCESS_START}"),
+        ClientError::NotRunning(_) => format!("{error}; {}", AgentHint::StartProcess),
         ClientError::ServiceNewer { .. }
         | ClientError::VersionMismatch { .. }
-        | ClientError::UnexpectedAnswer(_) => format!("{error}; {RESTART_SERVER}"),
-        ClientError::ServiceOlder { .. } => format!("{error}; {CALL_STACK_STATUS}"),
+        | ClientError::UnexpectedAnswer(_) => format!("{error}; {}", AgentHint::RestartServer),
+        ClientError::ServiceOlder { .. } => {
+            format!("{error}; {}", AgentHint::ReplaceOlderService)
+        },
         ClientError::Refused { kind, message } => refusal_message(*kind, message),
         ClientError::Config(config) => config_message(config),
-        ClientError::CursorAhead { .. } => format!("invalid since: {error}; {PASS_CURSOR}"),
+        ClientError::CursorAhead { .. } => {
+            format!("invalid since: {error}; {}", AgentHint::PassCursor)
+        },
         ClientError::NoStateDir(_)
         | ClientError::SocketPathTooLong { .. }
         | ClientError::ServiceUnavailable { .. }
@@ -178,12 +159,14 @@ fn client_message(error: &ClientError) -> String {
 fn config_message(error: &ConfigError) -> String {
     match error {
         ConfigError::UnknownProject { root } => format!(
-            "no muster project at {}; {CALL_PROJECT_REGISTER}",
-            root.display()
+            "no muster project at {}; {}",
+            root.display(),
+            AgentHint::RegisterProject
         ),
         ConfigError::DuplicateProcessName { name } => format!(
-            "a process named {} already exists in this project; {CHOOSE_ANOTHER_NAME}",
-            name.shell_quoted()
+            "a process named {} already exists in this project; {}",
+            name.shell_quoted(),
+            AgentHint::ChooseAnotherName
         ),
         ConfigError::CoordinationId(_)
         | ConfigError::Storage(_)
@@ -193,8 +176,12 @@ fn config_message(error: &ConfigError) -> String {
         | ConfigError::OverCap { .. }
         | ConfigError::TooManyPorts(_)
         | ConfigError::RepeatedPort(_)
+        | ConfigError::StartOrder(_)
         | ConfigError::TooManyProcesses { .. }
         | ConfigError::TooManyLocks
+        | ConfigError::Tracker(_)
+        | ConfigError::InboxFull { .. }
+        | ConfigError::MailToSelf { .. }
         | ConfigError::UnsupportedSchema { .. }
         | ConfigError::UnknownProcess { .. }
         | ConfigError::ImportConflict { .. }
@@ -212,9 +199,12 @@ fn config_message(error: &ConfigError) -> String {
 fn refusal_message(kind: ServiceErrorKind, message: &str) -> String {
     match kind {
         ServiceErrorKind::InvalidRequest => {
-            format!("{message}; the muster service may run another version, {RESTART_SERVER}")
+            format!(
+                "{message}; the muster service may run another version, {}",
+                AgentHint::RestartServer
+            )
         },
-        ServiceErrorKind::Busy => format!("{message}; {CALL_AGAIN}"),
+        ServiceErrorKind::Busy => format!("{message}; {}", AgentHint::CallAgain),
         ServiceErrorKind::UnknownProcess
         | ServiceErrorKind::UnknownProject
         | ServiceErrorKind::NotRunning
@@ -274,21 +264,27 @@ mod tests {
     #[test]
     fn agent_messages_name_tools_never_commands() {
         for error in command_naming_failures() {
-            let message = agent_message(&error);
+            let message = error.agent_message();
             assert!(!message.contains("`muster"), "{message}");
             assert!(!message.contains("--"), "{message}");
         }
         let api = ProcessName::try_new("api").unwrap();
-        assert!(agent_message(&ClientError::NotRunning(api).into()).contains("call process_start"));
         assert!(
-            agent_message(&ClientError::UnexpectedAnswer("ok").into()).contains(RESTART_SERVER),
+            ToolError::from(ClientError::NotRunning(api))
+                .agent_message()
+                .ends_with("; call process_start to start it")
+        );
+        assert!(
+            ToolError::from(ClientError::UnexpectedAnswer("ok"))
+                .agent_message()
+                .contains(&AgentHint::RestartServer.to_string()),
             "a version skew is fixed by a restart"
         );
         let outside = ToolError::from(ConfigError::UnknownProject {
             root: PathBuf::from("/repo"),
         });
         assert!(
-            agent_message(&outside).contains("call project_register"),
+            outside.agent_message().contains("call project_register"),
             "a folder that is not a project is registered by project_register"
         );
     }

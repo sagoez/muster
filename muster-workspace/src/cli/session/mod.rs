@@ -3,6 +3,7 @@
 pub(crate) mod attach;
 #[cfg(test)]
 mod attach_testing;
+pub(crate) mod attachment;
 pub(crate) mod host;
 mod keys;
 pub(crate) mod pump;

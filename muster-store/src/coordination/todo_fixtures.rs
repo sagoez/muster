@@ -1,0 +1,54 @@
+//! The projects, todos and changes the store's coordination tests share.
+
+use std::fs;
+
+use muster_domain::{
+    coordination::{Author, NewTodoTitle, Todo, TodoChange, TodoDeps, TodoId, TodoStatus},
+    port::{CoordinationStore, StackStore},
+    value::ProjectRoot,
+};
+use tempfile::TempDir;
+
+use crate::{SqliteStore, test_support::spec};
+
+/// Registers a project at a fresh folder under `scratch`.
+pub fn project(store: &SqliteStore, scratch: &TempDir, relative: &str) -> ProjectRoot {
+    let dir = scratch.path().join(relative);
+    fs::create_dir_all(&dir).unwrap();
+    let root = ProjectRoot::try_new(dir.canonicalize().unwrap()).unwrap();
+    store
+        .add_process(&root, &spec("web", "true"), &Author::human())
+        .unwrap();
+    root
+}
+
+/// The agent every entry is written by.
+pub fn author() -> Author {
+    Author::agent("tester")
+}
+
+/// A change that sets only `status`, forced or not.
+pub fn status(status: TodoStatus, force: bool) -> TodoChange {
+    TodoChange::builder()
+        .title(None)
+        .status(Some(status))
+        .force(force)
+        .build()
+}
+
+/// `ids` as a todo's dependencies.
+pub fn deps(ids: &[TodoId]) -> TodoDeps {
+    TodoDeps::try_new(ids.to_vec()).unwrap()
+}
+
+/// A pending todo titled `title` under `root`, depending on `ids`.
+pub fn add(store: &SqliteStore, root: &ProjectRoot, title: &str, ids: &[TodoId]) -> Todo {
+    store
+        .add_todo(
+            root,
+            &author(),
+            &NewTodoTitle::try_new(title).unwrap(),
+            &deps(ids),
+        )
+        .unwrap()
+}

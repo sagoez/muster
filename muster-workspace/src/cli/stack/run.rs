@@ -5,7 +5,6 @@ use getset::Getters;
 use muster_application::StackEditor;
 use muster_client::{
     ActionReport, ProjectIdentityView, ProjectTarget, ServiceClient, SettleWatch, WorkingDirPlace,
-    process::{ready_to_send, start_added},
 };
 use muster_domain::{
     config::ProcessDraft,
@@ -20,7 +19,7 @@ use typed_builder::TypedBuilder;
 use crate::cli::{
     command_line::invocation::Invocation,
     failure::error::{CliError, RUN_NAME_HINT},
-    stack::{command_words::command_string, run_args::RunArgs},
+    stack::{command_words::CommandWords, run_args::RunArgs},
 };
 
 /// Whether `muster up` starts a process `muster run` adds. Off: running a
@@ -51,8 +50,8 @@ impl RunPlan {
         store: &dyn LocalState,
         args: &RunArgs,
     ) -> Result<Self, CliError> {
-        let command = command_string(args.command())?;
-        let name = process_name(args.name().as_deref(), args.command())?;
+        let command = CommandWords(args.command()).command_line()?;
+        let name = Self::process_name(args.name().as_deref(), args.command())?;
         let target = invocation
             .target(store)?
             .registrable(home_dir().as_deref(), store)?;
@@ -97,7 +96,7 @@ impl RunPlan {
         client: &ServiceClient,
         watch: &mut dyn SettleWatch,
     ) -> Result<(Project, ActionReport), CliError> {
-        ready_to_send(watch)?;
+        watch.ready_to_send()?;
         let name = self.draft.name().clone();
         let (registration, _) = editor
             .add(self.target.root(), self.draft, &Author::human())
@@ -106,29 +105,32 @@ impl RunPlan {
         let registered = registration
             .newly_registered()
             .then(|| ProjectIdentityView::from(&project));
-        let report = start_added(client, &project, name, watch)?.with_registered(registered);
+        let report = client
+            .for_project(&project)
+            .start_added(name, watch)?
+            .with_registered(registered);
         Ok((project, report))
     }
-}
 
-/// The process name to record: an explicit non-blank name, else the
-/// command's first word.
-///
-/// # Errors
-/// Returns [`CliError::InvalidName`] when neither gives one.
-fn process_name(explicit: Option<&str>, command: &[String]) -> Result<ProcessName, CliError> {
-    let candidate = explicit
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        // The first word of the first argument: for a single quoted expression
-        // like `npm test && npm run build` this is `npm`, not the whole string.
-        .or_else(|| {
-            command
-                .first()
-                .and_then(|first| first.split_whitespace().next())
-        })
-        .unwrap_or_default();
-    ProcessName::try_new(candidate).map_err(|error| CliError::invalid_name(candidate, error))
+    /// The process name to record: an explicit non-blank name, else the
+    /// command's first word.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidName`] when neither gives one.
+    fn process_name(explicit: Option<&str>, command: &[String]) -> Result<ProcessName, CliError> {
+        let candidate = explicit
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            // The first word of the first argument: for a single quoted expression
+            // like `npm test && npm run build` this is `npm`, not the whole string.
+            .or_else(|| {
+                command
+                    .first()
+                    .and_then(|first| first.split_whitespace().next())
+            })
+            .unwrap_or_default();
+        ProcessName::try_new(candidate).map_err(|error| CliError::invalid_name(candidate, error))
+    }
 }
 
 #[cfg(test)]
@@ -140,22 +142,32 @@ mod tests {
     #[test]
     fn the_process_name_defaults_to_the_first_word() {
         let command = vec!["npm".to_string(), "run".to_string(), "dev".to_string()];
-        assert_eq!(process_name(None, &command).unwrap().as_ref(), "npm");
-        assert_eq!(process_name(Some("web"), &command).unwrap().as_ref(), "web");
         assert_eq!(
-            process_name(Some("   "), &command).unwrap().as_ref(),
+            RunPlan::process_name(None, &command).unwrap().as_ref(),
+            "npm"
+        );
+        assert_eq!(
+            RunPlan::process_name(Some("web"), &command)
+                .unwrap()
+                .as_ref(),
+            "web"
+        );
+        assert_eq!(
+            RunPlan::process_name(Some("   "), &command)
+                .unwrap()
+                .as_ref(),
             "npm",
             "a blank explicit name falls back to the first word"
         );
         assert_eq!(
-            process_name(None, &["npm test && npm run build".to_string()])
+            RunPlan::process_name(None, &["npm test && npm run build".to_string()])
                 .unwrap()
                 .as_ref(),
             "npm",
             "a single quoted expression uses its first word, not the whole string"
         );
         assert!(matches!(
-            process_name(None, &["  ".to_string()]),
+            RunPlan::process_name(None, &["  ".to_string()]),
             Err(CliError::InvalidName {
                 problem: NameProblem::Empty,
                 ..
@@ -167,7 +179,7 @@ mod tests {
     /// message shows the sequence as text.
     #[test]
     fn a_control_character_name_is_explained_and_escaped() {
-        let refused = process_name(Some("web\u{1b}]0;x\u{7}"), &[]).unwrap_err();
+        let refused = RunPlan::process_name(Some("web\u{1b}]0;x\u{7}"), &[]).unwrap_err();
 
         assert!(matches!(refused, CliError::InvalidName {
             problem: NameProblem::UnsafeCharacter,

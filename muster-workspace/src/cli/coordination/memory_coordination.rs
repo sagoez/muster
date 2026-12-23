@@ -3,14 +3,18 @@ use std::cell::RefCell;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        Author, Claim, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock, LockAttempt,
-        LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody, NoteHeader,
-        Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoDeps, TodoId, TodoLease,
-        TodoUpdate,
+        AgentId, Author, Claim, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock,
+        LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody,
+        NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoDeps,
+        TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
     },
     port::CoordinationStore,
     value::{EpochSeconds, ProjectRoot},
 };
+
+/// Why the in-memory store refuses a session context's reads: the note and
+/// kv commands it serves never make one.
+const NO_SESSION_CONTEXT: &str = "the in-memory store keeps no session context";
 
 /// An in-memory coordination store keeping one project's notes and key-value
 /// entries; the note and kv commands never reach todos, locks or an import.
@@ -20,23 +24,25 @@ pub(super) struct MemoryCoordination {
     entries: RefCell<Vec<KeyValue>>,
 }
 
-/// The page of `limit` of `items` after `after`, each item standing at its
-/// place in the list counted from one, as `map` lists it.
-fn paged<T, U>(
-    items: &[T],
-    after: Option<EntryPosition>,
-    limit: usize,
-    map: impl Fn(&T) -> U,
-) -> EntryPage<U> {
-    let rows = items
-        .iter()
-        .zip(1_i64..)
-        .filter_map(|(item, at)| Some((EntryPosition::try_new(at).ok()?, item)))
-        .filter(|(position, _)| after.is_none_or(|after| *position > after))
-        .map(|(position, item)| (position, map(item)))
-        .take(limit.saturating_add(1))
-        .collect();
-    EntryPage::of(rows, limit)
+impl MemoryCoordination {
+    /// The page of `limit` of `items` after `after`, each item standing at its
+    /// place in the list counted from one, as `map` lists it.
+    fn paged<T, U>(
+        items: &[T],
+        after: Option<EntryPosition>,
+        limit: usize,
+        map: impl Fn(&T) -> U,
+    ) -> EntryPage<U> {
+        let rows = items
+            .iter()
+            .zip(1_i64..)
+            .filter_map(|(item, at)| Some((EntryPosition::try_new(at).ok()?, item)))
+            .filter(|(position, _)| after.is_none_or(|after| *position > after))
+            .map(|(position, item)| (position, map(item)))
+            .take(limit.saturating_add(1))
+            .collect();
+        EntryPage::of(rows, limit)
+    }
 }
 
 impl CoordinationStore for MemoryCoordination {
@@ -50,13 +56,22 @@ impl CoordinationStore for MemoryCoordination {
         after: Option<EntryPosition>,
         limit: usize,
     ) -> Result<EntryPage<NoteHeader>, ConfigError> {
-        Ok(paged(&self.notes.borrow(), after, limit, |note| {
+        Ok(Self::paged(&self.notes.borrow(), after, limit, |note| {
             NoteHeader::builder()
                 .key(note.key().clone())
                 .author(note.author().clone())
                 .updated_at(*note.updated_at())
                 .build()
         }))
+    }
+
+    fn recent_notes(
+        &self,
+        _project: &ProjectRoot,
+        _limit: usize,
+        _body_chars: usize,
+    ) -> Result<Vec<Result<NotePreview, ConfigError>>, ConfigError> {
+        Err(ConfigError::Storage(NO_SESSION_CONTEXT.into()))
     }
 
     fn scratchpad_keys(&self, _project: &ProjectRoot) -> Result<Vec<ScratchpadKey>, ConfigError> {
@@ -115,6 +130,22 @@ impl CoordinationStore for MemoryCoordination {
         unreachable!("note and kv commands never touch todos")
     }
 
+    fn todo(
+        &self,
+        _project: &ProjectRoot,
+        _id: &TodoId,
+    ) -> Result<Option<Result<Todo, ConfigError>>, ConfigError> {
+        unreachable!("note and kv commands never touch todos")
+    }
+
+    fn open_todos(
+        &self,
+        _project: &ProjectRoot,
+        _limit: usize,
+    ) -> Result<Vec<Result<Todo, ConfigError>>, ConfigError> {
+        Err(ConfigError::Storage(NO_SESSION_CONTEXT.into()))
+    }
+
     fn positioned_todos(
         &self,
         _project: &ProjectRoot,
@@ -138,7 +169,7 @@ impl CoordinationStore for MemoryCoordination {
         _me: &Author,
         _id: &TodoId,
         _change: &TodoChange,
-    ) -> Result<TodoUpdate, ConfigError> {
+    ) -> Result<Written<TodoUpdate>, ConfigError> {
         unreachable!("note and kv commands never touch todos")
     }
 
@@ -152,7 +183,22 @@ impl CoordinationStore for MemoryCoordination {
         unreachable!("note and kv commands never touch todos")
     }
 
-    fn delete_todo(&self, _project: &ProjectRoot, _id: &TodoId) -> Result<bool, ConfigError> {
+    fn delete_todo(
+        &self,
+        _project: &ProjectRoot,
+        _me: &Author,
+        _id: &TodoId,
+    ) -> Result<Written<bool>, ConfigError> {
+        unreachable!("note and kv commands never touch todos")
+    }
+
+    fn wait_for_todo(
+        &self,
+        _project: &ProjectRoot,
+        _agent: &AgentId,
+        _id: &TodoId,
+        _action: WaitAction,
+    ) -> Result<TodoWait, ConfigError> {
         unreachable!("note and kv commands never touch todos")
     }
 
@@ -202,7 +248,12 @@ impl CoordinationStore for MemoryCoordination {
         after: Option<EntryPosition>,
         limit: usize,
     ) -> Result<EntryPage<KeyValue>, ConfigError> {
-        Ok(paged(&self.entries.borrow(), after, limit, Clone::clone))
+        Ok(Self::paged(
+            &self.entries.borrow(),
+            after,
+            limit,
+            Clone::clone,
+        ))
     }
 
     fn value_keys(&self, _project: &ProjectRoot) -> Result<Vec<KvKey>, ConfigError> {

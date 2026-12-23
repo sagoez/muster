@@ -12,100 +12,113 @@ use muster_domain::{
 };
 use muster_os::clock::nanos_now;
 use muster_protocol::service::{LaunchEnvironment, ServiceRequest, ServiceResponse};
+use typed_builder::TypedBuilder;
 
 use crate::cli::{
     command_line::cli_ports::CliPorts,
-    hook::{shell_note_text::note_lines, shell_report_skip::ShellReportSkip},
+    hook::{shell_note_text::NoteText, shell_report_skip::ShellReportSkip},
 };
 
-/// Reports the shell running as `pid`, at the hook load and prompt `stamp`
-/// gives, in `cwd`, which it arrived in at `arrived`, sending its environment
-/// only when it walked into its project rather than had it registered
-/// around it. The record is written once the service, started when needed,
-/// has answered; a report that fails writes nothing. It never prints.
-///
-/// # Errors
-/// Returns the [`ShellReportSkip`] saying why nothing was written: the state
-/// directory is another user's or cannot be made, the pid is no live shell,
-/// a report as new is stored, or the database, service or shell files
-/// failed.
-pub fn shell_report(
-    ports: &dyn CliPorts,
+/// What a shell's hook reports at one prompt.
+#[derive(Clone, Copy, Debug, TypedBuilder)]
+pub struct ShellReport<'a> {
+    /// The shell's pid.
     pid: Pid,
+    /// The hook load and prompt it reports at.
     stamp: ReportStamp,
+    /// When it arrived in its folder, when its hook could read its clock.
     arrived: Option<EpochNanos>,
-    cwd: &Path,
-) -> Result<(), ShellReportSkip> {
-    if !ports.claim_state_dir() {
-        return Err(ShellReportSkip::NotOwnState);
-    }
-    let shells = ports.shell_registry()?;
-    let shell = shells
-        .identify(pid)
-        .ok_or(ShellReportSkip::UnknownShell(pid))?;
-    let previous = shells.record(&shell);
-    if previous
-        .as_ref()
-        .is_some_and(|stored| !stamp.supersedes(stored.stamp()))
-    {
-        return Err(ShellReportSkip::Stale);
-    }
-    let arrived = arrived.unwrap_or_else(|| arrival(previous.as_ref(), cwd));
-    let (project, around) = match ports.existing_state()?.current() {
-        Some(state) => match state.registered_project_containing(cwd)? {
-            Some(found) => (
-                Some(found.project().root().clone()),
-                found.registered_after(arrived),
-            ),
-            None => (None, false),
-        },
-        None => (None, false),
-    };
-    let in_project = project.is_some();
-    let record = ShellRecord::builder()
-        .shell(shell)
-        .stamp(stamp)
-        .folder(cwd.to_path_buf())
-        .arrived(arrived)
-        .project(project)
-        .build()
-        .following(previous.as_ref(), around);
-    let request = ServiceRequest::ShellReport {
-        environment: record
-            .may_enter(previous.as_ref(), around)
-            .then(LaunchEnvironment::current),
-        record: record.clone(),
-    };
-    let service = ports.service();
-    let answer = match service.ask_if_running(&request)? {
-        Asked::Answered(answer) => answer,
-        Asked::Absent if !in_project => {
-            shells.save_if_newer(&record)?;
-            match service.ask_if_running(&request)? {
-                Asked::Answered(answer) => answer,
-                Asked::Absent => return Ok(()),
-                Asked::OtherVersion(_) | Asked::Starting => service.connect()?.send(&request)?,
-            }
-        },
-        Asked::Absent | Asked::OtherVersion(_) | Asked::Starting => {
-            service.connect()?.send(&request)?
-        },
-    };
-    let ServiceResponse::ShellNotes(notes) = answer else {
-        return Err(ClientError::UnexpectedAnswer((&answer).into()).into());
-    };
-    shells.deliver(&shell, stamp, &note_lines(&notes))?;
-    shells.save_if_newer(&record)?;
-    Ok(())
+    /// The folder it is in.
+    cwd: &'a Path,
 }
 
-/// When a shell whose hook could not read its own clock arrived in `cwd`:
-/// as `previous`, its last stored report, says when that was made from the
-/// same folder, else now.
-fn arrival(previous: Option<&ShellRecord>, cwd: &Path) -> EpochNanos {
-    previous
-        .filter(|previous| previous.folder() == cwd)
-        .map_or_else(nanos_now, |previous| *previous.arrived())
+impl ShellReport<'_> {
+    /// Reports the shell, sending its environment only when it walked into
+    /// its project rather than had it registered around it. The record is
+    /// written once the service, started when needed, has answered; a report
+    /// that fails writes nothing. It never prints.
+    ///
+    /// # Errors
+    /// Returns the [`ShellReportSkip`] saying why nothing was written: the
+    /// state directory is another user's or cannot be made, the pid is no
+    /// live shell, a report as new is stored, or the database, service or
+    /// shell files failed.
+    pub fn send(self, ports: &dyn CliPorts) -> Result<(), ShellReportSkip> {
+        if !ports.claim_state_dir() {
+            return Err(ShellReportSkip::NotOwnState);
+        }
+        let shells = ports.shell_registry()?;
+        let shell = shells
+            .identify(self.pid)
+            .ok_or(ShellReportSkip::UnknownShell(self.pid))?;
+        let previous = shells.record(&shell);
+        if previous
+            .as_ref()
+            .is_some_and(|stored| !self.stamp.supersedes(stored.stamp()))
+        {
+            return Err(ShellReportSkip::Stale);
+        }
+        let arrived = self
+            .arrived
+            .unwrap_or_else(|| self.arrival(previous.as_ref()));
+        let (project, around) = match ports.existing_state()?.current() {
+            Some(state) => match state.registered_project_containing(self.cwd)? {
+                Some(found) => (
+                    Some(found.project().root().clone()),
+                    found.registered_after(arrived),
+                ),
+                None => (None, false),
+            },
+            None => (None, false),
+        };
+        let in_project = project.is_some();
+        let record = ShellRecord::builder()
+            .shell(shell)
+            .stamp(self.stamp)
+            .folder(self.cwd.to_path_buf())
+            .arrived(arrived)
+            .project(project)
+            .build()
+            .following(previous.as_ref(), around);
+        let request = ServiceRequest::ShellReport {
+            environment: record
+                .may_enter(previous.as_ref(), around)
+                .then(LaunchEnvironment::current),
+            record: record.clone(),
+        };
+        let service = ports.service();
+        let answer = match service.ask_if_running(&request)? {
+            Asked::Answered(answer) => answer,
+            Asked::Absent if !in_project => {
+                shells.save_if_newer(&record)?;
+                match service.ask_if_running(&request)? {
+                    Asked::Answered(answer) => answer,
+                    Asked::Absent => return Ok(()),
+                    Asked::OtherVersion(_) | Asked::Starting => {
+                        service.connect()?.send(&request)?
+                    },
+                }
+            },
+            Asked::Absent | Asked::OtherVersion(_) | Asked::Starting => {
+                service.connect()?.send(&request)?
+            },
+        };
+        let ServiceResponse::ShellNotes(notes) = answer else {
+            return Err(ClientError::UnexpectedAnswer((&answer).into()).into());
+        };
+        shells.deliver(&shell, self.stamp, &NoteText::lines(&notes))?;
+        shells.save_if_newer(&record)?;
+        Ok(())
+    }
+
+    /// When a shell whose hook could not read its own clock arrived in its
+    /// folder: as `previous`, its last stored report, says when that was made
+    /// from the same folder, else now.
+    fn arrival(self, previous: Option<&ShellRecord>) -> EpochNanos {
+        previous
+            .filter(|previous| previous.folder() == self.cwd)
+            .map_or_else(nanos_now, |previous| *previous.arrived())
+    }
 }
 
 #[cfg(test)]
@@ -131,7 +144,7 @@ mod tests {
     use rustix::process::geteuid;
     use tempfile::TempDir;
 
-    use super::{super::shell_registration::name_in_hooked_shell, *};
+    use super::{super::shell_registration::ShellRegistration, *};
     use crate::cli::command_line::fake_ports::FakePorts;
 
     /// Suffix of a note file.
@@ -230,7 +243,14 @@ mod tests {
         let (ports, _shop, scratch) = shop_ports(FakeService::default());
         let arrived = nanos_now();
 
-        shell_report(&ports, this_shell(), seq(1), Some(arrived), scratch.path()).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(1))
+            .arrived(Some(arrived))
+            .cwd(scratch.path())
+            .build()
+            .send(&ports)
+            .unwrap();
 
         let service = ports.fake_service();
         assert_eq!(service.asked().len(), 2);
@@ -260,7 +280,14 @@ mod tests {
         let inside = shop.join("src");
         fs::create_dir_all(&inside).unwrap();
 
-        shell_report(&ports, this_shell(), seq(4), Some(nanos_now()), &inside).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(4))
+            .arrived(Some(nanos_now()))
+            .cwd(&inside)
+            .build()
+            .send(&ports)
+            .unwrap();
 
         let root = ProjectRoot::try_new(shop).unwrap();
         assert_eq!(ports.fake_service().connects(), 1);
@@ -285,7 +312,14 @@ mod tests {
     fn a_running_service_is_told_without_starting_one() {
         let (ports, shop, _scratch) = shop_ports(FakeService::default().answering(started()));
 
-        shell_report(&ports, this_shell(), seq(2), Some(nanos_now()), &shop).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(2))
+            .arrived(Some(nanos_now()))
+            .cwd(&shop)
+            .build()
+            .send(&ports)
+            .unwrap();
 
         assert_eq!(ports.fake_service().asked().len(), 1);
         assert_eq!(ports.fake_service().connects(), 0);
@@ -306,14 +340,14 @@ mod tests {
                 .starting(&served),
         );
 
-        shell_report(
-            &ports,
-            this_shell(),
-            seq(1),
-            Some(nanos_now()),
-            scratch.path(),
-        )
-        .unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(1))
+            .arrived(Some(nanos_now()))
+            .cwd(scratch.path())
+            .build()
+            .send(&ports)
+            .unwrap();
 
         assert_eq!(ports.fake_service().connects(), 1);
         let told = served.asked();
@@ -343,14 +377,14 @@ mod tests {
                     .starting(&served),
             );
 
-            shell_report(
-                &ports,
-                this_shell(),
-                seq(1),
-                Some(nanos_now()),
-                scratch.path(),
-            )
-            .unwrap();
+            ShellReport::builder()
+                .pid(this_shell())
+                .stamp(seq(1))
+                .arrived(Some(nanos_now()))
+                .cwd(scratch.path())
+                .build()
+                .send(&ports)
+                .unwrap();
 
             let service = ports.fake_service();
             assert_eq!(service.asked().len(), asks.len(), "{asks:?}");
@@ -371,7 +405,13 @@ mod tests {
         let (unreachable, shop, _scratch) = shop_ports(FakeService::default());
 
         assert!(matches!(
-            shell_report(&unreachable, this_shell(), seq(1), Some(nanos_now()), &shop),
+            ShellReport::builder()
+                .pid(this_shell())
+                .stamp(seq(1))
+                .arrived(Some(nanos_now()))
+                .cwd(&shop)
+                .build()
+                .send(&unreachable),
             Err(ShellReportSkip::Service(_))
         ));
         assert_eq!(unreachable.fake_service().connects(), 1);
@@ -382,7 +422,13 @@ mod tests {
             shop_ports(FakeService::default().answering(ServiceResponse::Ok));
 
         assert!(matches!(
-            shell_report(&refusing, this_shell(), seq(1), Some(nanos_now()), &shop),
+            ShellReport::builder()
+                .pid(this_shell())
+                .stamp(seq(1))
+                .arrived(Some(nanos_now()))
+                .cwd(&shop)
+                .build()
+                .send(&refusing),
             Err(ShellReportSkip::Service(ClientError::UnexpectedAnswer(_)))
         ));
         assert_eq!(record(&refusing), None);
@@ -409,7 +455,13 @@ mod tests {
 
         for stale in [seq(5), seq(3)] {
             assert!(matches!(
-                shell_report(&ports, this_shell(), stale, Some(nanos_now()), &shop),
+                ShellReport::builder()
+                    .pid(this_shell())
+                    .stamp(stale)
+                    .arrived(Some(nanos_now()))
+                    .cwd(&shop)
+                    .build()
+                    .send(&ports),
                 Err(ShellReportSkip::Stale)
             ));
         }
@@ -438,14 +490,14 @@ mod tests {
             )
             .unwrap();
 
-        shell_report(
-            &ports,
-            this_shell(),
-            stamp(LOAD + 1, 1),
-            Some(nanos_now()),
-            &shop,
-        )
-        .unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(stamp(LOAD + 1, 1))
+            .arrived(Some(nanos_now()))
+            .cwd(&shop)
+            .build()
+            .send(&ports)
+            .unwrap();
 
         assert_eq!(ports.fake_service().asked().len(), 1);
         assert_eq!(
@@ -463,14 +515,14 @@ mod tests {
         let (ports, shop, scratch) = shop_ports(FakeService::default().answering(started()));
 
         for (seq, folder) in [(1, &shop), (2, &shop), (3, &scratch.path().to_path_buf())] {
-            shell_report(
-                &ports,
-                this_shell(),
-                stamp(LOAD, seq),
-                Some(nanos_now()),
-                folder,
-            )
-            .unwrap();
+            ShellReport::builder()
+                .pid(this_shell())
+                .stamp(stamp(LOAD, seq))
+                .arrived(Some(nanos_now()))
+                .cwd(folder)
+                .build()
+                .send(&ports)
+                .unwrap();
         }
 
         let sent: Vec<bool> = ports
@@ -498,12 +550,26 @@ mod tests {
         let shop_root = ProjectRoot::try_new(shop).unwrap();
         let admin_root = ProjectRoot::try_new(admin.clone()).unwrap();
 
-        shell_report(&ports, this_shell(), seq(1), Some(nanos_now()), &admin).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(1))
+            .arrived(Some(nanos_now()))
+            .cwd(&admin)
+            .build()
+            .send(&ports)
+            .unwrap();
         ports
             .store()
             .import(&admin_root, &[spec("panel", "true")], ImportMode::Strict)
             .unwrap();
-        shell_report(&ports, this_shell(), seq(2), Some(nanos_now()), &admin).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(2))
+            .arrived(Some(nanos_now()))
+            .cwd(&admin)
+            .build()
+            .send(&ports)
+            .unwrap();
 
         let asked = ports.fake_service().asked();
         let [
@@ -534,7 +600,14 @@ mod tests {
         let (ports, shop, scratch) = shop_ports(FakeService::default().answering(started()));
         let fresh = scratch.path().canonicalize().unwrap().join("fresh");
         fs::create_dir_all(&fresh).unwrap();
-        shell_report(&ports, this_shell(), seq(1), Some(nanos_now()), &shop).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(1))
+            .arrived(Some(nanos_now()))
+            .cwd(&shop)
+            .build()
+            .send(&ports)
+            .unwrap();
 
         let arrived = nanos_now();
         ports
@@ -545,9 +618,30 @@ mod tests {
                 ImportMode::Strict,
             )
             .unwrap();
-        shell_report(&ports, this_shell(), seq(2), Some(arrived), &fresh).unwrap();
-        shell_report(&ports, this_shell(), seq(3), Some(nanos_now()), &shop).unwrap();
-        shell_report(&ports, this_shell(), seq(4), Some(nanos_now()), &fresh).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(2))
+            .arrived(Some(arrived))
+            .cwd(&fresh)
+            .build()
+            .send(&ports)
+            .unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(3))
+            .arrived(Some(nanos_now()))
+            .cwd(&shop)
+            .build()
+            .send(&ports)
+            .unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(4))
+            .arrived(Some(nanos_now()))
+            .cwd(&fresh)
+            .build()
+            .send(&ports)
+            .unwrap();
 
         assert_eq!(entering(&ports), [true, false, true, true]);
     }
@@ -563,7 +657,14 @@ mod tests {
         let (mut ports, _shop, scratch) = shop_ports(FakeService::default().answering(started()));
         let home = scratch.path().canonicalize().unwrap();
         let (fresh, other) = (home.join("fresh"), home.join("other"));
-        shell_report(&ports, this_shell(), seq(1), Some(nanos_now()), &home).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(1))
+            .arrived(Some(nanos_now()))
+            .cwd(&home)
+            .build()
+            .send(&ports)
+            .unwrap();
         for (folder, shell_in) in [(&fresh, &fresh), (&other, &home)] {
             fs::create_dir_all(folder).unwrap();
             let root = ProjectRoot::try_new(folder.clone()).unwrap();
@@ -572,11 +673,22 @@ mod tests {
                 .import(&root, &[spec("dev", "true")], ImportMode::Strict)
                 .unwrap();
             ports = ports.hooked_from(this_shell(), shell_in);
-            name_in_hooked_shell(&ports, &root, shell_in);
+            ShellRegistration::builder()
+                .root(&root)
+                .cwd(shell_in)
+                .build()
+                .name_in_hooked_shell(&ports);
         }
 
         for (n, folder) in [(2, &fresh), (3, &home), (4, &fresh), (5, &other)] {
-            shell_report(&ports, this_shell(), seq(n), Some(nanos_now()), folder).unwrap();
+            ShellReport::builder()
+                .pid(this_shell())
+                .stamp(seq(n))
+                .arrived(Some(nanos_now()))
+                .cwd(folder)
+                .build()
+                .send(&ports)
+                .unwrap();
         }
 
         assert_eq!(entering(&ports), [false, false, false, true, true]);
@@ -592,14 +704,14 @@ mod tests {
             .execute("UPDATE projects SET registered_ns = 'soon'", [])
             .unwrap();
 
-        shell_report(
-            &ports,
-            this_shell(),
-            seq(1),
-            Some(EpochNanos::new(0)),
-            &shop,
-        )
-        .unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(1))
+            .arrived(Some(EpochNanos::new(0)))
+            .cwd(&shop)
+            .build()
+            .send(&ports)
+            .unwrap();
 
         assert_eq!(entering(&ports), [true]);
         assert_eq!(record(&ports).map(|record| *record.stamp()), Some(seq(1)));
@@ -612,15 +724,36 @@ mod tests {
         let (ports, shop, scratch) = shop_ports(FakeService::default().answering(started()));
         let arrived = nanos_now();
 
-        shell_report(&ports, this_shell(), seq(1), Some(arrived), &shop).unwrap();
-        shell_report(&ports, this_shell(), seq(2), None, &shop).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(1))
+            .arrived(Some(arrived))
+            .cwd(&shop)
+            .build()
+            .send(&ports)
+            .unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(2))
+            .arrived(None)
+            .cwd(&shop)
+            .build()
+            .send(&ports)
+            .unwrap();
         assert_eq!(
             record(&ports).map(|record| *record.arrived()),
             Some(arrived)
         );
 
         let moved = nanos_now();
-        shell_report(&ports, this_shell(), seq(3), None, scratch.path()).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(3))
+            .arrived(None)
+            .cwd(scratch.path())
+            .build()
+            .send(&ports)
+            .unwrap();
         let since = record(&ports).map(|record| *record.arrived()).unwrap();
         assert!(since >= moved, "{since} before {moved}");
     }
@@ -635,7 +768,13 @@ mod tests {
         let shells_dir = ports.shell_registry().unwrap().notes_dir();
 
         assert!(matches!(
-            shell_report(&ports, this_shell(), seq(1), Some(nanos_now()), &shop),
+            ShellReport::builder()
+                .pid(this_shell())
+                .stamp(seq(1))
+                .arrived(Some(nanos_now()))
+                .cwd(&shop)
+                .build()
+                .send(&ports),
             Err(ShellReportSkip::NotOwnState)
         ));
 
@@ -656,7 +795,14 @@ mod tests {
         let folder = scratch.path().canonicalize().unwrap().join("shop");
         fs::create_dir_all(&folder).unwrap();
 
-        shell_report(&ports, this_shell(), seq(1), Some(nanos_now()), &folder).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(1))
+            .arrived(Some(nanos_now()))
+            .cwd(&folder)
+            .build()
+            .send(&ports)
+            .unwrap();
         assert!(ports.state_dir().is_dir(), "the state directory is made");
         assert_eq!(record(&ports).map(|record| *record.stamp()), Some(seq(1)));
 
@@ -668,7 +814,14 @@ mod tests {
                 ImportMode::Strict,
             )
             .unwrap();
-        shell_report(&ports, this_shell(), seq(2), Some(nanos_now()), &folder).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(2))
+            .arrived(Some(nanos_now()))
+            .cwd(&folder)
+            .build()
+            .send(&ports)
+            .unwrap();
 
         let asked = ports.fake_service().asked();
         assert!(
@@ -688,7 +841,13 @@ mod tests {
         let ports = ports.fresh_install().running_as(geteuid().as_raw() + 1);
 
         assert!(matches!(
-            shell_report(&ports, this_shell(), seq(1), Some(nanos_now()), &shop),
+            ShellReport::builder()
+                .pid(this_shell())
+                .stamp(seq(1))
+                .arrived(Some(nanos_now()))
+                .cwd(&shop)
+                .build()
+                .send(&ports),
             Err(ShellReportSkip::NotOwnState)
         ));
 
@@ -707,8 +866,22 @@ mod tests {
         let odd = scratch.path().join(OsStr::from_bytes(b"bad\xffdir"));
         fs::create_dir_all(&odd).unwrap();
 
-        shell_report(&ports, this_shell(), seq(1), Some(nanos_now()), &shop).unwrap();
-        shell_report(&ports, this_shell(), seq(2), Some(nanos_now()), &odd).unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(1))
+            .arrived(Some(nanos_now()))
+            .cwd(&shop)
+            .build()
+            .send(&ports)
+            .unwrap();
+        ShellReport::builder()
+            .pid(this_shell())
+            .stamp(seq(2))
+            .arrived(Some(nanos_now()))
+            .cwd(&odd)
+            .build()
+            .send(&ports)
+            .unwrap();
 
         let asked = ports.fake_service().asked();
         let Some(leave @ ServiceRequest::ShellReport { record: told, .. }) = asked.last() else {
@@ -734,7 +907,13 @@ mod tests {
         child.wait().unwrap();
 
         assert!(matches!(
-            shell_report(&ports, gone, seq(1), Some(nanos_now()), &shop),
+            ShellReport::builder()
+                .pid(gone)
+                .stamp(seq(1))
+                .arrived(Some(nanos_now()))
+                .cwd(&shop)
+                .build()
+                .send(&ports),
             Err(ShellReportSkip::UnknownShell(pid)) if pid == gone
         ));
 

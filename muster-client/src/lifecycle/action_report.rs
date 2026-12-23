@@ -1,13 +1,13 @@
 use getset::{CopyGetters, Getters};
 use muster_domain::value::ProcessName;
-use muster_protocol::service::NoticeLevel;
+use muster_protocol::service::{BatchOutcome, NoticeLevel, ProjectStatus};
 use serde::Serialize;
 use typed_builder::TypedBuilder;
 
 use crate::{
-    lifecycle::{action::Action, process_outcome::ProcessOutcome},
+    lifecycle::{action::Action, outcome::Outcome, process_outcome::ProcessOutcome},
     notices::notice_view::NoticeView,
-    status::project_identity_view::ProjectIdentityView,
+    status::{process_view::ProcessView, project_identity_view::ProjectIdentityView},
     wait::wait_end::WaitEnd,
 };
 
@@ -68,6 +68,31 @@ impl ActionReport {
     pub fn with_more(mut self, more: impl IntoIterator<Item = ProcessOutcome>) -> Self {
         self.processes.extend(more);
         self
+    }
+
+    /// The report with each autostart process `batch` found running or starting,
+    /// stopping, or paused already listed as such, with how `ps` listed it
+    /// before the request.
+    pub(crate) fn with_found_already(self, batch: &BatchOutcome, before: &ProjectStatus) -> Self {
+        let found = [
+            (batch.already_running(), Outcome::AlreadyRunning),
+            (batch.stopping(), Outcome::StillStopping),
+            (batch.paused(), Outcome::AlreadyPaused),
+        ];
+        let rows: Vec<ProcessOutcome> = found
+            .into_iter()
+            .flat_map(|(names, outcome)| {
+                names.iter().map(move |name| {
+                    ProcessOutcome::builder()
+                        .name(name.clone())
+                        .outcome(outcome)
+                        .reason(None)
+                        .status(before.process(name).map(ProcessView::from))
+                        .build()
+                })
+            })
+            .collect();
+        self.with_more(rows)
     }
 
     /// The report with the notices about `names`, which it also lists, moved

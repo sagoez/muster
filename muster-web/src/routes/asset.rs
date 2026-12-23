@@ -54,6 +54,7 @@ const ASSETS: &[(&str, &[u8])] = embed![
     "icons/brands/vite.svg",
     "icons/brands/vuedotjs.svg",
     "icons/lucide/LICENSE.txt",
+    "icons/lucide/arrow-left.svg",
     "icons/lucide/bot.svg",
     "icons/lucide/check.svg",
     "icons/lucide/circle-check.svg",
@@ -62,8 +63,11 @@ const ASSETS: &[(&str, &[u8])] = embed![
     "icons/lucide/eye-off.svg",
     "icons/lucide/folder-open.svg",
     "icons/lucide/loader-circle.svg",
+    "icons/lucide/megaphone.svg",
+    "icons/lucide/message-square.svg",
     "icons/lucide/pause.svg",
     "icons/lucide/refresh-cw.svg",
+    "icons/lucide/scroll-text.svg",
     "icons/lucide/square-terminal.svg",
     "icons/lucide/sticky-note.svg",
     "icons/lucide/triangle-alert.svg",
@@ -74,10 +78,15 @@ const ASSETS: &[(&str, &[u8])] = embed![
     "js/dock.js",
     "js/floor.js",
     "js/floors.js",
+    "js/focus.js",
     "js/format.js",
+    "js/ledger.js",
+    "js/mail.js",
+    "js/markdown.js",
     "js/marks.js",
     "js/notes.js",
     "js/pin.js",
+    "js/reader.js",
     "js/stream.js",
     "js/theme.js",
     "js/walk.js",
@@ -133,7 +142,10 @@ mod tests {
         str,
     };
 
-    use muster_domain::process::ProcessIcon;
+    use muster_domain::{
+        coordination::{LedgerKind, TodoStatus, TrackerKind},
+        process::ProcessIcon,
+    };
     use strum::IntoEnumIterator;
 
     use super::*;
@@ -159,6 +171,8 @@ mod tests {
     const PAGE_IMPORT_MARK: &str = "from \"";
     /// The page module holding the icon and author colour tables.
     const MARKS_MODULE: &str = "js/marks.js";
+    /// The page module holding the words of the ledger.
+    const LEDGER_MODULE: &str = "js/ledger.js";
     /// How a page module names a line icon: `line("<name>")`.
     const LINE_ICON_MARK: &str = "line(\"";
     /// How a page module would hand the icon helper a name it never marked.
@@ -330,6 +344,24 @@ mod tests {
                 mark.title()
             );
             assert!(marks.contains(&entry), "{MARKS_MODULE} lacks {entry:?}");
+        }
+    }
+
+    /// The page has a word for every kind of ledger entry, every standing of
+    /// a todo and every tracker.
+    #[test]
+    fn the_ledger_page_names_every_kind_and_status() {
+        let (_, ledger) = asset(LEDGER_MODULE).unwrap();
+        let ledger = str::from_utf8(ledger).unwrap();
+        let kinds = LedgerKind::iter().map(|kind| kind.to_string());
+        let statuses = TodoStatus::iter().map(|status| status.to_string());
+        for kind in TrackerKind::iter() {
+            let entry = format!("\n  \"{kind}\": \"{}\",", kind.name());
+            assert!(ledger.contains(&entry), "{LEDGER_MODULE} lacks {kind}");
+        }
+        for name in kinds.chain(statuses) {
+            let entry = format!("\n  \"{name}\": \"");
+            assert!(ledger.contains(&entry), "{LEDGER_MODULE} lacks {name}");
         }
     }
 

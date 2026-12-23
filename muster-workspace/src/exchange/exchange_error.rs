@@ -1,4 +1,5 @@
 use muster_domain::value::ProcessName;
+use serde_yaml_ng::Error as YamlError;
 use thiserror::Error;
 
 use super::{EntryError, STACK_FILE_VERSION};
@@ -22,7 +23,7 @@ pub enum ExchangeError {
         found: u64,
     },
     /// One process entry is invalid.
-    #[error("processes[{index}]{}: {source}", entry_label(name))]
+    #[error("processes[{index}]{}: {source}", Self::entry_label(name))]
     Entry {
         /// The entry's position in `processes`, from zero.
         index: usize,
@@ -47,9 +48,18 @@ pub enum ExchangeError {
     },
 }
 
-/// ` (name)` after an entry's index when it has a name, else nothing.
-fn entry_label(name: &Option<String>) -> String {
-    name.as_ref()
-        .map(|name| format!(" ({name})"))
-        .unwrap_or_default()
+impl ExchangeError {
+    /// The error for text that does not parse as a stack file.
+    pub(super) fn malformed(error: YamlError) -> Self {
+        Self::Malformed {
+            reason: error.to_string(),
+        }
+    }
+
+    /// ` (name)` after an entry's index when it has a name, else nothing.
+    fn entry_label(name: &Option<String>) -> String {
+        name.as_ref()
+            .map(|name| format!(" ({name})"))
+            .unwrap_or_default()
+    }
 }

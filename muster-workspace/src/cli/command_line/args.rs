@@ -14,9 +14,10 @@ use muster_client::OpenedState;
 use muster_domain::{
     config::SettingKey,
     constants::APP_NAME,
+    coordination::TrackerKind,
     process::{ProcessIcon, RestartPolicy, StopSignal},
     terminal_workspace::SplitDirection,
-    value::{Pid, PositiveDuration, StopGrace, printable},
+    value::{NameProblem, Pid, PositiveDuration, ProcessName, StopGrace, printable},
 };
 use muster_protocol::{
     holder::{LineLimit, MAX_LOG_LINES},
@@ -26,9 +27,8 @@ use strum::IntoEnumIterator;
 
 use crate::{
     cli::{
-        command_line::{cli_ports::CliPorts, command::Command},
-        hook::shell_init::SHELL_INIT_SUBCOMMAND,
-        mcp::{mcp_agent::McpAgent, mcp_scope::McpScope},
+        command_line::{cli_ports::CliPorts, command::Command, command_group::CommandGroup},
+        mcp::registration::mcp_agent::McpAgent,
     },
     shell::HookShell,
 };
@@ -43,33 +43,6 @@ const HELP_STYLES: Styles = Styles::styled()
     .literal(AnsiColor::Green.on_default())
     .placeholder(AnsiColor::Yellow.on_default());
 
-/// The headings the main help groups its commands under, each with its
-/// commands in the order listed. Every visible command belongs to one.
-const COMMAND_GROUPS: [(&str, &[&str]); 4] = [
-    ("Processes", &[
-        "ps", "up", "down", "start", "stop", "restart", "pause", "resume", "kill", "wait", "logs",
-        "attach", "open", "run", "view",
-    ]),
-    ("Stack", &[
-        "add", "set", "rm", "import", "export", "init", "projects",
-    ]),
-    ("Agents and coordination", &[
-        "mcp",
-        "note",
-        "todo",
-        "kv",
-        "lock",
-        "coordination",
-        "notices",
-    ]),
-    ("Setup", &[
-        "config",
-        SHELL_INIT_SUBCOMMAND,
-        "completions",
-        "doctor",
-        "service",
-    ]),
-];
 /// The heading of the main help's options.
 const OPTIONS_HEADING: &str = "Options";
 /// What the main help's last line says before the reference's address.
@@ -108,23 +81,24 @@ pub(crate) fn parse_from(line: Vec<OsString>) -> Result<Args, ParseError> {
     })
 }
 
-/// The main help's template: the usage, the commands under
-/// [`COMMAND_GROUPS`]' headings with each one's summary, the options, and a
+/// The main help's template: the usage, the commands under each
+/// [`CommandGroup`]'s heading with each one's summary, the options, and a
 /// line pointing to the reference. clap cannot group subcommands itself.
 fn main_help_template() -> String {
     let commands = Command::augment_subcommands(ClapCommand::new(APP_NAME));
-    let width = COMMAND_GROUPS
-        .iter()
-        .flat_map(|(_, names)| names.iter())
-        .map(|name| name.len())
+    let width = CommandGroup::iter()
+        .flat_map(CommandGroup::commands)
+        .map(|name| name.as_ref().len())
         .max()
         .unwrap_or_default();
     let header = HELP_STYLES.get_header();
     let literal = HELP_STYLES.get_literal();
     let mut template = String::from("{about-with-newline}\n{usage-heading} {usage}\n");
-    for (heading, names) in COMMAND_GROUPS {
+    for group in CommandGroup::iter() {
+        let heading = group.heading();
         template.push_str(&format!("\n{header}{heading}:{header:#}\n"));
-        for name in names {
+        for name in group.commands() {
+            let name = name.as_ref();
             let summary = commands
                 .find_subcommand(name)
                 .and_then(ClapCommand::get_about)
@@ -163,8 +137,9 @@ pub(super) static HOOK_SHELLS: LazyLock<Vec<String>> = LazyLock::new(variant_nam
 static SPLIT_DIRECTIONS: LazyLock<Vec<String>> = LazyLock::new(variant_names::<SplitDirection>);
 /// The agents `muster mcp add` accepts.
 static MCP_AGENTS: LazyLock<Vec<String>> = LazyLock::new(variant_names::<McpAgent>);
-/// The scopes `muster mcp add --scope` accepts.
-static MCP_SCOPES: LazyLock<Vec<String>> = LazyLock::new(variant_names::<McpScope>);
+/// The trackers `muster tracker connect` accepts.
+pub(crate) static TRACKER_KINDS: LazyLock<Vec<String>> =
+    LazyLock::new(variant_names::<TrackerKind>);
 /// What a pid argument takes.
 const PID_FORM: &str = "a process id above 1";
 
@@ -212,11 +187,6 @@ pub(crate) fn mcp_agent_parser() -> impl TypedValueParser<Value = McpAgent> {
     one_of(&MCP_AGENTS)
 }
 
-/// Parses a `muster mcp add --scope`.
-pub(crate) fn mcp_scope_parser() -> impl TypedValueParser<Value = McpScope> {
-    one_of(&MCP_SCOPES)
-}
-
 /// Parses a positive duration such as `5s` or `1m 30s`.
 ///
 /// # Errors
@@ -224,6 +194,14 @@ pub(crate) fn mcp_scope_parser() -> impl TypedValueParser<Value = McpScope> {
 pub(crate) fn positive_duration(raw: &str) -> Result<PositiveDuration, String> {
     raw.parse::<PositiveDuration>()
         .map_err(|error| error.to_string())
+}
+
+/// Parses a process name as `--after` gives it.
+///
+/// # Errors
+/// Returns why a blank name, or one holding a control character, is refused.
+pub(crate) fn process_name(raw: &str) -> Result<ProcessName, String> {
+    ProcessName::try_new(raw).map_err(|error| NameProblem::from(error).to_string())
 }
 
 /// Parses a stop grace such as `5s`, at most an hour.
@@ -537,9 +515,9 @@ mod tests {
     /// names no command that does not exist.
     #[test]
     fn the_main_help_groups_every_command_once() {
-        let mut grouped: Vec<&str> = COMMAND_GROUPS
-            .iter()
-            .flat_map(|(_, names)| names.iter().copied())
+        let mut grouped: Vec<&str> = CommandGroup::iter()
+            .flat_map(CommandGroup::commands)
+            .map(AsRef::as_ref)
             .collect();
         grouped.sort_unstable();
         let command = Args::command();

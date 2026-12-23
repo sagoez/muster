@@ -4,27 +4,37 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use crate::cli::session::{
-    pump::attach_event::AttachEvent,
-    signals::session_alarm::{SessionAlarm, mark_session_helper},
-};
+use typed_builder::TypedBuilder;
 
-/// Runs `body` on a helper thread of the attach session `alarm` belongs to,
-/// posting to `events`. A panic in it ends the session: it is recorded in
-/// `alarm`, which the session checks however full its inbox is, and posted
-/// as [`AttachEvent::HelperFailed`] when there is room, never waiting for it.
-pub fn spawn_session_thread(
+use crate::cli::session::{pump::attach_event::AttachEvent, signals::session_alarm::SessionAlarm};
+
+/// A helper thread of an attach session, before it starts.
+#[derive(TypedBuilder)]
+pub struct SessionThread {
+    /// Where it posts what it hears.
     events: SyncSender<AttachEvent>,
+    /// The session it belongs to.
     alarm: Arc<SessionAlarm>,
-    body: impl FnOnce(&SyncSender<AttachEvent>) + Send + 'static,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        mark_session_helper(Arc::clone(&alarm));
-        if panic::catch_unwind(AssertUnwindSafe(|| body(&events))).is_err() {
-            alarm.record_helper_failure();
-            let _ = events.try_send(AttachEvent::HelperFailed);
-        }
-    })
+}
+
+impl SessionThread {
+    /// Runs `body` on it, posting to its events. A panic in it ends the
+    /// session: it is recorded in the alarm, which the session checks however
+    /// full its inbox is, and posted as [`AttachEvent::HelperFailed`] when
+    /// there is room, never waiting for it.
+    pub fn spawn(
+        self,
+        body: impl FnOnce(&SyncSender<AttachEvent>) + Send + 'static,
+    ) -> JoinHandle<()> {
+        let Self { events, alarm } = self;
+        thread::spawn(move || {
+            SessionAlarm::mark_helper(Arc::clone(&alarm));
+            if panic::catch_unwind(AssertUnwindSafe(|| body(&events))).is_err() {
+                alarm.record_helper_failure();
+                let _ = events.try_send(AttachEvent::HelperFailed);
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -39,7 +49,11 @@ mod tests {
     fn a_panicking_helper_ends_its_session() {
         let (events, inbox) = sync_channel(1);
         let alarm = Arc::new(SessionAlarm::default());
-        spawn_session_thread(events, Arc::clone(&alarm), |_| panic!("a bug in a reader"))
+        SessionThread::builder()
+            .events(events)
+            .alarm(Arc::clone(&alarm))
+            .build()
+            .spawn(|_| panic!("a bug in a reader"))
             .join()
             .unwrap();
         assert!(matches!(inbox.try_recv(), Ok(AttachEvent::HelperFailed)));
@@ -48,7 +62,11 @@ mod tests {
         let (events, _inbox) = sync_channel(1);
         events.send(AttachEvent::Resized).unwrap();
         let alarm = Arc::new(SessionAlarm::default());
-        spawn_session_thread(events, Arc::clone(&alarm), |_| panic!("a bug in a reader"))
+        SessionThread::builder()
+            .events(events)
+            .alarm(Arc::clone(&alarm))
+            .build()
+            .spawn(|_| panic!("a bug in a reader"))
             .join()
             .unwrap();
         assert!(
@@ -58,7 +76,11 @@ mod tests {
 
         let (events, inbox) = sync_channel(1);
         let alarm = Arc::new(SessionAlarm::default());
-        spawn_session_thread(events, Arc::clone(&alarm), |_| {})
+        SessionThread::builder()
+            .events(events)
+            .alarm(Arc::clone(&alarm))
+            .build()
+            .spawn(|_| {})
             .join()
             .unwrap();
         assert!(inbox.try_recv().is_err());

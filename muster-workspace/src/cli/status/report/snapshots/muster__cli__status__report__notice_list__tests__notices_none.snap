@@ -1,0 +1,6 @@
+---
+source: muster-workspace/src/cli/status/report/notice_list.rs
+expression: "plain(&notices_rows(&shop_project(), &[], now))"
+---
+/home/me/shop
+◇ no notices

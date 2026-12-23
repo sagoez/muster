@@ -5,6 +5,8 @@ use serde::Serialize;
 use serde_json::Value;
 use typed_builder::TypedBuilder;
 
+#[cfg(test)]
+use crate::cli::rows::report::Report;
 use crate::cli::{failure::error::CliError, rows::row::Row};
 
 /// What a coordination command answers: the rows a person reads, and the
@@ -16,6 +18,9 @@ pub struct Answer {
     rows: Vec<Row>,
     /// The JSON shown with it.
     json: Value,
+    /// Whether part of the command failed, so it ends with a failed action's
+    /// code after printing.
+    failed: bool,
 }
 
 impl Answer {
@@ -26,6 +31,23 @@ impl Answer {
     pub fn of(rows: Vec<Row>, view: &impl Serialize) -> Result<Self, CliError> {
         let json = serde_json::to_value(view)
             .map_err(|error| CliError::Output(io::Error::other(error)))?;
-        Ok(Self { rows, json })
+        Ok(Self {
+            rows,
+            json,
+            failed: false,
+        })
+    }
+
+    /// This answer, ended with a failed action's code once printed.
+    #[must_use]
+    pub fn failing(mut self) -> Self {
+        self.failed = true;
+        self
+    }
+
+    /// The rows as the plain layout prints them; what the tests compare.
+    #[cfg(test)]
+    pub fn shown(&self) -> String {
+        Report::new("", self.rows.clone()).plain()
     }
 }

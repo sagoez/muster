@@ -47,7 +47,12 @@ const ICON_COLORS = {
 /** The icon a process with an unknown slug wears. */
 const FALLBACK_ICON = "terminal";
 
-/** The mark, colour and title of each note author, by its kind. */
+/** The kind of the person at the CLI, who writes as no agent: the `human` key of AUTHORS. */
+export const HUMAN_AUTHOR = "human";
+/**
+ * The mark, colour and title of each note author, by its kind. Keys are
+ * written out, as the Rust test matches each entry's text.
+ */
 const AUTHORS = {
   claude: { asset: "icons/brands/claude.svg", color: "#d97757", title: "Claude" },
   codex: { asset: "icons/lucide/bot.svg", color: "#10a37f", title: "Codex" },
@@ -67,6 +72,8 @@ export const ROOMS = [
 ];
 /** Each room by its id. */
 export const ROOM = Object.fromEntries(ROOMS.map((room) => [room.id, room]));
+/** The reader's tabs, by the id the reader wears on each and the chip opening it is named for. */
+export const PANEL = Object.freeze({ notes: "notes", ledger: "ledger", mail: "mail" });
 
 /** What a mark says of its process on the card, in place of its room's word. */
 export const MARK_WORDS = { paused: "Paused", muted: "Unsupervised", quiet: "Stopping" };

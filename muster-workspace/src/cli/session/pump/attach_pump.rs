@@ -260,7 +260,7 @@ impl<'a> AttachPump<'a> {
                 self.forward(scanned.forward().clone())?;
                 Ok(scanned.detached().then_some(AttachEnd::Detached))
             },
-            AttachEvent::InputClosed => Ok(Some(await_hangup(inbox))),
+            AttachEvent::InputClosed => Ok(Some(Self::await_hangup(inbox))),
             AttachEvent::Holder(HolderMessage::Output { bytes, .. }) => {
                 self.screen.write(&bytes).map_err(CliError::Terminal)?;
                 Ok(None)
@@ -364,21 +364,21 @@ impl<'a> AttachPump<'a> {
             source,
         }
     }
-}
 
-/// How a session whose input closed ends: by the signal that ended the
-/// client when one comes within [`HANGUP_WAIT`], as a hangup's does; by the
-/// process's exit when that comes instead; as a detach otherwise.
-fn await_hangup(inbox: &Receiver<AttachEvent>) -> AttachEnd {
-    let deadline = Instant::now() + HANGUP_WAIT;
-    let mut exited = None;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match inbox.recv_timeout(left) {
-            Ok(AttachEvent::Ended(signal)) => return AttachEnd::Signalled(signal),
-            Ok(AttachEvent::Holder(HolderMessage::Exited(outcome))) => exited = Some(outcome),
-            Ok(_) => {},
-            Err(_) => return exited.map_or(AttachEnd::Detached, AttachEnd::Exited),
+    /// How a session whose input closed ends: by the signal that ended the
+    /// client when one comes within [`HANGUP_WAIT`], as a hangup's does; by the
+    /// process's exit when that comes instead; as a detach otherwise.
+    fn await_hangup(inbox: &Receiver<AttachEvent>) -> AttachEnd {
+        let deadline = Instant::now() + HANGUP_WAIT;
+        let mut exited = None;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match inbox.recv_timeout(left) {
+                Ok(AttachEvent::Ended(signal)) => return AttachEnd::Signalled(signal),
+                Ok(AttachEvent::Holder(HolderMessage::Exited(outcome))) => exited = Some(outcome),
+                Ok(_) => {},
+                Err(_) => return exited.map_or(AttachEnd::Detached, AttachEnd::Exited),
+            }
         }
     }
 }

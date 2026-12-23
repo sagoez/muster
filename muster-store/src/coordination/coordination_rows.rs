@@ -1,25 +1,33 @@
+use std::str;
+
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        Author, Claim, ClaimState, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock,
-        LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody,
-        NoteHeader, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoClaim, TodoDeps,
-        TodoId, TodoLease, TodoStatus, TodoTitle, TodoUpdate,
+        AgentId, Author, Claim, ClaimState, EntryPage, EntryPosition, KeyValue, KvKey, KvValue,
+        Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle,
+        NoteBody, NoteBodyBytes, NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId,
+        Todo, TodoChange, TodoClaim, TodoDeps, TodoId, TodoLease, TodoStatus, TodoTitle,
+        TodoUpdate, TodoWait, WaitAction, Written,
     },
     port::CoordinationStore,
     value::{EpochSeconds, ProjectRoot},
 };
 use muster_os::clock::epoch_now;
-use rusqlite::{Connection, OptionalExtension, Params, Row, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 
 use crate::{
-    coordination::lock_rows,
-    sqlite_store::{SqliteStore, corrupt, db_error, epoch_from_secs, epoch_param, refused},
-    state::project_rows::require_project,
+    coordination::{
+        lock_rows::LockRows,
+        notice_reason::NoticeReason,
+        waiter_rows::{NoticeScope, WaiterRows},
+    },
+    sql::{AUTHOR, BindInteger, Field, FromRow, ReadRows},
+    sqlite_store::SqliteStore,
+    state::project_rows::ProjectRows,
     store_error::StoreError,
 };
 
-/// Selects the scratchpad columns [`scratchpad_from_row`] reads by name.
+/// Selects the scratchpad columns [`Scratchpad`] reads by name.
 const SELECT_SCRATCHPAD: &str = "SELECT key, body, author, updated_at FROM scratchpads";
 /// One page of a project's note headers by write order after a position:
 /// `:project`, `:after` and `:limit` bind it.
@@ -31,11 +39,37 @@ WHERE project_id = :project AND rowid > :after ORDER BY rowid LIMIT :limit";
 const KV_PAGE: &str = "\
 SELECT rowid AS position, key, value, author, updated_at FROM kv \
 WHERE project_id = :project AND rowid > :after ORDER BY rowid LIMIT :limit";
+/// At most `:limit` of a project's notes, the most recently written first,
+/// each with the first `:bytes` bytes of its body and the whole body's
+/// length in bytes, both read as a blob, as SQLite's text functions stop at
+/// a NUL: `:project`, `:limit` and `:bytes` bind it. The subquery sorts
+/// every note of the project and picks the rows first, so only those are
+/// cut and measured. An empty body's start is an empty blob, as SQLite's
+/// `substr` of one is NULL. Of notes written within one second, the clock's
+/// grain, the one first written later comes first.
+const RECENT_NOTES: &str = "\
+SELECT key, coalesce(substr(CAST(body AS BLOB), 1, :bytes), x'') AS body_start, \
+length(CAST(body AS BLOB)) AS body_bytes, author, updated_at FROM scratchpads \
+WHERE rowid IN (SELECT rowid FROM scratchpads WHERE project_id = :project \
+ORDER BY updated_at DESC, rowid DESC LIMIT :limit) \
+ORDER BY updated_at DESC, rowid DESC";
+/// The most bytes a character takes in UTF-8.
+const MAX_CHAR_BYTES: usize = 4;
+/// What a stored note body is called in a refusal.
+const NOTE_BODY: &str = "note body";
+/// What a stored note body's length is called in a refusal.
+const NOTE_BODY_LENGTH: &str = "note body length";
+/// What a stored note key is called in a refusal.
+const SCRATCHPAD_KEY: &str = "scratchpad key";
+/// Picks at most `:limit` of a project's todos not done, in creation order,
+/// after the [`TODO_COLUMNS`] selected: `:project` and `:limit` bind it.
+const OPEN_TODOS: &str =
+    "FROM todos WHERE project_id = :project AND status <> 'done' ORDER BY rowid LIMIT :limit";
 /// The position a page starts after when none is given: before every row.
 const PAGE_START: i64 = 0;
-/// The columns [`todo_from_row`] reads, in order.
+/// The columns [`Todo`] reads, in order.
 const TODO_COLUMNS: &str = "id, title, status, deps, author, updated_at, owner, claimed_until";
-/// Selects the key-value columns [`key_value_from_row`] reads by name.
+/// Selects the key-value columns [`KeyValue`] reads by name.
 const SELECT_KV: &str = "SELECT key, value, author, updated_at FROM kv";
 /// Claims the todo `:id` for `:me` when it is pending, its lease ran out, or
 /// `:me` already holds it; run with `RETURNING` [`TODO_COLUMNS`].
@@ -58,329 +92,431 @@ WHERE t.project_id = :project \
       WHERE dep.status <> 'done') \
 ORDER BY t.rowid LIMIT 1";
 
-/// A row's stored write time, which the store only ever stamps from the
-/// clock.
-fn updated_at(row: &Row) -> Result<EpochSeconds, ConfigError> {
-    epoch_from_secs("write time", row.get("updated_at").map_err(db_error)?)
+impl FromRow for Scratchpad {
+    /// Reads a [`SELECT_SCRATCHPAD`] row.
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let key: String = row.get("key").map_err(StoreError::sqlite)?;
+        let body: String = row.get("body").map_err(StoreError::sqlite)?;
+        let author: String = row.get("author").map_err(StoreError::sqlite)?;
+        Ok(Scratchpad::builder()
+            .key(
+                ScratchpadKey::try_new(key)
+                    .map_err(|error| Field(SCRATCHPAD_KEY).refused(&error))?,
+            )
+            .body(body)
+            .author(Field(AUTHOR).author(&author)?)
+            .updated_at(EntryRows::updated_at(row)?)
+            .build())
+    }
 }
 
-/// The author a stored label names; a blank one is a corrupt row.
-pub(super) fn author_from(label: &str) -> Result<Author, ConfigError> {
-    Author::from_label(label).map_err(|error| corrupt("author", error))
+impl FromRow for Todo {
+    /// Reads a todo row selected as [`TODO_COLUMNS`].
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let id: String = row.get("id").map_err(StoreError::sqlite)?;
+        let title: String = row.get("title").map_err(StoreError::sqlite)?;
+        let status: String = row.get("status").map_err(StoreError::sqlite)?;
+        let deps: String = row.get("deps").map_err(StoreError::sqlite)?;
+        let author: String = row.get("author").map_err(StoreError::sqlite)?;
+        let owner: Option<String> = row.get("owner").map_err(StoreError::sqlite)?;
+        let claimed_until: Option<i64> = row.get("claimed_until").map_err(StoreError::sqlite)?;
+        let claim = match owner.zip(claimed_until) {
+            Some((owner, until)) => Some(
+                TodoClaim::builder()
+                    .owner(Field(AUTHOR).author(&owner)?)
+                    .claimed_until(Field("todo lease").epoch(until)?)
+                    .build(),
+            ),
+            None => None,
+        };
+        Ok(Todo::builder()
+            .id(TodoId::try_new(id).map_err(|error| Field("todo id").refused(&error))?)
+            .title(TodoTitle::try_new(title).map_err(|error| Field("todo title").refused(&error))?)
+            .status(
+                status
+                    .parse()
+                    .map_err(|error| Field("todo status").refused(&error))?,
+            )
+            .deps(serde_json::from_str(&deps).map_err(|error| Field("todo deps").corrupt(error))?)
+            .claim(claim)
+            .author(Field(AUTHOR).author(&author)?)
+            .updated_at(EntryRows::updated_at(row)?)
+            .build())
+    }
 }
 
-/// Serializes a todo's dependency ids to the JSON stored in `deps`.
-fn deps_json(deps: &[TodoId]) -> Result<String, ConfigError> {
-    Ok(serde_json::to_string(deps).map_err(StoreError::Encode)?)
+impl FromRow for KeyValue {
+    /// Reads a [`SELECT_KV`] row.
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let key: String = row.get("key").map_err(StoreError::sqlite)?;
+        let value: String = row.get("value").map_err(StoreError::sqlite)?;
+        let author: String = row.get("author").map_err(StoreError::sqlite)?;
+        Ok(KeyValue::builder()
+            .key(KvKey::try_new(key).map_err(|error| Field("kv key").refused(&error))?)
+            .value(value)
+            .author(Field(AUTHOR).author(&author)?)
+            .updated_at(EntryRows::updated_at(row)?)
+            .build())
+    }
 }
 
-/// Reads a [`SELECT_SCRATCHPAD`] row.
-fn scratchpad_from_row(row: &Row) -> Result<Scratchpad, ConfigError> {
-    let key: String = row.get("key").map_err(db_error)?;
-    let body: String = row.get("body").map_err(db_error)?;
-    let author: String = row.get("author").map_err(db_error)?;
-    Ok(Scratchpad::builder()
-        .key(ScratchpadKey::try_new(key).map_err(|error| refused("scratchpad key", &error))?)
-        .body(body)
-        .author(author_from(&author)?)
-        .updated_at(updated_at(row)?)
-        .build())
-}
-
-/// Reads a todo row selected as [`TODO_COLUMNS`].
-fn todo_from_row(row: &Row) -> Result<Todo, ConfigError> {
-    let id: String = row.get("id").map_err(db_error)?;
-    let title: String = row.get("title").map_err(db_error)?;
-    let status: String = row.get("status").map_err(db_error)?;
-    let deps: String = row.get("deps").map_err(db_error)?;
-    let author: String = row.get("author").map_err(db_error)?;
-    let owner: Option<String> = row.get("owner").map_err(db_error)?;
-    let claimed_until: Option<i64> = row.get("claimed_until").map_err(db_error)?;
-    let claim = match owner.zip(claimed_until) {
-        Some((owner, until)) => Some(
-            TodoClaim::builder()
-                .owner(author_from(&owner)?)
-                .claimed_until(epoch_from_secs("todo lease", until)?)
+impl FromRow for (EntryPosition, NoteHeader) {
+    /// Reads a [`SCRATCHPAD_PAGE`] row.
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let key: String = row.get("key").map_err(StoreError::sqlite)?;
+        let author: String = row.get("author").map_err(StoreError::sqlite)?;
+        Ok((
+            EntryRows::position(row)?,
+            NoteHeader::builder()
+                .key(
+                    ScratchpadKey::try_new(key)
+                        .map_err(|error| Field(SCRATCHPAD_KEY).refused(&error))?,
+                )
+                .author(Field(AUTHOR).author(&author)?)
+                .updated_at(EntryRows::updated_at(row)?)
                 .build(),
-        ),
-        None => None,
-    };
-    Ok(Todo::builder()
-        .id(TodoId::try_new(id).map_err(|error| refused("todo id", &error))?)
-        .title(TodoTitle::try_new(title).map_err(|error| refused("todo title", &error))?)
-        .status(
-            status
-                .parse()
-                .map_err(|error| refused("todo status", &error))?,
-        )
-        .deps(serde_json::from_str(&deps).map_err(|error| corrupt("todo deps", error))?)
-        .claim(claim)
-        .author(author_from(&author)?)
-        .updated_at(updated_at(row)?)
-        .build())
-}
-
-/// Reads a [`SELECT_KV`] row.
-fn key_value_from_row(row: &Row) -> Result<KeyValue, ConfigError> {
-    let key: String = row.get("key").map_err(db_error)?;
-    let value: String = row.get("value").map_err(db_error)?;
-    let author: String = row.get("author").map_err(db_error)?;
-    Ok(KeyValue::builder()
-        .key(KvKey::try_new(key).map_err(|error| refused("kv key", &error))?)
-        .value(value)
-        .author(author_from(&author)?)
-        .updated_at(updated_at(row)?)
-        .build())
-}
-
-/// The stored write-order position of a [`SCRATCHPAD_PAGE`] or [`KV_PAGE`]
-/// row.
-fn position(row: &Row) -> Result<EntryPosition, ConfigError> {
-    let position: i64 = row.get("position").map_err(db_error)?;
-    EntryPosition::try_new(position).map_err(|error| refused("entry position", &error))
-}
-
-/// Reads a [`SCRATCHPAD_PAGE`] row.
-fn note_header_from_row(row: &Row) -> Result<(EntryPosition, NoteHeader), ConfigError> {
-    let key: String = row.get("key").map_err(db_error)?;
-    let author: String = row.get("author").map_err(db_error)?;
-    Ok((
-        position(row)?,
-        NoteHeader::builder()
-            .key(ScratchpadKey::try_new(key).map_err(|error| refused("scratchpad key", &error))?)
-            .author(author_from(&author)?)
-            .updated_at(updated_at(row)?)
-            .build(),
-    ))
-}
-
-/// One page of `sql` ([`SCRATCHPAD_PAGE`] or [`KV_PAGE`]) for project
-/// `project_id` after `after`, read one past `limit`, mapped with `map`.
-fn page<T>(
-    conn: &Connection,
-    sql: &str,
-    project_id: i64,
-    after: Option<EntryPosition>,
-    limit: usize,
-    map: impl Fn(&Row) -> Result<(EntryPosition, T), ConfigError>,
-) -> Result<EntryPage<T>, ConfigError> {
-    let rows = collect(
-        conn,
-        sql,
-        named_params! {
-            ":project": project_id,
-            ":after": after.map_or(PAGE_START, EntryPosition::into_inner),
-            ":limit": i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX),
-        },
-        map,
-    )?;
-    Ok(EntryPage::of(rows, limit))
-}
-
-/// The key column of every row `sql` selects for project `project_id`, each
-/// checked by `parse`.
-fn keys<K>(
-    conn: &Connection,
-    sql: &str,
-    project_id: i64,
-    parse: impl Fn(String) -> Result<K, ConfigError>,
-) -> Result<Vec<K>, ConfigError> {
-    collect(conn, sql, params![project_id], |row| {
-        parse(row.get("key").map_err(db_error)?)
-    })
-}
-
-/// Every row `sql` selects with `values`, mapped with `map`.
-pub(super) fn collect<T>(
-    conn: &Connection,
-    sql: &str,
-    values: impl Params,
-    map: impl Fn(&Row) -> Result<T, ConfigError>,
-) -> Result<Vec<T>, ConfigError> {
-    let mut statement = conn.prepare(sql).map_err(db_error)?;
-    let mut rows = statement.query(values).map_err(db_error)?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(db_error)? {
-        out.push(map(row)?);
+        ))
     }
-    Ok(out)
 }
 
-/// Writes a scratchpad with the author and time it carries; a rewrite keeps
-/// the note's place in write order, so a listing cursor stays valid.
-fn put_scratchpad(
-    conn: &Connection,
+/// One project's notes, key-value entries and todos, reached inside one
+/// transaction.
+#[derive(Clone, Copy)]
+pub(super) struct EntryRows<'a> {
+    /// The transaction every statement runs in.
+    conn: &'a Connection,
+    /// The row id of the project.
     project_id: i64,
-    note: &Scratchpad,
-) -> Result<(), ConfigError> {
-    conn.execute(
-        "INSERT INTO scratchpads (project_id, key, body, author, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT (project_id, key) DO UPDATE SET \
-         body = excluded.body, author = excluded.author, updated_at = excluded.updated_at",
-        params![
-            project_id,
-            note.key().as_ref(),
-            note.body(),
-            note.author().label(),
-            epoch_param(*note.updated_at())
-        ],
-    )
-    .map_err(db_error)?;
-    Ok(())
 }
 
-/// A todo's claim as its `owner` and `claimed_until` columns.
-fn claim_columns(todo: &Todo) -> (Option<&str>, Option<i64>) {
-    todo.claim().as_ref().map_or((None, None), |claim| {
-        (
-            Some(claim.owner().label()),
-            Some(epoch_param(*claim.claimed_until())),
-        )
-    })
-}
-
-/// Writes a todo with the author, time and claim it carries; a rewrite keeps
-/// the todo's place in creation order, so a re-import never reorders todos.
-fn put_todo(conn: &Connection, project_id: i64, todo: &Todo) -> Result<(), ConfigError> {
-    let (owner, claimed_until) = claim_columns(todo);
-    conn.execute(
-        "INSERT INTO todos \
-         (project_id, id, title, status, deps, author, updated_at, owner, claimed_until) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-         ON CONFLICT (project_id, id) DO UPDATE SET \
-         title = excluded.title, status = excluded.status, deps = excluded.deps, \
-         author = excluded.author, updated_at = excluded.updated_at, owner = excluded.owner, \
-         claimed_until = excluded.claimed_until",
-        params![
-            project_id,
-            todo.id().as_ref(),
-            todo.title().as_ref(),
-            todo.status().to_string(),
-            deps_json(todo.deps())?,
-            todo.author().label(),
-            epoch_param(*todo.updated_at()),
-            owner,
-            claimed_until
-        ],
-    )
-    .map_err(db_error)?;
-    Ok(())
-}
-
-/// Rewrites the mutable fields of a stored todo in place, keeping its place
-/// in creation order.
-fn rewrite_todo(conn: &Connection, project_id: i64, todo: &Todo) -> Result<(), ConfigError> {
-    let (owner, claimed_until) = claim_columns(todo);
-    conn.execute(
-        "UPDATE todos SET title = ?1, status = ?2, author = ?3, updated_at = ?4, owner = ?5, \
-         claimed_until = ?6 WHERE project_id = ?7 AND id = ?8",
-        params![
-            todo.title().as_ref(),
-            todo.status().to_string(),
-            todo.author().label(),
-            epoch_param(*todo.updated_at()),
-            owner,
-            claimed_until,
-            project_id,
-            todo.id().as_ref()
-        ],
-    )
-    .map_err(db_error)?;
-    Ok(())
-}
-
-/// The todo `id` of project `project_id`, if present.
-fn find_todo(conn: &Connection, project_id: i64, id: &TodoId) -> Result<Option<Todo>, ConfigError> {
-    Ok(collect(
-        conn,
-        &format!("SELECT {TODO_COLUMNS} FROM todos WHERE project_id = ?1 AND id = ?2"),
-        params![project_id, id.as_ref()],
-        todo_from_row,
-    )?
-    .pop())
-}
-
-/// Claims the todo `id` of project `project_id` for `me` until `until`, or
-/// says why it cannot be.
-fn claim_by_id(
-    conn: &Connection,
-    project_id: i64,
-    me: &Author,
-    id: &TodoId,
-    until: EpochSeconds,
-    now: EpochSeconds,
-) -> Result<Claim, ConfigError> {
-    let claimed = collect(
-        conn,
-        &format!("{CLAIM_BY_ID} RETURNING {TODO_COLUMNS}"),
-        named_params! {
-            ":project": project_id,
-            ":id": id.as_ref(),
-            ":me": me.label(),
-            ":until": epoch_param(until),
-            ":now": epoch_param(now),
-        },
-        todo_from_row,
-    )?
-    .pop();
-    if let Some(todo) = claimed {
-        return Ok(Claim::Claimed(todo));
+impl<'a> EntryRows<'a> {
+    /// The rows reached through `conn` of the project `project_id`.
+    pub(super) fn new(conn: &'a Connection, project_id: i64) -> Self {
+        Self { conn, project_id }
     }
-    let Some(todo) = find_todo(conn, project_id, id)? else {
-        return Ok(Claim::Missing);
-    };
-    Ok(match todo.claim_state(now) {
-        ClaimState::Held { owner, expires_in } => Claim::HeldBy {
-            owner: owner.clone(),
-            expires_in,
-        },
-        ClaimState::Unclaimed | ClaimState::Stale { .. } => Claim::Unavailable(todo),
-    })
-}
 
-/// Writes a key-value with the author and time it carries; a rewrite keeps
-/// the entry's place in write order, so a listing cursor stays valid.
-fn put_value(conn: &Connection, project_id: i64, entry: &KeyValue) -> Result<(), ConfigError> {
-    conn.execute(
-        "INSERT INTO kv (project_id, key, value, author, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT (project_id, key) DO UPDATE SET \
-         value = excluded.value, author = excluded.author, updated_at = excluded.updated_at",
-        params![
-            project_id,
-            entry.key().as_ref(),
-            entry.value(),
-            entry.author().label(),
-            epoch_param(*entry.updated_at())
-        ],
-    )
-    .map_err(db_error)?;
-    Ok(())
-}
+    /// The rows of the project registered at `root`.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::UnknownProject`] when `root` is not registered.
+    fn of(conn: &'a Connection, root: &ProjectRoot) -> Result<Self, ConfigError> {
+        let (project_id, _) = ProjectRows::new(conn).require(root)?;
+        Ok(Self::new(conn, project_id))
+    }
 
-/// Deletes the row `sql` names by project and key. Returns whether one went.
-fn delete_one(
-    conn: &Connection,
-    sql: &str,
-    project_id: i64,
-    key: &str,
-) -> Result<bool, ConfigError> {
-    let removed = conn
-        .execute(sql, params![project_id, key])
-        .map_err(db_error)?;
-    Ok(removed > 0)
+    /// Writes a scratchpad with the author and time it carries; a rewrite keeps
+    /// the note's place in write order, so a listing cursor stays valid.
+    fn put_scratchpad(&self, note: &Scratchpad) -> Result<(), ConfigError> {
+        self.conn
+            .execute(
+                "INSERT INTO scratchpads (project_id, key, body, author, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (project_id, key) DO UPDATE SET \
+             body = excluded.body, author = excluded.author, updated_at = excluded.updated_at",
+                params![
+                    self.project_id,
+                    note.key().as_ref(),
+                    note.body(),
+                    note.author().label(),
+                    (*note.updated_at()).bound()
+                ],
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
+    /// Writes a todo with the author, time and claim it carries; a rewrite keeps
+    /// the todo's place in creation order, so a re-import never reorders todos.
+    fn put_todo(&self, todo: &Todo) -> Result<(), ConfigError> {
+        let (owner, claimed_until) = Self::claim_columns(todo);
+        self.conn
+            .execute(
+                "INSERT INTO todos \
+             (project_id, id, title, status, deps, author, updated_at, owner, claimed_until) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT (project_id, id) DO UPDATE SET \
+             title = excluded.title, status = excluded.status, deps = excluded.deps, \
+             author = excluded.author, updated_at = excluded.updated_at, owner = excluded.owner, \
+             claimed_until = excluded.claimed_until",
+                params![
+                    self.project_id,
+                    todo.id().as_ref(),
+                    todo.title().as_ref(),
+                    todo.status().to_string(),
+                    Self::deps_json(todo.deps())?,
+                    todo.author().label(),
+                    (*todo.updated_at()).bound(),
+                    owner,
+                    claimed_until
+                ],
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
+    /// Rewrites the mutable fields of a stored todo in place, keeping its place
+    /// in creation order.
+    fn rewrite_todo(&self, todo: &Todo) -> Result<(), ConfigError> {
+        let (owner, claimed_until) = Self::claim_columns(todo);
+        self.conn.execute(
+            "UPDATE todos SET title = ?1, status = ?2, author = ?3, updated_at = ?4, owner = ?5, \
+             claimed_until = ?6 WHERE project_id = ?7 AND id = ?8",
+            params![
+                todo.title().as_ref(),
+                todo.status().to_string(),
+                todo.author().label(),
+                (*todo.updated_at()).bound(),
+                owner,
+                claimed_until,
+                self.project_id,
+                todo.id().as_ref()
+            ],
+        )
+        .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
+    /// The todo `id` of the project, if present.
+    pub(super) fn find_todo(&self, id: &TodoId) -> Result<Option<Todo>, ConfigError> {
+        self.read_todo(id)?.transpose()
+    }
+
+    /// The todo `id` of the project, a row that does not read as one
+    /// standing as its own error.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the table cannot be read.
+    fn read_todo(&self, id: &TodoId) -> Result<Option<Result<Todo, ConfigError>>, ConfigError> {
+        Ok(self
+            .conn
+            .read_rows(
+                &format!("SELECT {TODO_COLUMNS} FROM todos WHERE project_id = ?1 AND id = ?2"),
+                params![self.project_id, id.as_ref()],
+                |row| Ok(Todo::from_row(row)),
+            )?
+            .pop())
+    }
+
+    /// Every todo of the project, in creation order.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the todos cannot be read.
+    pub(super) fn project_todos(&self) -> Result<Vec<Todo>, ConfigError> {
+        self.conn.read_rows(
+            &format!("SELECT {TODO_COLUMNS} FROM todos WHERE project_id = ?1 ORDER BY rowid"),
+            params![self.project_id],
+            Todo::from_row,
+        )
+    }
+
+    /// Claims the todo `id` of the project for `me` until `until`, or
+    /// says why it cannot be.
+    fn claim_by_id(
+        &self,
+        me: &Author,
+        id: &TodoId,
+        until: EpochSeconds,
+        now: EpochSeconds,
+    ) -> Result<Claim, ConfigError> {
+        let claimed = self
+            .conn
+            .read_rows(
+                &format!("{CLAIM_BY_ID} RETURNING {TODO_COLUMNS}"),
+                named_params! {
+                    ":project": self.project_id,
+                    ":id": id.as_ref(),
+                    ":me": me.label(),
+                    ":until": until.bound(),
+                    ":now": now.bound(),
+                },
+                Todo::from_row,
+            )?
+            .pop();
+        if let Some(todo) = claimed {
+            return Ok(Claim::Claimed(todo));
+        }
+        let Some(todo) = self.find_todo(id)? else {
+            return Ok(Claim::Missing);
+        };
+        Ok(match todo.claim_state(now) {
+            ClaimState::Held { owner, expires_in } => Claim::HeldBy {
+                owner: owner.clone(),
+                expires_in,
+            },
+            ClaimState::Unclaimed | ClaimState::Stale { .. } => Claim::Unavailable(todo),
+        })
+    }
+
+    /// Claims the oldest todo of the project claimable without naming it for
+    /// `me` until `until`, or says nothing is.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the todos cannot be read or written.
+    fn claim_next(
+        &self,
+        me: &Author,
+        until: EpochSeconds,
+        now: EpochSeconds,
+    ) -> Result<Claim, ConfigError> {
+        let next: Option<String> = self
+            .conn
+            .query_row(
+                NEXT_CLAIMABLE,
+                named_params! { ":project": self.project_id, ":now": now.bound() },
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::sqlite)?;
+        match next {
+            None => Ok(Claim::NothingClaimable),
+            Some(next) => {
+                let next =
+                    TodoId::try_new(next).map_err(|error| Field("todo id").refused(&error))?;
+                self.claim_by_id(me, &next, until, now)
+            },
+        }
+    }
+
+    /// Writes a key-value with the author and time it carries; a rewrite keeps
+    /// the entry's place in write order, so a listing cursor stays valid.
+    fn put_value(&self, entry: &KeyValue) -> Result<(), ConfigError> {
+        self.conn
+            .execute(
+                "INSERT INTO kv (project_id, key, value, author, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (project_id, key) DO UPDATE SET \
+             value = excluded.value, author = excluded.author, updated_at = excluded.updated_at",
+                params![
+                    self.project_id,
+                    entry.key().as_ref(),
+                    entry.value(),
+                    entry.author().label(),
+                    (*entry.updated_at()).bound()
+                ],
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
+    /// Serializes a todo's dependency ids to the JSON stored in `deps`.
+    fn deps_json(deps: &[TodoId]) -> Result<String, ConfigError> {
+        Ok(serde_json::to_string(deps).map_err(StoreError::Encode)?)
+    }
+
+    /// A todo's claim as its `owner` and `claimed_until` columns.
+    fn claim_columns(todo: &Todo) -> (Option<&str>, Option<i64>) {
+        todo.claim().as_ref().map_or((None, None), |claim| {
+            (
+                Some(claim.owner().label()),
+                Some((*claim.claimed_until()).bound()),
+            )
+        })
+    }
+
+    /// A row's stored write time, which the store only ever stamps from the
+    /// clock.
+    fn updated_at(row: &Row) -> Result<EpochSeconds, ConfigError> {
+        Field("write time").epoch(row.get("updated_at").map_err(StoreError::sqlite)?)
+    }
+
+    /// Reads a [`RECENT_NOTES`] row, its body cut to its first `chars`
+    /// characters.
+    ///
+    /// # Errors
+    /// Returns a corrupt-row failure for a body that is not UTF-8, or any field
+    /// that does not read.
+    fn note_preview_from_row(row: &Row, chars: usize) -> Result<NotePreview, ConfigError> {
+        let key: String = row.get("key").map_err(StoreError::sqlite)?;
+        let start: Vec<u8> = row.get("body_start").map_err(StoreError::sqlite)?;
+        let body_bytes: i64 = row.get("body_bytes").map_err(StoreError::sqlite)?;
+        let author: String = row.get("author").map_err(StoreError::sqlite)?;
+        let body_bytes =
+            usize::try_from(body_bytes).map_err(|error| Field(NOTE_BODY_LENGTH).refused(&error))?;
+        let text = match str::from_utf8(&start) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() && start.len() < body_bytes => {
+                str::from_utf8(&start[..error.valid_up_to()])
+                    .map_err(|error| Field(NOTE_BODY).corrupt(error))?
+            },
+            Err(error) => return Err(Field(NOTE_BODY).corrupt(error)),
+        };
+        let end = text
+            .char_indices()
+            .nth(chars)
+            .map_or(text.len(), |(index, _)| index);
+        Ok(NotePreview::builder()
+            .key(
+                ScratchpadKey::try_new(key)
+                    .map_err(|error| Field(SCRATCHPAD_KEY).refused(&error))?,
+            )
+            .body_start(
+                NoteBody::try_new(&text[..end])
+                    .map_err(|error| Field(NOTE_BODY).refused(&error))?,
+            )
+            .body_bytes(NoteBodyBytes::new(body_bytes))
+            .author(Field(AUTHOR).author(&author)?)
+            .updated_at(Self::updated_at(row)?)
+            .build())
+    }
+
+    /// The stored write-order position of a [`SCRATCHPAD_PAGE`] or [`KV_PAGE`]
+    /// row.
+    fn position(row: &Row) -> Result<EntryPosition, ConfigError> {
+        let position: i64 = row.get("position").map_err(StoreError::sqlite)?;
+        EntryPosition::try_new(position).map_err(|error| Field("entry position").refused(&error))
+    }
+
+    /// One page of `sql` ([`SCRATCHPAD_PAGE`] or [`KV_PAGE`]) for the project
+    /// after `after`, read one past `limit`, mapped with `map`.
+    fn page<T>(
+        &self,
+        sql: &str,
+        after: Option<EntryPosition>,
+        limit: usize,
+        map: impl Fn(&Row) -> Result<(EntryPosition, T), ConfigError>,
+    ) -> Result<EntryPage<T>, ConfigError> {
+        let rows = self.conn.read_rows(
+            sql,
+            named_params! {
+                ":project": self.project_id,
+                ":after": after.map_or(PAGE_START, EntryPosition::into_inner),
+                ":limit": limit.saturating_add(1).bound(),
+            },
+            map,
+        )?;
+        Ok(EntryPage::of(rows, limit))
+    }
+
+    /// The key column of every row `sql` selects for the project, each
+    /// checked by `parse`.
+    fn keys<K>(
+        &self,
+        sql: &str,
+        parse: impl Fn(String) -> Result<K, ConfigError>,
+    ) -> Result<Vec<K>, ConfigError> {
+        self.conn.read_rows(sql, params![self.project_id], |row| {
+            parse(row.get("key").map_err(StoreError::sqlite)?)
+        })
+    }
+
+    /// Deletes the row `sql` names by project and key. Returns whether one went.
+    fn delete_one(&self, sql: &str, key: &str) -> Result<bool, ConfigError> {
+        let removed = self
+            .conn
+            .execute(sql, params![self.project_id, key])
+            .map_err(StoreError::sqlite)?;
+        Ok(removed > 0)
+    }
 }
 
 impl CoordinationStore for SqliteStore {
     fn scratchpads(&self, project: &ProjectRoot) -> Result<Vec<Scratchpad>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            collect(
-                conn,
+            let entries = EntryRows::of(conn, project)?;
+            conn.read_rows(
                 &format!("{SELECT_SCRATCHPAD} WHERE project_id = ?1 ORDER BY rowid"),
-                params![project_id],
-                scratchpad_from_row,
+                params![entries.project_id],
+                Scratchpad::from_row,
             )
         })
     }
@@ -392,27 +528,44 @@ impl CoordinationStore for SqliteStore {
         limit: usize,
     ) -> Result<EntryPage<NoteHeader>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            page(
-                conn,
+            let entries = EntryRows::of(conn, project)?;
+            entries.page(
                 SCRATCHPAD_PAGE,
-                project_id,
                 after,
                 limit,
-                note_header_from_row,
+                <(EntryPosition, NoteHeader)>::from_row,
+            )
+        })
+    }
+
+    fn recent_notes(
+        &self,
+        project: &ProjectRoot,
+        limit: usize,
+        body_chars: usize,
+    ) -> Result<Vec<Result<NotePreview, ConfigError>>, ConfigError> {
+        self.read(|conn| {
+            let entries = EntryRows::of(conn, project)?;
+            conn.read_rows(
+                RECENT_NOTES,
+                named_params! {
+                    ":project": entries.project_id,
+                    ":limit": limit.bound(),
+                    ":bytes": body_chars.saturating_mul(MAX_CHAR_BYTES).bound(),
+                },
+                |row| Ok(EntryRows::note_preview_from_row(row, body_chars)),
             )
         })
     }
 
     fn scratchpad_keys(&self, project: &ProjectRoot) -> Result<Vec<ScratchpadKey>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            keys(
-                conn,
+            let entries = EntryRows::of(conn, project)?;
+            entries.keys(
                 "SELECT key FROM scratchpads WHERE project_id = ?1 ORDER BY rowid",
-                project_id,
                 |key| {
-                    ScratchpadKey::try_new(key).map_err(|error| refused("scratchpad key", &error))
+                    ScratchpadKey::try_new(key)
+                        .map_err(|error| Field(SCRATCHPAD_KEY).refused(&error))
                 },
             )
         })
@@ -424,14 +577,14 @@ impl CoordinationStore for SqliteStore {
         key: &ScratchpadKey,
     ) -> Result<Option<Scratchpad>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            Ok(collect(
-                conn,
-                &format!("{SELECT_SCRATCHPAD} WHERE project_id = ?1 AND key = ?2"),
-                params![project_id, key.as_ref()],
-                scratchpad_from_row,
-            )?
-            .pop())
+            let entries = EntryRows::of(conn, project)?;
+            Ok(conn
+                .read_rows(
+                    &format!("{SELECT_SCRATCHPAD} WHERE project_id = ?1 AND key = ?2"),
+                    params![entries.project_id, key.as_ref()],
+                    Scratchpad::from_row,
+                )?
+                .pop())
         })
     }
 
@@ -443,14 +596,14 @@ impl CoordinationStore for SqliteStore {
         body: &NoteBody,
     ) -> Result<(), ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
+            let entries = EntryRows::of(conn, project)?;
             let note = Scratchpad::builder()
                 .key(key.clone())
                 .body(body.to_string())
                 .author(author.clone())
                 .updated_at(epoch_now())
                 .build();
-            put_scratchpad(conn, project_id, &note)
+            entries.put_scratchpad(&note)
         })
     }
 
@@ -460,11 +613,9 @@ impl CoordinationStore for SqliteStore {
         key: &ScratchpadKey,
     ) -> Result<bool, ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            delete_one(
-                conn,
+            let entries = EntryRows::of(conn, project)?;
+            entries.delete_one(
                 "DELETE FROM scratchpads WHERE project_id = ?1 AND key = ?2",
-                project_id,
                 key.as_ref(),
             )
         })
@@ -472,12 +623,36 @@ impl CoordinationStore for SqliteStore {
 
     fn todos(&self, project: &ProjectRoot) -> Result<Vec<Todo>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            collect(
-                conn,
-                &format!("SELECT {TODO_COLUMNS} FROM todos WHERE project_id = ?1 ORDER BY rowid"),
-                params![project_id],
-                todo_from_row,
+            let entries = EntryRows::of(conn, project)?;
+            entries.project_todos()
+        })
+    }
+
+    fn todo(
+        &self,
+        project: &ProjectRoot,
+        id: &TodoId,
+    ) -> Result<Option<Result<Todo, ConfigError>>, ConfigError> {
+        self.read(|conn| {
+            let entries = EntryRows::of(conn, project)?;
+            entries.read_todo(id)
+        })
+    }
+
+    fn open_todos(
+        &self,
+        project: &ProjectRoot,
+        limit: usize,
+    ) -> Result<Vec<Result<Todo, ConfigError>>, ConfigError> {
+        self.read(|conn| {
+            let entries = EntryRows::of(conn, project)?;
+            conn.read_rows(
+                &format!("SELECT {TODO_COLUMNS} {OPEN_TODOS}"),
+                named_params! {
+                    ":project": entries.project_id,
+                    ":limit": limit.bound(),
+                },
+                |row| Ok(Todo::from_row(row)),
             )
         })
     }
@@ -487,15 +662,14 @@ impl CoordinationStore for SqliteStore {
         project: &ProjectRoot,
     ) -> Result<Vec<(EntryPosition, Todo)>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            collect(
-                conn,
+            let entries = EntryRows::of(conn, project)?;
+            conn.read_rows(
                 &format!(
                     "SELECT rowid AS position, {TODO_COLUMNS} FROM todos WHERE project_id = ?1 \
                      ORDER BY rowid"
                 ),
-                params![project_id],
-                |row| Ok((position(row)?, todo_from_row(row)?)),
+                params![entries.project_id],
+                |row| Ok((EntryRows::position(row)?, Todo::from_row(row)?)),
             )
         })
     }
@@ -518,8 +692,8 @@ impl CoordinationStore for SqliteStore {
             .updated_at(epoch_now())
             .build();
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            put_todo(conn, project_id, &todo)
+            let entries = EntryRows::of(conn, project)?;
+            entries.put_todo(&todo)
         })?;
         Ok(todo)
     }
@@ -530,17 +704,22 @@ impl CoordinationStore for SqliteStore {
         me: &Author,
         id: &TodoId,
         change: &TodoChange,
-    ) -> Result<TodoUpdate, ConfigError> {
+    ) -> Result<Written<TodoUpdate>, ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            let Some(todo) = find_todo(conn, project_id, id)? else {
-                return Ok(TodoUpdate::Missing);
+            let entries = EntryRows::of(conn, project)?;
+            let Some(todo) = entries.find_todo(id)? else {
+                return Ok(Written::quiet(TodoUpdate::Missing));
             };
-            let update = todo.changed(me, change, epoch_now());
-            if let TodoUpdate::Updated(changed) = &update {
-                rewrite_todo(conn, project_id, changed)?;
-            }
-            Ok(update)
+            let now = epoch_now();
+            let update = todo.changed(me, change, now);
+            let TodoUpdate::Updated(changed) = &update else {
+                return Ok(Written::quiet(update));
+            };
+            entries.rewrite_todo(changed)?;
+            let waiters = WaiterRows::new(conn, entries.project_id);
+            let scope = NoticeScope { by: me, now };
+            let notices = waiters.noticed(|waiters| waiters.notify_waiters(scope));
+            Ok(Written::builder().outcome(update).notices(notices).build())
         })
     }
 
@@ -552,50 +731,74 @@ impl CoordinationStore for SqliteStore {
         lease: TodoLease,
     ) -> Result<Claim, ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
+            let entries = EntryRows::of(conn, project)?;
             let now = epoch_now();
             let until = now.after(*lease.as_ref());
-            if let Some(id) = id {
-                return claim_by_id(conn, project_id, me, id, until, now);
+            let claim = match id {
+                Some(id) => entries.claim_by_id(me, id, until, now)?,
+                None => entries.claim_next(me, until, now)?,
+            };
+            if let (Claim::Claimed(todo), Some(agent)) = (&claim, AgentId::of(me)) {
+                WaiterRows::new(conn, entries.project_id).cancel(&agent, todo.id())?;
             }
-            let next: Option<String> = conn
-                .query_row(
-                    NEXT_CLAIMABLE,
-                    named_params! { ":project": project_id, ":now": epoch_param(now) },
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_error)?;
-            match next {
-                None => Ok(Claim::NothingClaimable),
-                Some(next) => {
-                    let next = TodoId::try_new(next).map_err(|error| refused("todo id", &error))?;
-                    claim_by_id(conn, project_id, me, &next, until, now)
-                },
-            }
+            Ok(claim)
         })
     }
 
-    fn delete_todo(&self, project: &ProjectRoot, id: &TodoId) -> Result<bool, ConfigError> {
+    fn delete_todo(
+        &self,
+        project: &ProjectRoot,
+        me: &Author,
+        id: &TodoId,
+    ) -> Result<Written<bool>, ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            delete_one(
-                conn,
+            let entries = EntryRows::of(conn, project)?;
+            let Some(todo) = entries.find_todo(id)? else {
+                return Ok(Written::quiet(false));
+            };
+            let waiters = WaiterRows::new(conn, entries.project_id);
+            let scope = NoticeScope {
+                by: me,
+                now: epoch_now(),
+            };
+            let mut notices =
+                waiters.noticed(|waiters| waiters.notify(scope, &todo, NoticeReason::Deleted));
+            let deleted = entries.delete_one(
                 "DELETE FROM todos WHERE project_id = ?1 AND id = ?2",
-                project_id,
                 id.as_ref(),
-            )
+            )?;
+            notices.extend(waiters.noticed(|waiters| waiters.notify_waiters(scope)));
+            Ok(Written::builder().outcome(deleted).notices(notices).build())
+        })
+    }
+
+    fn wait_for_todo(
+        &self,
+        project: &ProjectRoot,
+        agent: &AgentId,
+        id: &TodoId,
+        action: WaitAction,
+    ) -> Result<TodoWait, ConfigError> {
+        self.write(|conn| {
+            let entries = EntryRows::of(conn, project)?;
+            match action {
+                WaitAction::Register => {
+                    WaiterRows::new(conn, entries.project_id).register(agent, id, epoch_now())
+                },
+                WaitAction::Cancel => Ok(TodoWait::Cancelled {
+                    was_waiting: WaiterRows::new(conn, entries.project_id).cancel(agent, id)?,
+                }),
+            }
         })
     }
 
     fn values(&self, project: &ProjectRoot) -> Result<Vec<KeyValue>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            collect(
-                conn,
+            let entries = EntryRows::of(conn, project)?;
+            conn.read_rows(
                 &format!("{SELECT_KV} WHERE project_id = ?1 ORDER BY rowid"),
-                params![project_id],
-                key_value_from_row,
+                params![entries.project_id],
+                KeyValue::from_row,
             )
         })
     }
@@ -607,35 +810,33 @@ impl CoordinationStore for SqliteStore {
         limit: usize,
     ) -> Result<EntryPage<KeyValue>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            page(conn, KV_PAGE, project_id, after, limit, |row| {
-                Ok((position(row)?, key_value_from_row(row)?))
+            let entries = EntryRows::of(conn, project)?;
+            entries.page(KV_PAGE, after, limit, |row| {
+                Ok((EntryRows::position(row)?, KeyValue::from_row(row)?))
             })
         })
     }
 
     fn value_keys(&self, project: &ProjectRoot) -> Result<Vec<KvKey>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            keys(
-                conn,
+            let entries = EntryRows::of(conn, project)?;
+            entries.keys(
                 "SELECT key FROM kv WHERE project_id = ?1 ORDER BY rowid",
-                project_id,
-                |key| KvKey::try_new(key).map_err(|error| refused("kv key", &error)),
+                |key| KvKey::try_new(key).map_err(|error| Field("kv key").refused(&error)),
             )
         })
     }
 
     fn value(&self, project: &ProjectRoot, key: &KvKey) -> Result<Option<KeyValue>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            Ok(collect(
-                conn,
-                &format!("{SELECT_KV} WHERE project_id = ?1 AND key = ?2"),
-                params![project_id, key.as_ref()],
-                key_value_from_row,
-            )?
-            .pop())
+            let entries = EntryRows::of(conn, project)?;
+            Ok(conn
+                .read_rows(
+                    &format!("{SELECT_KV} WHERE project_id = ?1 AND key = ?2"),
+                    params![entries.project_id, key.as_ref()],
+                    KeyValue::from_row,
+                )?
+                .pop())
         })
     }
 
@@ -647,24 +848,22 @@ impl CoordinationStore for SqliteStore {
         value: &KvValue,
     ) -> Result<(), ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
+            let entries = EntryRows::of(conn, project)?;
             let entry = KeyValue::builder()
                 .key(key.clone())
                 .value(value.to_string())
                 .author(author.clone())
                 .updated_at(epoch_now())
                 .build();
-            put_value(conn, project_id, &entry)
+            entries.put_value(&entry)
         })
     }
 
     fn delete_value(&self, project: &ProjectRoot, key: &KvKey) -> Result<bool, ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            delete_one(
-                conn,
+            let entries = EntryRows::of(conn, project)?;
+            entries.delete_one(
                 "DELETE FROM kv WHERE project_id = ?1 AND key = ?2",
-                project_id,
                 key.as_ref(),
             )
         })
@@ -679,8 +878,8 @@ impl CoordinationStore for SqliteStore {
         note: Option<&LockNote>,
     ) -> Result<LockAttempt, ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            lock_rows::acquire(conn, project_id, me, name, ttl, note, epoch_now())
+            let entries = EntryRows::of(conn, project)?;
+            LockRows::new(conn, entries.project_id).acquire(me, name, ttl, note, epoch_now())
         })
     }
 
@@ -691,8 +890,8 @@ impl CoordinationStore for SqliteStore {
         name: &LockName,
     ) -> Result<LockRelease, ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            lock_rows::release(conn, project_id, me, name, epoch_now())
+            let entries = EntryRows::of(conn, project)?;
+            LockRows::new(conn, entries.project_id).release(me, name, epoch_now())
         })
     }
 
@@ -702,19 +901,19 @@ impl CoordinationStore for SqliteStore {
         name: &LockName,
     ) -> Result<Option<Lock>, ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            lock_rows::break_lock(conn, project_id, name)
+            let entries = EntryRows::of(conn, project)?;
+            LockRows::new(conn, entries.project_id).break_lock(name)
         })
     }
 
     fn release_locks_of(&self, session: &SessionId) -> Result<usize, ConfigError> {
-        self.write(|conn| lock_rows::release_all_of(conn, session, epoch_now()))
+        self.write(|conn| LockRows::release_all_of(conn, session, epoch_now()))
     }
 
     fn locks(&self, project: &ProjectRoot) -> Result<Vec<Lock>, ConfigError> {
         self.read(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
-            lock_rows::live(conn, project_id, epoch_now())
+            let entries = EntryRows::of(conn, project)?;
+            LockRows::new(conn, entries.project_id).live(epoch_now())
         })
     }
 
@@ -726,15 +925,15 @@ impl CoordinationStore for SqliteStore {
         values: &[KeyValue],
     ) -> Result<(), ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, project)?;
+            let entries = EntryRows::of(conn, project)?;
             for note in scratchpads {
-                put_scratchpad(conn, project_id, note)?;
+                entries.put_scratchpad(note)?;
             }
             for todo in todos {
-                put_todo(conn, project_id, todo)?;
+                entries.put_todo(todo)?;
             }
             for entry in values {
-                put_value(conn, project_id, entry)?;
+                entries.put_value(entry)?;
             }
             Ok(())
         })
@@ -743,27 +942,15 @@ impl CoordinationStore for SqliteStore {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, slice, thread, time::Duration};
+    use std::{path::PathBuf, slice, thread, time::Duration};
 
-    use muster_domain::{
-        coordination::{LOCKS_PER_SESSION_MAX, TODO_TITLE_MAX_CHARS, claimable},
-        port::StackStore,
-    };
-    use tempfile::TempDir;
+    use muster_domain::coordination::{LOCKS_PER_SESSION_MAX, TODO_TITLE_MAX_CHARS, claimable};
 
     use super::*;
-    use crate::test_support::{database, fresh_store, spec};
-
-    /// Registers a project at a fresh folder under `scratch`.
-    fn project(store: &SqliteStore, scratch: &TempDir, relative: &str) -> ProjectRoot {
-        let dir = scratch.path().join(relative);
-        fs::create_dir_all(&dir).unwrap();
-        let root = ProjectRoot::try_new(dir.canonicalize().unwrap()).unwrap();
-        store
-            .add_process(&root, &spec("web", "true"), &Author::human())
-            .unwrap();
-        root
-    }
+    use crate::{
+        coordination::todo_fixtures::{add, author, deps, project, status},
+        test_support::{database, fresh_store},
+    };
 
     /// The todo `id` under `root`, read back through the listing.
     fn stored_todo(store: &SqliteStore, root: &ProjectRoot, id: &TodoId) -> Option<Todo> {
@@ -777,11 +964,6 @@ mod tests {
     /// A scratchpad key named `name`.
     fn key(name: &str) -> ScratchpadKey {
         ScratchpadKey::try_new(name).unwrap()
-    }
-
-    /// The agent every entry is written by.
-    fn author() -> Author {
-        Author::agent("tester")
     }
 
     /// Writing a scratchpad twice replaces it and stamps the writer.
@@ -938,6 +1120,8 @@ mod tests {
                 &status(TodoStatus::Done, false),
             )
             .unwrap()
+            .outcome()
+            .clone()
         else {
             panic!("an unclaimed todo updates");
         };
@@ -951,8 +1135,18 @@ mod tests {
         );
         assert_eq!(reread.deps(), &vec![dep]);
 
-        assert!(store.delete_todo(&root, created.id()).unwrap());
-        assert!(!store.delete_todo(&root, created.id()).unwrap());
+        assert!(
+            *store
+                .delete_todo(&root, &author(), created.id())
+                .unwrap()
+                .outcome()
+        );
+        assert!(
+            !*store
+                .delete_todo(&root, &author(), created.id())
+                .unwrap()
+                .outcome()
+        );
         assert_eq!(
             store
                 .update_todo(
@@ -961,35 +1155,148 @@ mod tests {
                     created.id(),
                     &status(TodoStatus::Done, false)
                 )
-                .unwrap(),
+                .unwrap()
+                .outcome()
+                .clone(),
             TodoUpdate::Missing
         );
     }
 
-    /// A change that sets only `status`, forced or not.
-    fn status(status: TodoStatus, force: bool) -> TodoChange {
-        TodoChange::builder()
-            .title(None)
-            .status(Some(status))
-            .force(force)
-            .build()
-    }
-
-    /// `ids` as a todo's dependencies.
-    fn deps(ids: &[TodoId]) -> TodoDeps {
-        TodoDeps::try_new(ids.to_vec()).unwrap()
-    }
-
-    /// A pending todo titled `title` under `root`.
-    fn add(store: &SqliteStore, root: &ProjectRoot, title: &str, ids: &[TodoId]) -> Todo {
+    /// The recent notes come newest written first, a later write moving a
+    /// note up, and the open todos skip done ones in creation order; each
+    /// read stops at its limit. A body is read as bytes, so a NUL in it hides
+    /// nothing after it and a character the read cuts in two is left off,
+    /// and a body that is not UTF-8 is refused while the rest still read.
+    #[test]
+    fn recent_notes_and_open_todos_stop_at_their_limit() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        for name in ["a", "b", "c"] {
+            store
+                .set_scratchpad(
+                    &root,
+                    &author(),
+                    &key(name),
+                    &NoteBody::try_new(name).unwrap(),
+                )
+                .unwrap();
+        }
+        let notes = |limit, chars| store.recent_notes(&root, limit, chars).unwrap();
+        let keys = |limit| -> Vec<String> {
+            notes(limit, 1)
+                .into_iter()
+                .map(|note| note.unwrap().key().to_string())
+                .collect()
+        };
+        assert_eq!(keys(2), ["c", "b"]);
+        let plan: Vec<String> = store
+            .read(|conn| {
+                conn.read_rows(
+                    &format!("EXPLAIN QUERY PLAN {RECENT_NOTES}"),
+                    named_params! { ":project": 1, ":limit": 1, ":bytes": 1 },
+                    |row| row.get::<_, String>("detail").map_err(StoreError::sqlite),
+                )
+            })
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("LIST SUBQUERY")),
+            "the rows are picked before any body is cut: {plan:?}"
+        );
         store
-            .add_todo(
-                root,
+            .set_scratchpad(
+                &root,
                 &author(),
-                &NewTodoTitle::try_new(title).unwrap(),
-                &deps(ids),
+                &key("long"),
+                &NoteBody::try_new("é".repeat(10)).unwrap(),
             )
-            .unwrap()
+            .unwrap();
+        let long = notes(1, 3).remove(0).unwrap();
+        assert_eq!(long.body_start().as_ref(), "ééé", "only the start is read");
+        assert_eq!(long.body_bytes().into_inner(), 20, "the whole body's bytes");
+        assert_eq!(long.unread_bytes(), 14);
+        assert!(!long.is_whole());
+        let nul = "hello\0secret tail";
+        let rewrite = |body: &[u8]| {
+            store
+                .write(|conn| {
+                    conn.execute(
+                        "UPDATE scratchpads SET body = CAST(?1 AS TEXT) WHERE key = 'long'",
+                        params![body],
+                    )
+                    .map_err(StoreError::sqlite)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        rewrite("aaaé".as_bytes());
+        assert_eq!(
+            notes(1, 1).remove(0).unwrap().body_start().as_ref(),
+            "a",
+            "the read's four bytes cut the last character in two, which is left off"
+        );
+        rewrite(b"");
+        let empty = notes(1, 1).remove(0).unwrap();
+        assert!(
+            empty.body_start().as_ref().is_empty() && empty.is_whole(),
+            "an empty body reads as one"
+        );
+        store
+            .set_scratchpad(
+                &root,
+                &author(),
+                &key("long"),
+                &NoteBody::try_new(nul).unwrap(),
+            )
+            .unwrap();
+        let whole = notes(1, 100).remove(0).unwrap();
+        assert_eq!(whole.body_start().as_ref(), nul, "a NUL ends nothing");
+        assert_eq!(whole.body_bytes().into_inner(), nul.len());
+        assert!(whole.is_whole());
+        rewrite(b"\xffspoiled");
+        let read = notes(10, 3);
+        assert!(
+            matches!(read[0], Err(ConfigError::CorruptRow { .. })),
+            "a body that is not UTF-8 is refused"
+        );
+        assert_eq!(
+            read.iter().filter(|note| note.is_ok()).count(),
+            3,
+            "the bad row stands alone and the rest still read"
+        );
+        store.delete_scratchpad(&root, &key("long")).unwrap();
+        store
+            .write(|conn| {
+                conn.execute(
+                    "UPDATE scratchpads SET updated_at = ?1 WHERE key = 'a'",
+                    params![epoch_now().bound() + 3600],
+                )
+                .map_err(StoreError::sqlite)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(keys(10), ["a", "c", "b"]);
+
+        let first = add(&store, &root, "first", &[]);
+        let second = add(&store, &root, "second", &[]);
+        let third = add(&store, &root, "third", &[]);
+        store
+            .update_todo(
+                &root,
+                &author(),
+                second.id(),
+                &status(TodoStatus::Done, false),
+            )
+            .unwrap();
+        let open = |limit| -> Vec<TodoId> {
+            store
+                .open_todos(&root, limit)
+                .unwrap()
+                .into_iter()
+                .map(|todo| todo.unwrap().id().clone())
+                .collect()
+        };
+        assert_eq!(open(10), [first.id().clone(), third.id().clone()]);
+        assert_eq!(open(1), [first.id().clone()]);
     }
 
     /// Runs the lease of todo `id` out, as if its holder went away an hour ago.
@@ -998,9 +1305,9 @@ mod tests {
             .write(|conn| {
                 conn.execute(
                     "UPDATE todos SET claimed_until = ?1 WHERE id = ?2",
-                    params![epoch_param(epoch_now()) - 3600, id.as_ref()],
+                    params![epoch_now().bound() - 3600, id.as_ref()],
                 )
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap();
     }
@@ -1019,7 +1326,7 @@ mod tests {
                     long,
                     todo.id().as_ref()
                 ])
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -1047,7 +1354,7 @@ mod tests {
             store
                 .write(|conn| {
                     conn.execute("UPDATE scratchpads SET author = ?1", params![label])
-                        .map_err(db_error)
+                        .map_err(StoreError::sqlite)
                 })
                 .unwrap();
         };
@@ -1264,7 +1571,7 @@ mod tests {
         assert!(matches!(
             store
                 .update_todo(&root, &Author::human(), task.id(), &status(TodoStatus::Done, false))
-                .unwrap(),
+                .unwrap().outcome().clone(),
             TodoUpdate::HeldBy { owner, .. } if owner == claude
         ));
         let TodoUpdate::Updated(released) = store
@@ -1275,6 +1582,8 @@ mod tests {
                 &status(TodoStatus::Pending, false),
             )
             .unwrap()
+            .outcome()
+            .clone()
         else {
             panic!("the owner releases");
         };
@@ -1291,6 +1600,8 @@ mod tests {
                 &status(TodoStatus::Done, true),
             )
             .unwrap()
+            .outcome()
+            .clone()
         else {
             panic!("force overrides the lease");
         };
@@ -1495,9 +1806,9 @@ mod tests {
         store
             .write(|conn| {
                 conn.execute("UPDATE locks SET expires_at = ?1", params![
-                    epoch_param(epoch_now()) - 3600
+                    epoch_now().bound() - 3600
                 ])
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap();
     }
@@ -1569,14 +1880,14 @@ mod tests {
             store
                 .read(|conn| {
                     conn.query_row("SELECT count(*) FROM ended_sessions", [], |row| row.get(0))
-                        .map_err(db_error)
+                        .map_err(StoreError::sqlite)
                 })
                 .unwrap()
         };
         store
             .write(|conn| {
                 conn.execute("UPDATE ended_sessions SET ended_at = 0", [])
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
             })
             .unwrap();
         store

@@ -3,7 +3,7 @@ use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::{fs, path::Path};
 
-use muster_domain::value::{BootId, Pid, StartToken};
+use muster_domain::value::{Pid, StartToken};
 
 use crate::process::signal_target::SignalTarget;
 
@@ -28,9 +28,6 @@ const STAT_FILE: &str = "stat";
 /// hold spaces and parentheses.
 #[cfg(target_os = "linux")]
 const COMMAND_END: &str = ") ";
-/// The file naming this boot of the system.
-#[cfg(target_os = "linux")]
-const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
 /// The program that reports a process's start time where there is no
 /// `/proc`.
 #[cfg(not(target_os = "linux"))]
@@ -39,6 +36,20 @@ const PS_PROGRAM: &str = "ps";
 /// pid follows.
 #[cfg(not(target_os = "linux"))]
 const PS_START_TIME_ARGS: [&str; 3] = ["-o", "lstart=", "-p"];
+/// The variable that overrides every locale category `ps` formats with.
+#[cfg(not(target_os = "linux"))]
+const LOCALE_ENV: &str = "LC_ALL";
+/// The locale a portable start token is read in, so callers whose own
+/// locales differ, such as an MCP server started with a cleared
+/// environment and its agent's hooks, read the same token.
+#[cfg(not(target_os = "linux"))]
+const FIXED_LOCALE: &str = "C";
+/// The variable naming the time zone `ps` formats start times in.
+#[cfg(not(target_os = "linux"))]
+const TIME_ZONE_ENV: &str = "TZ";
+/// The time zone a portable start token is read in.
+#[cfg(not(target_os = "linux"))]
+const FIXED_TIME_ZONE: &str = "UTC";
 
 /// Offset basis for a deterministic process-start-text fingerprint.
 #[cfg(not(target_os = "linux"))]
@@ -54,6 +65,14 @@ impl LocalProcessIdentity {
     /// Returns the creation marker for `process_id` when this platform exposes one.
     pub fn start_token(process_id: Pid) -> Option<StartToken> {
         Self::platform_start_token(process_id)
+    }
+
+    /// The creation marker for `process_id` read alike by every caller,
+    /// whatever its locale and time zone, for a token processes with
+    /// different environments compare, such as an agent's marker, which
+    /// its MCP server and its hooks both read.
+    pub fn portable_start_token(process_id: Pid) -> Option<StartToken> {
+        Self::platform_portable_start_token(process_id)
     }
 
     /// Whether `process_id` is still the process that started with `expected`:
@@ -72,33 +91,6 @@ impl LocalProcessIdentity {
             (Some(recorded), Some(current)) => recorded == current,
             _ => true,
         }
-    }
-
-    /// This boot of the system, where a start token counts from boot and so
-    /// may come round again after a reboot: a process recorded in another
-    /// boot is gone, whatever now runs with its pid and token. None where a
-    /// token never repeats across boots, or the boot cannot be read.
-    pub fn boot_id() -> Option<BootId> {
-        Self::platform_boot_id()
-    }
-
-    /// Whether a process recorded in the boot `recorded` may still run: it
-    /// is this boot, or either boot is unknown.
-    pub fn may_be_this_boot(recorded: Option<&BootId>) -> bool {
-        recorded.is_none_or(|recorded| Self::boot_id().is_none_or(|boot| boot == *recorded))
-    }
-
-    /// The boot id the kernel draws at each boot.
-    #[cfg(target_os = "linux")]
-    fn platform_boot_id() -> Option<BootId> {
-        BootId::try_new(fs::read_to_string(BOOT_ID_FILE).ok()?).ok()
-    }
-
-    /// None: `ps` reports a start as a wall-clock time, which a later boot
-    /// does not repeat.
-    #[cfg(not(target_os = "linux"))]
-    fn platform_boot_id() -> Option<BootId> {
-        None
     }
 
     /// Whether `process_id` has exited and only waits to be reaped, so it never
@@ -132,21 +124,55 @@ impl LocalProcessIdentity {
             .and_then(|token| StartToken::try_new(token).ok())
     }
 
-    /// The start time `ps` reports for `process_id`.
+    /// The same token as [`Self::platform_start_token`]: `/proc` reads alike
+    /// in every caller.
+    #[cfg(target_os = "linux")]
+    fn platform_portable_start_token(process_id: Pid) -> Option<StartToken> {
+        Self::platform_start_token(process_id)
+    }
+
+    /// The start time `ps` reports for `process_id` in the caller's own
+    /// locale and time zone, as the holder records already kept store it.
+    /// Whatever `ps` prints is hashed, as those records were made.
     #[cfg(not(target_os = "linux"))]
     fn platform_start_token(process_id: Pid) -> Option<StartToken> {
-        let output = Command::new(PS_PROGRAM)
-            .args(PS_START_TIME_ARGS)
-            .arg(process_id.into_inner().to_string())
+        let output = Self::ps_start_time(process_id).output().ok()?;
+        Self::start_hash(String::from_utf8(output.stdout).ok()?.trim())
+    }
+
+    /// The start time `ps` reports for `process_id` in a fixed locale and
+    /// time zone, none when `ps` fails or prints nothing, so a process gone
+    /// mid-read never gets a token.
+    #[cfg(not(target_os = "linux"))]
+    fn platform_portable_start_token(process_id: Pid) -> Option<StartToken> {
+        let output = Self::ps_start_time(process_id)
+            .env(LOCALE_ENV, FIXED_LOCALE)
+            .env(TIME_ZONE_ENV, FIXED_TIME_ZONE)
             .output()
-            .ok()?;
+            .ok()
+            .filter(|output| output.status.success())?;
         let started = String::from_utf8(output.stdout).ok()?;
-        let token = started
-            .trim()
-            .bytes()
-            .fold(START_TOKEN_HASH_OFFSET, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(START_TOKEN_HASH_PRIME)
-            });
+        Some(started.trim())
+            .filter(|started| !started.is_empty())
+            .and_then(Self::start_hash)
+    }
+
+    /// The `ps` command printing only `process_id`'s start time.
+    #[cfg(not(target_os = "linux"))]
+    fn ps_start_time(process_id: Pid) -> Command {
+        let mut command = Command::new(PS_PROGRAM);
+        command
+            .args(PS_START_TIME_ARGS)
+            .arg(process_id.into_inner().to_string());
+        command
+    }
+
+    /// The fingerprint of `started`, a start time as `ps` prints it.
+    #[cfg(not(target_os = "linux"))]
+    fn start_hash(started: &str) -> Option<StartToken> {
+        let token = started.bytes().fold(START_TOKEN_HASH_OFFSET, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(START_TOKEN_HASH_PRIME)
+        });
         StartToken::try_new(token).ok()
     }
 }
@@ -200,17 +226,5 @@ mod tests {
         assert!(!LocalProcessIdentity::has_exited(
             Pid::try_new(process::id()).unwrap()
         ));
-    }
-
-    /// This boot's id is read, and reads the same each time.
-    #[test]
-    fn the_boot_id_is_read_and_stable() {
-        let boot = LocalProcessIdentity::boot_id().unwrap();
-
-        assert_eq!(LocalProcessIdentity::boot_id(), Some(boot.clone()));
-        assert!(LocalProcessIdentity::may_be_this_boot(Some(&boot)));
-        assert!(LocalProcessIdentity::may_be_this_boot(None));
-        let earlier = BootId::try_new(format!("{boot}-earlier")).unwrap();
-        assert!(!LocalProcessIdentity::may_be_this_boot(Some(&earlier)));
     }
 }

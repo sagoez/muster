@@ -9,35 +9,41 @@ use atomic_write_file::{AtomicWriteFile, OpenOptions, unix::OpenOptionsExt as _}
 /// Mode of a file holding secrets: its owner's alone.
 const PRIVATE_FILE_MODE: u32 = 0o600;
 
-/// Writes `text` to `path` so a reader sees the old file or the new one,
-/// never a part.
-///
-/// # Errors
-/// Returns the [`io::Error`] of a failed write.
-pub fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
-    commit(AtomicWriteFile::open(path)?, text)
-}
+/// A file muster writes text to, by its path.
+#[derive(Clone, Copy, Debug)]
+pub struct TextFile<'a>(pub &'a Path);
 
-/// Writes `text` to `path` as [`write_atomically`] does, readable by its
-/// owner alone whatever mode a file it replaces had.
-///
-/// # Errors
-/// Returns the [`io::Error`] of a failed write.
-pub fn write_privately(path: &Path, text: &str) -> io::Result<()> {
-    let file = OpenOptions::new()
-        .preserve_mode(false)
-        .mode(PRIVATE_FILE_MODE)
-        .open(path)?;
-    commit(file, text)
-}
+impl TextFile<'_> {
+    /// Writes `text` to it so a reader sees the old file or the new one,
+    /// never a part.
+    ///
+    /// # Errors
+    /// Returns the [`io::Error`] of a failed write.
+    pub fn write_atomically(self, text: &str) -> io::Result<()> {
+        Self::commit(AtomicWriteFile::open(self.0)?, text)
+    }
 
-/// Writes `text` into `file` and commits it.
-///
-/// # Errors
-/// Returns the [`io::Error`] of a failed write.
-fn commit(mut file: AtomicWriteFile, text: &str) -> io::Result<()> {
-    file.write_all(text.as_bytes())?;
-    file.commit()
+    /// Writes `text` to it as [`Self::write_atomically`] does, readable by its
+    /// owner alone whatever mode a file it replaces had.
+    ///
+    /// # Errors
+    /// Returns the [`io::Error`] of a failed write.
+    pub fn write_privately(self, text: &str) -> io::Result<()> {
+        let file = OpenOptions::new()
+            .preserve_mode(false)
+            .mode(PRIVATE_FILE_MODE)
+            .open(self.0)?;
+        Self::commit(file, text)
+    }
+
+    /// Writes `text` into `file` and commits it.
+    ///
+    /// # Errors
+    /// Returns the [`io::Error`] of a failed write.
+    fn commit(mut file: AtomicWriteFile, text: &str) -> io::Result<()> {
+        file.write_all(text.as_bytes())?;
+        file.commit()
+    }
 }
 
 #[cfg(test)]
@@ -62,8 +68,8 @@ mod tests {
         let scratch = TempDir::new().unwrap();
         let path = scratch.path().join("muster.yml");
 
-        write_atomically(&path, "old\n").unwrap();
-        write_atomically(&path, "version: 1\n").unwrap();
+        TextFile(&path).write_atomically("old\n").unwrap();
+        TextFile(&path).write_atomically("version: 1\n").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "version: 1\n");
     }
 
@@ -72,10 +78,10 @@ mod tests {
     fn a_private_file_is_the_owners_alone() {
         let scratch = TempDir::new().unwrap();
         let path = scratch.path().join("muster.yml");
-        write_atomically(&path, "old\n").unwrap();
+        TextFile(&path).write_atomically("old\n").unwrap();
         fs::set_permissions(&path, Permissions::from_mode(SHARED_FILE)).unwrap();
 
-        write_privately(&path, "secret\n").unwrap();
+        TextFile(&path).write_privately("secret\n").unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & PERMISSION_BITS;
         assert_eq!(mode, PRIVATE_FILE_MODE);

@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -11,9 +11,10 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use muster_domain::{
     config::ConfigError,
     occupancy::PendingIdleStop,
-    process::{EndedRun, SettledRun},
+    process::EndedRun,
     value::{EditId, ProcessName, ProjectRoot},
 };
+use muster_os::locked::Locked;
 use muster_protocol::service::{Notice, NoticeLevel};
 
 use crate::{
@@ -45,8 +46,6 @@ const UNCONFIRMED_NOTICE: &str = "the service stopped before these records were 
 const ENDED_RECORD: &str = "how a run ended for";
 /// What a cleared run end was, before the process.
 const CLEARED_RECORD: &str = "that a run ended on request for";
-/// What a settled run mark was, before the process.
-const SETTLED_RECORD: &str = "when a run was settled for";
 /// What a raised edit mark was, before the newest edit.
 const RAISED_RECORD: &str = "agent edits raised through";
 /// Prefix of the notice for a pending idle stop the store was too busy to
@@ -89,15 +88,14 @@ impl StoreRecorder {
         let (sender, records) = unbounded();
         let drain_by = Arc::new(Mutex::new(None));
         let pending = Arc::new(AtomicUsize::new(0));
-        let worker = (
-            Arc::clone(&drain_by),
-            Arc::clone(&pending),
-            Arc::clone(&notices),
-        );
-        thread::spawn(move || {
-            let (drain_by, pending, notices) = worker;
-            write_all(&records, &stores, &notices, retry, &drain_by, &pending);
-        });
+        let writer = RecordWriter {
+            stores,
+            notices: Arc::clone(&notices),
+            retry,
+            drain_by: Arc::clone(&drain_by),
+            pending: Arc::clone(&pending),
+        };
+        thread::spawn(move || writer.write_all(&records));
         Self {
             sender,
             drain_by,
@@ -120,14 +118,6 @@ impl StoreRecorder {
         self.send(StoreRecord::Cleared {
             project: project.clone(),
             process: process.clone(),
-        });
-    }
-
-    /// Records that `run`, a run of a process of `project`, was settled.
-    pub fn settled(&self, project: &ProjectRoot, run: SettledRun) {
-        self.send(StoreRecord::Settled {
-            project: project.clone(),
-            run,
         });
     }
 
@@ -156,7 +146,7 @@ impl StoreRecorder {
     /// counts the records never confirmed.
     pub fn flush(&self) {
         let drain_by = Instant::now() + self.retry.drain();
-        *self.drain_by.lock().unwrap_or_else(PoisonError::into_inner) = Some(drain_by);
+        *self.drain_by.locked() = Some(drain_by);
         let (done, landed) = bounded(1);
         let answered = self
             .sender
@@ -180,144 +170,143 @@ impl StoreRecorder {
     }
 }
 
-/// Applies each record from `records` in order until every sender is gone,
-/// landing each as [`land`] does and counting it off `pending`, and ends a
-/// flush's drain once the flush is answered.
-fn write_all(
-    records: &Receiver<StoreRecord>,
-    stores: &RecorderStores,
-    notices: &SharedNotices,
+/// The recorder's thread: what it writes to, what it tells and how it
+/// retries.
+struct RecordWriter {
+    /// The stores the records belong to.
+    stores: RecorderStores,
+    /// Where a write that has to wait or was given up is told.
+    notices: SharedNotices,
+    /// How records are retried.
     retry: RecordRetry,
-    drain_by: &Mutex<Option<Instant>>,
-    pending: &AtomicUsize,
-) {
-    for record in records {
-        if let StoreRecord::Flush {
-            done,
-            drain_by: set,
-        } = record
-        {
-            let mut slot = drain_by.lock().unwrap_or_else(PoisonError::into_inner);
-            if *slot == Some(set) {
-                *slot = None;
+    /// When the records still waiting stop being tried, while a flush drains.
+    drain_by: Arc<Mutex<Option<Instant>>>,
+    /// Records sent and not yet landed or given up.
+    pending: Arc<AtomicUsize>,
+}
+
+impl RecordWriter {
+    /// Applies each record from `records` in order until every sender is gone,
+    /// landing each as [`Self::land`] does and counting it off the pending
+    /// ones, and ends a flush's drain once the flush is answered.
+    fn write_all(&self, records: &Receiver<StoreRecord>) {
+        for record in records {
+            if let StoreRecord::Flush {
+                done,
+                drain_by: set,
+            } = record
+            {
+                let mut slot = self.drain_by.locked();
+                if *slot == Some(set) {
+                    *slot = None;
+                }
+                drop(slot);
+                let _ = done.send(());
+                continue;
             }
-            drop(slot);
-            let _ = done.send(());
-            continue;
+            self.land(&record);
+            self.pending.fetch_sub(1, Ordering::SeqCst);
         }
-        land(&record, stores, notices, retry, drain_by);
-        pending.fetch_sub(1, Ordering::SeqCst);
     }
-}
 
-/// Writes `record`, retrying it while the store is only busy until `retry`'s
-/// budget or a flush's drain runs out. Tells `notices` the first time it is
-/// busy, and when it is given up.
-fn land(
-    record: &StoreRecord,
-    stores: &RecorderStores,
-    notices: &SharedNotices,
-    retry: RecordRetry,
-    drain_by: &Mutex<Option<Instant>>,
-) {
-    let started = Instant::now();
-    let mut pause = retry.first();
-    let mut told = false;
-    loop {
-        if drain_passed(drain_by, Instant::now()) {
-            report(notices, record, |what| format!("{STOPPED_NOTICE} {what}"));
-            return;
+    /// Writes `record`, retrying it while the store is only busy until the
+    /// retry's budget or a flush's drain runs out. Tells the notices the first
+    /// time it is busy, and when it is given up.
+    fn land(&self, record: &StoreRecord) {
+        let started = Instant::now();
+        let mut backoff = self.retry.backoff();
+        let mut told = false;
+        loop {
+            if self.drain_passed(Instant::now()) {
+                self.report(record, |what| format!("{STOPPED_NOTICE} {what}"));
+                return;
+            }
+            let Err(error) = self.apply(record) else {
+                return;
+            };
+            if !error.is_busy() {
+                self.report(record, |what| format!("{REFUSED_NOTICE} {what}: {error}"));
+                return;
+            }
+            let pause = backoff.step();
+            let resume = Instant::now() + pause;
+            if resume.duration_since(started) > self.retry.budget() {
+                self.report(record, |what| {
+                    format!(
+                        "{GAVE_UP_NOTICE} {what} after {}: {error}",
+                        humantime::format_duration(self.retry.budget())
+                    )
+                });
+                return;
+            }
+            if self.drain_passed(resume) {
+                self.report(record, |what| format!("{STOPPED_NOTICE} {what}"));
+                return;
+            }
+            if !told {
+                self.tell(record, &error);
+                told = true;
+            }
+            thread::sleep(pause);
         }
-        let Err(error) = apply(record, stores) else {
-            return;
+    }
+
+    /// Whether a flush's drain ends by `at`.
+    fn drain_passed(&self, at: Instant) -> bool {
+        self.drain_by
+            .locked()
+            .is_some_and(|deadline| at >= deadline)
+    }
+
+    /// Writes `record` to the store it belongs to.
+    ///
+    /// # Errors
+    /// Returns the store's error when the write fails.
+    fn apply(&self, record: &StoreRecord) -> Result<(), ConfigError> {
+        match record {
+            StoreRecord::Ended { project, run } => self.stores.runs.record_end(project, run),
+            StoreRecord::Cleared { project, process } => {
+                self.stores.runs.clear_end(project, process)
+            },
+            StoreRecord::EditsRaised { project, through } => {
+                self.stores.raised.mark_raised(project, *through)
+            },
+            StoreRecord::IdleArmed(stop) => self.stores.idle_stops.arm_idle_stop(stop),
+            StoreRecord::IdleCleared(project) => self.stores.idle_stops.clear_idle_stop(project),
+            StoreRecord::Flush { .. } => Ok(()),
+        }
+    }
+
+    /// Tells the notices that the store was too busy for `record`, failing with
+    /// `error`, and it will be retried.
+    fn tell(&self, record: &StoreRecord, error: &ConfigError) {
+        let busy = match record {
+            StoreRecord::Ended { .. } | StoreRecord::Cleared { .. } => RUN_BUSY_NOTICE,
+            StoreRecord::EditsRaised { .. } => RAISED_BUSY_NOTICE,
+            StoreRecord::IdleArmed(_) | StoreRecord::IdleCleared(_) => IDLE_BUSY_NOTICE,
+            StoreRecord::Flush { .. } => return,
         };
-        if !error.is_busy() {
-            report(notices, record, |what| {
-                format!("{REFUSED_NOTICE} {what}: {error}")
-            });
-            return;
-        }
-        let resume = Instant::now() + pause;
-        if resume.duration_since(started) > retry.budget() {
-            report(notices, record, |what| {
-                format!(
-                    "{GAVE_UP_NOTICE} {what} after {}: {error}",
-                    humantime::format_duration(retry.budget())
-                )
-            });
-            return;
-        }
-        if drain_passed(drain_by, resume) {
-            report(notices, record, |what| format!("{STOPPED_NOTICE} {what}"));
-            return;
-        }
-        if !told {
-            tell(notices, record, &error);
-            told = true;
-        }
-        thread::sleep(pause);
-        pause = pause.saturating_mul(2).min(retry.max());
+        push(
+            &self.notices,
+            record,
+            NoticeLevel::Warning,
+            format!("{busy}: {error}"),
+        );
     }
-}
 
-/// Whether a flush's drain ends by `at`.
-fn drain_passed(drain_by: &Mutex<Option<Instant>>, at: Instant) -> bool {
-    drain_by
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some_and(|deadline| at >= deadline)
-}
-
-/// Writes `record` to the store it belongs to.
-///
-/// # Errors
-/// Returns the store's error when the write fails.
-fn apply(record: &StoreRecord, stores: &RecorderStores) -> Result<(), ConfigError> {
-    match record {
-        StoreRecord::Ended { project, run } => stores.runs.record_end(project, run),
-        StoreRecord::Cleared { project, process } => stores.runs.clear_end(project, process),
-        StoreRecord::Settled { project, run } => stores.runs.record_settled(project, run),
-        StoreRecord::EditsRaised { project, through } => {
-            stores.raised.mark_raised(project, *through)
-        },
-        StoreRecord::IdleArmed(stop) => stores.idle_stops.arm_idle_stop(stop),
-        StoreRecord::IdleCleared(project) => stores.idle_stops.clear_idle_stop(project),
-        StoreRecord::Flush { .. } => Ok(()),
+    /// Tells the notices, as an error, that `record` was given up, in the message
+    /// `say` makes of what it was.
+    fn report(&self, record: &StoreRecord, say: impl FnOnce(&str) -> String) {
+        let what = match record {
+            StoreRecord::Ended { run, .. } => format!("{ENDED_RECORD} {}", run.process()),
+            StoreRecord::Cleared { process, .. } => format!("{CLEARED_RECORD} {process}"),
+            StoreRecord::EditsRaised { through, .. } => format!("{RAISED_RECORD} {through}"),
+            StoreRecord::IdleArmed(_) => IDLE_ARMED_RECORD.to_string(),
+            StoreRecord::IdleCleared(_) => IDLE_CLEARED_RECORD.to_string(),
+            StoreRecord::Flush { .. } => return,
+        };
+        push(&self.notices, record, NoticeLevel::Error, say(&what));
     }
-}
-
-/// Tells `notices` that the store was too busy for `record`, failing with
-/// `error`, and it will be retried.
-fn tell(notices: &SharedNotices, record: &StoreRecord, error: &ConfigError) {
-    let busy = match record {
-        StoreRecord::Ended { .. } | StoreRecord::Cleared { .. } | StoreRecord::Settled { .. } => {
-            RUN_BUSY_NOTICE
-        },
-        StoreRecord::EditsRaised { .. } => RAISED_BUSY_NOTICE,
-        StoreRecord::IdleArmed(_) | StoreRecord::IdleCleared(_) => IDLE_BUSY_NOTICE,
-        StoreRecord::Flush { .. } => return,
-    };
-    push(
-        notices,
-        record,
-        NoticeLevel::Warning,
-        format!("{busy}: {error}"),
-    );
-}
-
-/// Tells `notices`, as an error, that `record` was given up, in the message
-/// `say` makes of what it was.
-fn report(notices: &SharedNotices, record: &StoreRecord, say: impl FnOnce(&str) -> String) {
-    let what = match record {
-        StoreRecord::Ended { run, .. } => format!("{ENDED_RECORD} {}", run.process()),
-        StoreRecord::Cleared { process, .. } => format!("{CLEARED_RECORD} {process}"),
-        StoreRecord::Settled { run, .. } => format!("{SETTLED_RECORD} {}", run.process()),
-        StoreRecord::EditsRaised { through, .. } => format!("{RAISED_RECORD} {through}"),
-        StoreRecord::IdleArmed(_) => IDLE_ARMED_RECORD.to_string(),
-        StoreRecord::IdleCleared(_) => IDLE_CLEARED_RECORD.to_string(),
-        StoreRecord::Flush { .. } => return,
-    };
-    push(notices, record, NoticeLevel::Error, say(&what));
 }
 
 /// Pushes `message` at `level` onto `notices`, about the project and process
@@ -326,14 +315,13 @@ fn push(notices: &SharedNotices, record: &StoreRecord, level: NoticeLevel, messa
     let (project, process) = match record {
         StoreRecord::Ended { project, run } => (project, Some(run.process().clone())),
         StoreRecord::Cleared { project, process } => (project, Some(process.clone())),
-        StoreRecord::Settled { project, run } => (project, Some(run.process().clone())),
         StoreRecord::EditsRaised { project, .. } | StoreRecord::IdleCleared(project) => {
             (project, None)
         },
         StoreRecord::IdleArmed(stop) => (stop.project(), None),
         StoreRecord::Flush { .. } => return,
     };
-    notices.lock().unwrap_or_else(PoisonError::into_inner).push(
+    notices.locked().push(
         Notice::builder()
             .at(SystemTime::now())
             .project(Some(project.clone()))
@@ -347,7 +335,7 @@ fn push(notices: &SharedNotices, record: &StoreRecord, level: NoticeLevel, messa
 /// Tells `notices`, as an error about the whole service, that `count`
 /// records were never confirmed stored before a flush stopped waiting.
 fn report_unconfirmed(notices: &SharedNotices, count: usize) {
-    notices.lock().unwrap_or_else(PoisonError::into_inner).push(
+    notices.locked().push(
         Notice::builder()
             .at(SystemTime::now())
             .project(None)

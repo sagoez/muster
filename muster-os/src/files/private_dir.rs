@@ -27,6 +27,8 @@ const PERMISSION_BITS: u32 = 0o777;
 /// Variable naming the user's runtime directory, where the service socket
 /// goes; set it to a shorter folder when the socket path does not fit.
 pub const RUNTIME_DIR_ENV: &str = "XDG_RUNTIME_DIR";
+/// Variable moving the state directory on Linux, and with it the database.
+pub const STATE_HOME_ENV: &str = "XDG_STATE_HOME";
 /// Short folder the socket directory goes in when no runtime directory is
 /// set, as on macOS, and where every holder socket goes.
 pub const FALLBACK_SOCKET_ROOT: &str = "/tmp";
@@ -144,6 +146,19 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
         .recursive(true)
         .mode(PRIVATE_DIR_MODE)
         .create(dir)
+}
+
+/// Creates `dir` alone owner-only, its parent already there. Anything
+/// already at `dir`, a link included, is left as it is and never followed,
+/// so the caller checks what it got.
+///
+/// # Errors
+/// Returns the I/O error from creating it, other than one saying it exists.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(dir) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        created => created,
+    }
 }
 
 /// Whether this process's effective user owns `dir`, creating it first as

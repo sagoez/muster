@@ -3,6 +3,7 @@
 //! the notices it raises. The protocol clients reach it by lives in
 //! `muster_protocol::service`.
 
+mod backoff;
 mod event_loop;
 mod events;
 mod holder_client;
@@ -15,7 +16,9 @@ mod sampling;
 mod service_error;
 mod shells;
 pub mod supervisor;
+mod tracking;
 mod wait;
+mod wake;
 
 pub use event_loop::*;
 pub use events::*;
@@ -28,4 +31,6 @@ pub use recording::*;
 pub use sampling::*;
 pub use service_error::*;
 pub use shells::*;
+pub use tracking::*;
 pub use wait::*;
+pub use wake::*;

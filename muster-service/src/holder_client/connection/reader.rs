@@ -14,7 +14,7 @@ use std::{
 use crossbeam_channel::Receiver;
 use muster_domain::{pty::ProcessOutput, value::OutputCursor};
 use muster_protocol::{
-    holder::{CATCH_UP_CHUNK_BYTES, HolderMessage, LineMatcher, read_log_range, visit_lines},
+    holder::{CATCH_UP_CHUNK_BYTES, HolderMessage, LineMatcher, ProcessLog},
     ipc,
 };
 
@@ -73,7 +73,7 @@ impl Reader {
 
     /// Reads the log from `from` up to `until` in pieces and forwards each
     /// line one of `matchers` matches, from where its drawing began, so a
-    /// line [`visit_lines`] hands in pieces reaches the tap whole: a line
+    /// line [`ProcessLog::visit_lines`] hands in pieces reaches the tap whole: a line
     /// begun in the piece goes from memory, and only one begun earlier is
     /// read back from the log. It stops once the handle is dropped.
     fn forward_matching(
@@ -88,7 +88,7 @@ impl Reader {
         if matchers.is_empty() {
             return;
         }
-        let _ = visit_lines(&log, from, until, |piece| {
+        let _ = ProcessLog::at(&log).visit_lines(from, until, |piece| {
             if self.sink.is_detached() {
                 return ControlFlow::Break(());
             }
@@ -135,7 +135,7 @@ impl Reader {
     fn forward_logged(&mut self, log: &Path, from: OutputCursor, until: OutputCursor) {
         let mut next = from;
         while next < until && !self.sink.is_detached() {
-            match read_log_range(log, next, until, CATCH_UP_CHUNK_BYTES) {
+            match ProcessLog::at(log).range(next, until, CATCH_UP_CHUNK_BYTES) {
                 Ok((at, bytes)) if !bytes.is_empty() => {
                     next = at.advanced(bytes.len() as u64);
                     self.forward(at, bytes);
@@ -203,7 +203,7 @@ pub(super) fn spawn_reader(mut reader: Reader) {
                 Err(_) => break,
             }
         }
-        if !reader.sink.is_detached() && !holder_serves(&reader.socket) {
+        if !reader.sink.is_detached() && !holder_serves(&reader.socket, SERVING_PROBE) {
             reader
                 .sink
                 .send(ProcessOutput::Unreadable(HOLDER_LOST.to_string()));
@@ -212,15 +212,16 @@ pub(super) fn spawn_reader(mut reader: Reader) {
 }
 
 /// Whether a holder still serves `socket`: it takes a connection and keeps it
-/// open for [`SERVING_PROBE`]. A holder killed mid-exit may close this
+/// open for `window`. A holder killed mid-exit may close this
 /// connection before its listener, which then still queues a connect until
 /// the exit resets it, so a connect alone would mistake it for serving.
-fn holder_serves(socket: &Path) -> bool {
+fn holder_serves(socket: &Path, window: Duration) -> bool {
     let Ok(mut probe) = ipc::connect(socket) else {
         return false;
     };
-    if probe.set_read_timeout(Some(SERVING_PROBE)).is_err() {
-        return true;
+    // macOS refuses the option on a socket its listener's close shut down.
+    if probe.set_read_timeout(Some(window)).is_err() {
+        return false;
     }
     match probe.read(&mut [0; 1]) {
         Ok(read) => read > 0,
@@ -228,5 +229,53 @@ fn holder_serves(socket: &Path) -> bool {
             error.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use muster_os::{
+        test_scratch::short_scratch,
+        test_wait::{WAIT, wait_until},
+    };
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    use super::*;
+
+    /// Prefix of every test scratch directory.
+    const SCRATCH_PREFIX: &str = "mh-";
+
+    /// Whether a connection waits in `listener`'s queue, unaccepted: a
+    /// listener polls readable then, so the test can close it while a probe
+    /// is queued rather than after a guessed delay.
+    fn queues_a_connection(listener: &UnixListener) -> bool {
+        let mut fds = [PollFd::new(listener, PollFlags::IN)];
+        let now = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        poll(&mut fds, Some(&now)).unwrap() > 0
+    }
+
+    /// A dying holder may close the supervisor's connection before its
+    /// listener, which still queues the probe's connect until the exit
+    /// resets it: that is a holder lost, not one that serves. The probe
+    /// waits as long as the test does, so a stalled machine cannot end it
+    /// before the listener closes.
+    #[test]
+    fn a_listener_closed_with_the_probe_queued_does_not_serve() {
+        let scratch = short_scratch(SCRATCH_PREFIX);
+        let socket = scratch.path().join("holder.sock");
+        let dying = UnixListener::bind(&socket).unwrap();
+        let probe = thread::spawn(move || holder_serves(&socket, WAIT));
+
+        wait_until("the serving probe to queue on the listener", || {
+            queues_a_connection(&dying)
+        });
+        drop(dying);
+
+        assert!(!probe.join().unwrap());
     }
 }

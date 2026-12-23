@@ -1,0 +1,65 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c '{ muster mcp context || true; } 2>/dev/null'",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "sh -c '{ muster mcp inbox || true; } 2>/dev/null'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c '{ muster mcp guard || true; } 2>/dev/null'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c '{ muster mcp inbox || true; } 2>/dev/null'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c '{ muster mcp inbox || true; } 2>/dev/null'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c '{ muster mcp inbox || true; } 2>/dev/null'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

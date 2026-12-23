@@ -4,6 +4,7 @@ use typed_builder::TypedBuilder;
 use crate::{
     color_scheme::ColorScheme,
     config::{McpStackEdits, ProcessDefaults, SettingChange, SettingKey},
+    coordination::MailTrust,
     process::{RestartPolicy, StopPolicy, StopSignal},
     pty::PtySize,
     value::{DetachKey, IdleStop, LogMaxSize, ScrollbackLines, StopGrace},
@@ -50,6 +51,9 @@ pub struct Settings {
     /// its own.
     #[getset(get = "pub", set_with = "pub")]
     idle_stop: IdleStop,
+    /// How agents treat requests in the mail other agents send them.
+    #[getset(get = "pub", set_with = "pub")]
+    mail_trust: MailTrust,
 }
 
 impl Settings {
@@ -68,6 +72,7 @@ impl Settings {
             SettingChange::DefaultStopGrace(grace) => self.with_default_stop_grace(*grace),
             SettingChange::McpStackEdits(edits) => self.with_mcp_stack_edits(*edits),
             SettingChange::IdleStop(idle_stop) => self.with_idle_stop(*idle_stop),
+            SettingChange::MailTrust(trust) => self.with_mail_trust(*trust),
         }
     }
 
@@ -87,6 +92,7 @@ impl Settings {
             SettingKey::DefaultStopGrace => self.default_stop_grace.to_string(),
             SettingKey::McpStackEdits => self.mcp_stack_edits.to_string(),
             SettingKey::IdleStop => self.idle_stop.to_string(),
+            SettingKey::MailTrust => self.mail_trust.to_string(),
         }
     }
 
@@ -129,6 +135,7 @@ mod tests {
             .default_stop_grace(StopGrace::try_new(Duration::from_secs(5)).unwrap())
             .mcp_stack_edits(McpStackEdits::Allow)
             .idle_stop("30m".parse().unwrap())
+            .mail_trust(MailTrust::Information)
             .build()
     }
 

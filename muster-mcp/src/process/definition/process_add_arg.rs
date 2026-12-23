@@ -11,14 +11,11 @@ use serde_json::Number;
 use typed_builder::TypedBuilder;
 
 use super::{
-    process_fields::{
-        ENVIRONMENT_FIELD, ICON_FIELD, RESTART_FIELD, STOP_SIGNAL_FIELD, choice, command,
-        description, environment, ports, process_name, stop_grace, working_dir,
-    },
+    process_fields::{command, description, ports, process_name, start_after, working_dir},
     ready_arg::ReadyArg,
     seconds_arg::SecondsArg,
 };
-use crate::result::tool_error::ToolError;
+use crate::{result::tool_error::ToolError, runtime::arg_field::ArgField};
 
 /// A process to add to the project's stack. Fields left out take the
 /// `default_*` settings.
@@ -55,10 +52,10 @@ pub struct ProcessAddArg {
     /// Whether `muster up` starts it.
     #[builder(default)]
     autostart: Option<bool>,
-    /// `never`, `on-failure` or `always`.
+    /// <restart-policy-choices>.
     #[builder(default)]
     restart: Option<String>,
-    /// `terminate` (SIGTERM) or `interrupt` (SIGINT).
+    /// <stop-signal-choices>.
     #[builder(default)]
     stop_signal: Option<String>,
     /// Seconds a stop waits before it kills, such as 5, at most
@@ -76,6 +73,13 @@ pub struct ProcessAddArg {
     #[builder(default)]
     #[schemars(with = "Option<Vec<u16>>")]
     ports: Option<Vec<Number>>,
+    /// Processes of this stack that must be up before it starts, such as
+    /// ["db"], each once and at most <start-after-max>: ready when they have
+    /// a readiness check, else running.
+    /// Starting it starts them too, and it waits, shown waiting, until they
+    /// are up.
+    #[builder(default)]
+    after: Option<Vec<String>>,
 }
 
 impl ProcessAddArg {
@@ -86,7 +90,7 @@ impl ProcessAddArg {
     /// value.
     pub fn draft(&self, root: &ProjectRoot) -> Result<ProcessDraft, ToolError> {
         let environment = match &self.environment {
-            Some(vars) => environment(ENVIRONMENT_FIELD, vars)?,
+            Some(vars) => ArgField::Environment.environment(vars)?,
             None => Environment::empty(),
         };
         Ok(ProcessDraft::builder()
@@ -100,7 +104,7 @@ impl ProcessAddArg {
             .icon(
                 self.icon
                     .as_deref()
-                    .map(|raw| choice(ICON_FIELD, raw))
+                    .map(|raw| ArgField::Icon.choice(raw))
                     .transpose()?,
             )
             .environment(environment)
@@ -108,21 +112,33 @@ impl ProcessAddArg {
             .restart(
                 self.restart
                     .as_deref()
-                    .map(|raw| choice(RESTART_FIELD, raw))
+                    .map(|raw| ArgField::Restart.choice(raw))
                     .transpose()?,
             )
             .stop_signal(
                 self.stop_signal
                     .as_deref()
-                    .map(|raw| choice(STOP_SIGNAL_FIELD, raw))
+                    .map(|raw| ArgField::StopSignal.choice(raw))
                     .transpose()?,
             )
-            .stop_grace(self.stop_grace.as_ref().map(stop_grace).transpose()?)
+            .stop_grace(
+                self.stop_grace
+                    .as_ref()
+                    .map(SecondsArg::stop_grace)
+                    .transpose()?,
+            )
             .ready(self.ready.as_ref().map(ReadyArg::check).transpose()?)
             .ports(
                 self.ports
                     .as_deref()
                     .map(ports)
+                    .transpose()?
+                    .unwrap_or_default(),
+            )
+            .after(
+                self.after
+                    .as_deref()
+                    .map(start_after)
                     .transpose()?
                     .unwrap_or_default(),
             )

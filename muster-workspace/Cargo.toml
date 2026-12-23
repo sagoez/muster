@@ -9,9 +9,16 @@ repository.workspace = true
 readme.workspace = true
 keywords = ["terminal", "supervisor", "process-manager", "dev-server", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
-# docs/reference.md and examples/muster.yml link to the repo's own copies; the
-# unit tests read them, so the published crate's tests build from the tarball.
-include = ["/src/**", "/LICENSE", "/docs/reference.md", "/examples/muster.yml"]
+# docs/reference.md, examples/muster.yml and the plugin's skill link to the
+# repo's own copies; the unit tests read them, so the published crate's tests
+# build from the tarball.
+include = [
+    "/src/**",
+    "/LICENSE",
+    "/docs/reference.md",
+    "/examples/muster.yml",
+    "/plugin/skills/muster/SKILL.md",
+]
 
 [lib]
 name = "muster"
@@ -33,6 +40,7 @@ muster-protocol = { workspace = true }
 muster-service = { workspace = true }
 muster-store = { workspace = true }
 muster-terminal = { workspace = true }
+muster-tracker = { workspace = true }
 muster-web = { workspace = true }
 
 alacritty_terminal = { workspace = true }
@@ -59,14 +67,18 @@ shlex = { workspace = true }
 signal-hook = { workspace = true }
 strum = { workspace = true }
 sysinfo = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 typed-builder = { workspace = true }
+unicode-properties = { workspace = true }
 unicode-width = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 muster-client = { workspace = true, features = ["testing"] }
 muster-domain = { workspace = true, features = ["testing"] }
 muster-holder = { workspace = true, features = ["testing"] }
+muster-mcp = { workspace = true, features = ["testing"] }
 muster-os = { workspace = true, features = ["testing"] }
 muster-protocol = { workspace = true, features = ["testing"] }
 muster-store = { workspace = true, features = ["testing"] }
@@ -78,4 +90,3 @@ libc = { workspace = true }
 percent-encoding = { workspace = true }
 rusqlite = { workspace = true }
 rustix = { workspace = true, features = ["pty"] }
-tempfile = { workspace = true }

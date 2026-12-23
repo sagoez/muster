@@ -1,0 +1,22 @@
+{
+  "name": "muster",
+  "owner": {
+    "name": "Samuel Gomez",
+    "url": "https://github.com/sagoez"
+  },
+  "metadata": {
+    "description": "muster's plugin for Claude Code and Codex"
+  },
+  "plugins": [
+    {
+      "name": "muster",
+      "source": "./plugin",
+      "version": "0.21.0",
+      "description": "muster's MCP server, each session started with the project's notes, todos and locks, and edits and git held until the work is claimed",
+      "homepage": "https://github.com/sagoez/muster",
+      "repository": "https://github.com/sagoez/muster",
+      "license": "MIT",
+      "category": "development"
+    }
+  ]
+}

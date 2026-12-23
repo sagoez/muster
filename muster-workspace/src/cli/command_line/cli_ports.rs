@@ -3,7 +3,10 @@ use std::{path::Path, sync::Arc};
 use muster_client::{OpenedState, ServiceAccess};
 use muster_domain::{
     config::ConfigError,
-    port::{LocalState, ShellRegistry, StateChangeNotifier, TerminalWorkspace},
+    port::{
+        AgentMarkers, LocalState, MailFlags, MailImages, MailWaker, PaneOccupant, SettingsReader,
+        ShellRegistry, StateChangeNotifier, TerminalWorkspace, Worktrees,
+    },
     value::{Pid, ProjectRoot},
 };
 use muster_os::no_state_dir::NoStateDir;
@@ -49,6 +52,30 @@ pub trait CliPorts: Sync {
     /// Returns [`NoStateDir`] when the platform offers no state directory to
     /// keep them in.
     fn shell_registry(&self) -> Result<Arc<dyn ShellRegistry>, NoStateDir>;
+
+    /// The markers of the agents MCP servers serve, through which an agent's
+    /// hooks name it and its server writes as that name.
+    fn agent_markers(&self) -> Arc<dyn AgentMarkers>;
+
+    /// What says which agent session runs in a terminal pane, so a hook
+    /// takes a pane's name only for the agent in it.
+    fn pane_occupant(&self) -> Arc<dyn PaneOccupant>;
+
+    /// What reads a project's git worktrees.
+    fn worktrees(&self) -> Arc<dyn Worktrees>;
+
+    /// The flags telling an agent's hooks that mail waits for it.
+    fn mail_flags(&self) -> Arc<dyn MailFlags>;
+
+    /// The copies of the images messages carry.
+    ///
+    /// # Errors
+    /// Returns [`NoStateDir`] when no state directory can be resolved.
+    fn mail_images(&self) -> Result<Arc<dyn MailImages>, NoStateDir>;
+
+    /// What wakes an agent mail was sent to, telling the user instead when
+    /// it cannot and `settings` allow desktop notifications.
+    fn mail_waker(&self, settings: Arc<dyn SettingsReader + Send + Sync>) -> Arc<dyn MailWaker>;
 
     /// The hooked shell this process runs straight from: the shell its hook
     /// exported, when that is this process's direct parent and works in

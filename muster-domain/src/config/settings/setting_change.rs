@@ -1,6 +1,7 @@
 use crate::{
     color_scheme::ColorScheme,
     config::{ConfigError, McpStackEdits, SettingKey},
+    coordination::MailTrust,
     process::{RestartPolicy, StopSignal},
     pty::PtySize,
     value::{
@@ -43,6 +44,8 @@ pub enum SettingChange {
     McpStackEdits(McpStackEdits),
     /// How long a project with no shell in it keeps running.
     IdleStop(IdleStop),
+    /// How agents treat requests in the mail other agents send them.
+    MailTrust(MailTrust),
 }
 
 impl SettingChange {
@@ -69,6 +72,7 @@ impl SettingChange {
             SettingKey::DefaultStopGrace => raw.parse().map(Self::DefaultStopGrace),
             SettingKey::McpStackEdits => parse_choice(raw).map(Self::McpStackEdits),
             SettingKey::IdleStop => raw.parse().map(Self::IdleStop),
+            SettingKey::MailTrust => parse_choice(raw).map(Self::MailTrust),
         };
         change.map_err(|error| invalid(key, &error))
     }
@@ -101,6 +105,7 @@ impl SettingChange {
             Self::DefaultStopGrace(_) => SettingKey::DefaultStopGrace,
             Self::McpStackEdits(_) => SettingKey::McpStackEdits,
             Self::IdleStop(_) => SettingKey::IdleStop,
+            Self::MailTrust(_) => SettingKey::MailTrust,
         }
     }
 }
@@ -209,6 +214,11 @@ mod tests {
             refusal(SettingKey::DefaultRestart, "sometimes").contains("never, on-failure, always")
         );
         assert!(refusal(SettingKey::DefaultStopSignal, "kill").contains("terminate, interrupt"));
+        assert_eq!(
+            parse(SettingKey::MailTrust, "peer"),
+            SettingChange::MailTrust(MailTrust::Peer)
+        );
+        assert!(refusal(SettingKey::MailTrust, "full").contains("information, peer"));
     }
 
     #[test]

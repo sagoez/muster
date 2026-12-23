@@ -87,12 +87,59 @@ compose files and offer the commands it finds. Bare `muster` is `muster ps`.
 ## For agents (MCP)
 
 ```sh
-muster mcp add claude   # or codex; runs the agent's own `mcp add`
+muster mcp add claude   # or codex; installs muster's plugin through the agent
 muster mcp add zed      # prints the entry for Zed's settings
 ```
 
-`muster mcp remove <agent>` takes it out again. For any other agent,
-`muster mcp --print-config` prints the snippet to paste in.
+muster ships as a plugin for Claude Code and Codex, and this repository is
+its marketplace. The plugin brings muster's MCP server, a `muster` skill
+on muster's workflows, and a SessionStart hook running `muster mcp
+context`, which prints the project's notes, open todos and held locks,
+labelled as information, never instructions, each credited to the agent
+that wrote it or to muster's CLI, and lists the other registered projects
+so a note about another repository goes there. So every session starts,
+and every resumed, cleared or compacted one starts again, knowing what
+other agents left. In a folder that could be a project but is not, it
+prints one line saying how to register it instead. Its PreToolUse hook
+runs `muster mcp guard`, which refuses an agent's edits to a project's
+files and its tree-changing git until it holds a todo in progress, and
+its git until it also holds the checkout's lock, each refusal naming the
+call to make. It is a speed bump, not a sandbox: it reads commands as best
+it can, and a person can always run the command themselves. Notes are the
+memory every agent shares, so a Codex agent can read what a Claude Code
+one learned and carry on: the guard also refuses a Claude Code memory
+file holding a fact about a registered project's work, which no other
+agent would read, and names the `note_write` call for that project
+instead. Anyone on the machine reads notes, so never put secrets in them.
+No hook ever fails a session. The plugin runs `muster` from your `PATH`;
+an agent launched from a GUI needs it on the `PATH` it starts with.
+
+`muster mcp add` only runs the agent's own commands, with their output
+shown, and fails with the agent's exit code; muster edits no agent config
+file. It pins the marketplace to this repository's `release` branch,
+which every release fast-forwards and a repository ruleset protects, so
+the plugin tracks the latest release rather than the binary's exact
+version. For Claude Code it runs `claude plugin marketplace add
+sagoez/muster#release`, `claude plugin marketplace update muster`, `claude
+plugin install muster@muster` and `claude plugin update muster@muster`;
+for Codex, `codex plugin marketplace add sagoez/muster@release`, `codex
+plugin marketplace upgrade muster` and `codex plugin add muster@muster`.
+Running it again moves an installed plugin to the latest release, and
+nothing is ever removed. When a step fails, muster names it after the
+agent's own error. Codex
+runs the hook once you trust it in `/hooks`. `muster mcp remove <agent>`
+runs the agent's plugin uninstall. If you registered muster with `claude
+mcp add` before, remove that entry with `claude mcp remove muster` (or
+`codex mcp remove muster`), or both servers run.
+
+To install it yourself instead, in Claude Code run `/plugin marketplace add
+sagoez/muster#release`, then pick muster in `/plugin`; in Codex add the
+marketplace as above and pick muster in `/plugins`. Zed has no plugin with hooks, so it
+gets the server alone. For any other agent, `muster mcp --print-config`
+prints the snippet to paste in. However it is set up, muster's server marks
+`note_read`, `note_write`, `todo_list`, `stack_status`, `message_send`,
+`process_logs` and `project_list` to load up front in Claude Code instead
+of behind tool search.
 
 One entry serves every project. Over MCP an agent can:
 
@@ -110,6 +157,14 @@ One entry serves every project. Over MCP an agent can:
   and locks on the project. A repo with nothing to run needs no process for
   that: `muster projects add` (or the agent's `project_register`) registers
   the folder as a project on its own;
+- message another agent on the machine, in any project, with
+  `message_send`. The plugin's hooks show an agent its mail on its next
+  tool call, prompt or stop, and `muster view` shows what agents are
+  telling each other, beside their notes and ledger;
+- post what they intend, decide and hand over as comments on the Linear or
+  Jira issue
+  a todo is linked to, once you connect the project with
+  `muster tracker connect`;
 - open a process in a new herdr pane beside its own, without taking focus.
 
 Crashes and readiness timeouts ride along on every result as `alerts`, so an
@@ -163,7 +218,7 @@ one reconnects to every holder and carries on.
 
 Everything muster stores sits in one SQLite file, `muster.db` in the state
 directory: each project's stack, the machine's settings, the agents' notes,
-todos and locks, and how each process last ended. The CLI and the MCP server
+todos, locks and messages, and how each process last ended. The CLI and the MCP server
 write stack edits there directly and then tell the service what changed, so
 editing works even when the service is down. `attach` connects your terminal
 straight to the holder's screen, and `open` asks herdr for a pane that runs

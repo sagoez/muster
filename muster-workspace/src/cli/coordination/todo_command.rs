@@ -22,6 +22,21 @@ pub enum TodoCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Link a todo to an issue, whose comments its ledger entries become.
+    ///
+    /// Needs a tracker, which `muster tracker connect` sets up. Intents,
+    /// decisions and handovers already recorded on the todo are sent too.
+    Link {
+        /// Todo id.
+        id: String,
+        /// The key of an existing issue, such as ENG-123.
+        issue: String,
+    },
+    /// Unlink a todo from its issue; comments already sent stay.
+    Unlink {
+        /// Todo id.
+        id: String,
+    },
     /// Delete a todo by id.
     Rm {
         /// Todo id.

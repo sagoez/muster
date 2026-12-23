@@ -1,5 +1,6 @@
 use std::{
-    io::{self, IsTerminal},
+    fs::File,
+    io::{self, IsTerminal, Write},
     os::fd::{AsFd, OwnedFd},
 };
 
@@ -57,6 +58,15 @@ impl HostTerminal {
     /// Where the screen is drawn.
     pub fn output(&self) -> &OwnedFd {
         &self.output
+    }
+
+    /// Prints `line` on it while it is not in raw mode.
+    ///
+    /// # Errors
+    /// Returns the I/O error when the terminal cannot be written.
+    pub fn draw_line(&self, line: &str) -> io::Result<()> {
+        let mut output = File::from(self.output.try_clone()?);
+        writeln!(output, "{line}")
     }
 
     /// The terminal's size pulled within the PTY bounds, since that is the

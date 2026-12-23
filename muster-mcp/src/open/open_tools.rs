@@ -4,9 +4,8 @@
 use std::convert::Infallible;
 
 use muster_client::{
-    ClientError, OpenRequest,
+    ClientError, OpenRequest, ProcessNames,
     open::{open_beside, unopenable_here},
-    process,
 };
 use muster_domain::{
     config::ConfigError,
@@ -19,11 +18,12 @@ use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use crate::{
     open::process_open_arg::ProcessOpenArg,
     process::process_tools::{reference, resolved},
-    result::{tool_error::ToolError, tool_result::ToolResult},
-    runtime::{
-        mcp_deps::McpDeps,
-        server::{MusterMcp, json, structured, with_alerts},
+    result::{
+        alerted::Alerted,
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
     },
+    runtime::{mcp_deps::McpDeps, server::MusterMcp},
 };
 
 /// `error` from opening the running process `name` of `project` as
@@ -92,7 +92,7 @@ impl MusterMcp {
                     .map_err(|error| not_opened(project, &resolved, &request, error))
             })
             .await?;
-        structured(with_alerts(json(&view)?, &alerts)?, false)
+        structured(&Alerted::of(view, &alerts))
     }
 }
 
@@ -117,7 +117,7 @@ fn unopenable(
             .ok_or_else(|| ConfigError::UnknownProject {
                 root: project.root().as_ref().clone(),
             })?;
-    let resolved = process::resolve_among(stack.names(), &project, name)?;
+    let resolved = ProcessNames::new(&project, stack.names()).resolve(name)?;
     let error = unopenable_here(deps.service().as_ref(), &project, &resolved);
     Err(not_opened(&project, &resolved, request, error))
 }
@@ -155,8 +155,9 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::runtime::test_support::{
-        Fixture, content, fixture, fixture_with, refusal, register, runtime,
+    use crate::runtime::{
+        ToolName,
+        test_support::{Fixture, content, fixture, fixture_with, refusal, register, runtime},
     };
 
     /// The pane a workspace opens.
@@ -693,13 +694,7 @@ mod tests {
     #[test]
     fn the_open_tool_reads_as_described() {
         let fixture = fixture();
-        let tool = fixture
-            .server()
-            .tool_router
-            .list_all()
-            .into_iter()
-            .find(|tool| tool.name == "process_open")
-            .unwrap();
+        let tool = fixture.tool(ToolName::ProcessOpen);
 
         insta::assert_snapshot!(
             "process_open_description",

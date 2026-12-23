@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, PoisonError},
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -11,22 +11,26 @@ use muster_domain::{
     config::{ConfigError, Stack},
     occupancy::{Occupancy, OccupancyChange, PendingIdleStop, ShellId, ShellRecord},
     port::{
-        PendingIdleStops, ProcessHandle, RaisedEdits, RunHistory, SettingsReader, ShellRegistry,
-        StackEditLog, StackReader,
+        PendingIdleStops, PortOccupant, ProcessHandle, RaisedEdits, RunHistory, SettingsReader,
+        ShellRegistry, StackEditLog, StackReader,
     },
-    process::SettledRun,
     project::Project,
     pty::PtyError,
     settings::Settings,
-    value::{EditId, IdleStop, PaneId, Pid, ProcessName, ProjectName, ProjectRoot, StackRevision},
+    text::{ListForm, ValueList},
+    value::{
+        EditId, IdleStop, LocalPort, PaneId, Pid, ProcessName, ProjectName, ProjectRoot,
+        StackRevision,
+    },
 };
+use muster_os::{child_group, locked::Locked};
 use muster_protocol::{
-    holder::{HolderError, HolderRecord, RecordScan},
+    holder::{HolderError, HolderRecord},
     service::{
         BatchOutcome, EventKind, EventSeq, LaunchEnvironment, Located, Notice, NoticeLevel,
         PortBlock, PortHolder, PortOwner, ProcessAction, ProjectStatus, Refusal,
         SERVICE_EXIT_BOUND, ServiceErrorBody, ServiceErrorKind, ServiceRequest, ServiceResponse,
-        ServiceVersion, ShellNote, StatusAnswer, endpoint,
+        ServiceVersion, ShellNote, StatusAnswer, WaitSpec, endpoint,
     },
     workspace_request::WorkspaceRequest,
 };
@@ -36,10 +40,9 @@ use signal_hook::{
 };
 
 use crate::{
-    LONGEST_LAUNCH,
     event_loop::{
-        event::ServiceEvent, flow::Flow, project_ports::ProjectPorts, reply::Reply,
-        service_deps::ServiceDeps,
+        control_order::ControlOrder, event::ServiceEvent, flow::Flow, project_ports::ProjectPorts,
+        reply::Reply, service_deps::ServiceDeps,
     },
     events::{
         event_draft::EventDraft, event_log::EventLog, event_waiter::EventWaiter,
@@ -63,6 +66,7 @@ use crate::{
     },
     service_error::ServiceError,
     shells::{
+        entered_launch::EnteredLaunch,
         entering_launches::EnteringLaunches,
         shell_notes::ShellNotes,
         shell_sweeper::{SHELL_SWEEP_INTERVAL, ShellSweeper},
@@ -71,6 +75,8 @@ use crate::{
     supervisor::{
         HolderScreen, ScreenReply, SpawnGeneration, StaleRelease, Supervisor, SupervisorDeps,
     },
+    tracking::{LedgerSender, SendSchedule},
+    wake::{RetrySchedule, WakeRetrier},
 };
 
 /// Most shells the service keeps track of; a report from a new shell past it
@@ -84,9 +90,9 @@ pub const MAX_SHELLS: usize = 4096;
 /// from workers, so a full queue never blocks it.
 pub(crate) const EVENT_CAPACITY: usize = 256;
 /// Longest the service waits as it exits for launches and adoptions still in
-/// flight, past [`LONGEST_LAUNCH`], the longest one can take.
+/// flight, past the longest a launch can take: the holder ready timeout (5 s)
+/// plus the time a failed launch spends stopping its holder (2 s).
 const LAUNCH_DETACH_WAIT: Duration = Duration::from_secs(10);
-const _: () = assert!(LAUNCH_DETACH_WAIT.as_nanos() > LONGEST_LAUNCH.as_nanos());
 // The exit's parts, in order: the wait for launches in flight, the flush of
 // what the service records, the flush of the notices it mirrors to its log.
 // Together they are exactly the bound a client's stop waits for, so a part
@@ -120,9 +126,6 @@ const SWEEP_FAILED_NOTICE: &str = "could not remove the leftover holder handover
 /// Prefix of the notice for an ended holder's socket that could not be
 /// removed.
 const ORPHAN_SOCKET_NOTICE: &str = "could not remove the leftover holder socket";
-/// Prefix of the notice for an exit left beside no record that could not
-/// be removed.
-const ORPHAN_EXIT_NOTICE: &str = "could not remove the leftover holder exit file";
 /// Prefix of the notice for a holder sockets folder refused as not private,
 /// which stops every launch; the refusal, naming the folder and what clears
 /// it, follows.
@@ -135,22 +138,12 @@ const LEGACY_LOGS_NOTICE: &str = "could not remove the old per-holder logs";
 /// Prefix of the notice for what is left in the folder an earlier muster
 /// bound holder sockets in and cannot be removed.
 const LEGACY_SOCKETS_NOTICE: &str = "could not sweep the old holder sockets folder at";
-/// Prefix of the notice for an exit a holder left that a later run, or a
-/// service settling its run, overtook; the process follows.
-const STRANDED_DROPPED_NOTICE: &str = "dropped an exit a holder left for a run since overtaken, \
-                                       never reported or restarted, of";
-/// What follows when that exit's record could not be removed; the error
-/// follows.
-const STRANDED_KEPT_NOTICE: &str = "it is dropped again at the next start, as its record could \
-                                    not be removed";
 /// Refusal of a report from a new shell while [`MAX_SHELLS`] are known.
 const SHELL_TABLE_FULL: &str = "the service already follows as many shells as it can";
 /// Says what an idle stop stopped, before the process names.
 const IDLE_STOPPED: &str = "stopped";
 /// Says why an idle stop stopped them, before how long nobody was in it.
 const NO_SHELL_FOR: &str = "no shell in it for";
-/// Joins the names an idle stop stopped.
-const NAME_SEPARATOR: &str = ", ";
 /// Prefix of the notice for pending idle stops an earlier service left that
 /// cannot be read; the store's error follows.
 const IDLE_STOPS_UNREADABLE_NOTICE: &str = "could not read the idle stops pending when the service last ran; they arm again at the next leave";
@@ -223,6 +216,11 @@ pub struct ServiceRuntime {
     occupancy: Occupancy,
     /// Finds ended shells off the loop.
     shell_sweeper: ShellSweeper,
+    /// Retries the wake of agents that were mid-turn when mail arrived;
+    /// absent where nothing wakes agents.
+    wake_retrier: Option<WakeRetrier>,
+    /// Sends ledgers to their trackers for as long as the service runs.
+    ledger_sender: Option<LedgerSender>,
     /// When the known shells are next checked.
     sweep_deadline: Instant,
     /// Notes for each shell found after its report was answered.
@@ -270,17 +268,15 @@ impl ServiceRuntime {
         runtime.restore_shells(Instant::now());
         runtime.restore_idle_stops(Instant::now(), SystemTime::now());
         let exit = runtime.serve(&events);
+        // Told first, so what the exit cuts short pauses no project.
+        drop(runtime.ledger_sender.take());
         runtime.shutdown();
         acceptor.close();
         endpoint::withdraw_socket(&state_dir, &socket);
         runtime.detach_launches(&events);
         runtime.supervisors.clear();
         runtime.store_recorder.flush();
-        runtime
-            .notices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flush();
+        runtime.notices.locked().flush();
         runtime.event_waiters.clear();
         drop(events);
         drop(singleton);
@@ -320,6 +316,8 @@ impl ServiceRuntime {
             idle_stop_writes,
             listening,
             shells,
+            wakes,
+            trackers,
             exit_signals: _,
         } = deps;
         let notices = Notices::shared(Some(endpoint::log_path(state_dir)));
@@ -350,6 +348,10 @@ impl ServiceRuntime {
             ports_deadline: Instant::now(),
             usage_sampler: metrics.map(UsageSampler::new),
             shell_sweeper: ShellSweeper::spawn(Arc::clone(&shells), events.clone()),
+            ledger_sender: trackers.map(|trackers| {
+                LedgerSender::spawn(trackers, Arc::clone(&notices), SendSchedule::service())
+            }),
+            wake_retrier: wakes.map(|wakes| WakeRetrier::spawn(wakes, RetrySchedule::service())),
             shells,
             occupancy: Occupancy::new(),
             sweep_deadline: Instant::now() + SHELL_SWEEP_INTERVAL,
@@ -371,15 +373,12 @@ impl ServiceRuntime {
     /// Takes over what a previous service left: removes the per-holder logs
     /// of an earlier muster and stale handover files, reports every holder
     /// record that cannot be read, and loads each project with running
-    /// holders so they are adopted, as well as each whose holder left its
-    /// child's exit, which then lands like any collected exit. A project no
-    /// longer registered is loaded over an empty stack, so what it still
-    /// runs is stopped. A project whose stack cannot be read is reported,
-    /// and its holders are adopted once it can be. Last, the folder an
-    /// earlier muster bound holder sockets in is swept of what no running
-    /// holder still needs. The records are read, and their holders'
-    /// liveness worked out, once, and every step judges the holders by that
-    /// one reading.
+    /// holders so they are adopted. A project no longer registered is loaded
+    /// over an empty stack, so what it still runs is stopped. A project whose
+    /// stack cannot be read is reported, and its holders are adopted once it
+    /// can be. Last, the folder an earlier muster bound holder sockets in is
+    /// swept of what no running holder still needs. The records are read
+    /// once, and every step judges the holders by that one reading.
     fn adopt_running(&mut self) {
         if let Err(error) = self.holders.remove_legacy_logs() {
             self.notify(
@@ -388,7 +387,7 @@ impl ServiceRuntime {
                 format!("{LEGACY_LOGS_NOTICE}: {error}"),
             );
         }
-        let scan = self.holders.scan_records(None);
+        let scan = self.holders.scan_records();
         for failure in self.holders.sweep_sockets(&scan) {
             if failure.target() == SweepTarget::Folder
                 && matches!(failure.error(), HolderError::InsecureSocketDir { .. })
@@ -416,13 +415,13 @@ impl ServiceRuntime {
                 ),
             );
         }
-        let projects: BTreeSet<ProjectRoot> = scan
-            .live()
+        let records = scan.live();
+        let projects: BTreeSet<ProjectRoot> = records
             .iter()
             .map(|record| record.project().clone())
             .collect();
         for project in projects {
-            if let Err(refused) = self.load(&project, &scan) {
+            if let Err(refused) = self.load(&project, &records) {
                 self.notify(
                     Some(project),
                     NoticeLevel::Error,
@@ -645,18 +644,18 @@ impl ServiceRuntime {
                 generation,
                 output,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_output(pane, generation, output);
-                }
+                });
             },
             ServiceEvent::Respawn {
                 project,
                 pane,
                 generation,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_respawn(pane, generation);
-                }
+                });
             },
             ServiceEvent::ForceStop {
                 project,
@@ -664,9 +663,9 @@ impl ServiceRuntime {
                 spawn_generation,
                 shutdown_generation,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_force_stop(pane, spawn_generation, shutdown_generation);
-                }
+                });
             },
             ServiceEvent::Spawned {
                 project,
@@ -687,37 +686,16 @@ impl ServiceRuntime {
                 port,
                 occupant,
             } => {
-                let lineage = occupant.lineage();
-                let holder = self
-                    .supervisors
-                    .values()
-                    .find_map(|supervisor| supervisor.holder_of_pids(&lineage))
-                    .map_or(PortOwner::Other(occupant), PortOwner::Supervised);
-                let block = PortBlock::builder().port(port).holder(holder).build();
+                let block = self.port_block(port, occupant);
                 let entering = self.settle_entering(&project, pane, generation);
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_launch_blocked(pane, generation, block.clone());
-                }
-                if let Some((shell, project, name)) = entering {
-                    let refusal = Refusal::builder()
-                        .name(name)
-                        .reason(block.to_string())
-                        .block(Some(block))
-                        .build();
-                    self.shell_notes
-                        .queue(shell, ShellNote::Refused { project, refusal });
+                });
+                if let Some(launch) = entering {
+                    self.note_refusal(&launch, block);
                 }
             },
-            ServiceEvent::ShellsGone { shells } => {
-                let mut changes = Vec::new();
-                for shell in shells {
-                    self.shell_notes.forget(&shell);
-                    self.entering.forget_shell(&shell);
-                    self.shell_environments.remove(&shell);
-                    changes.extend(self.occupancy.remove(&shell));
-                }
-                self.occupancy_changed(&changes, Instant::now());
-            },
+            ServiceEvent::ShellsGone { shells } => self.shells_gone(shells),
             ServiceEvent::Adopted {
                 project,
                 pane,
@@ -728,24 +706,14 @@ impl ServiceRuntime {
                 Some(supervisor) => supervisor.handle_adopted(pane, generation, &record, result),
                 None => release_unrecorded(result),
             },
-            ServiceEvent::ExitCollected {
-                project,
-                pane,
-                generation,
-                outcome,
-            } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
-                    supervisor.handle_exit_collected(pane, generation, outcome);
-                }
-            },
             ServiceEvent::AdoptionRetryDue {
                 project,
                 pane,
                 attempt,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_adoption_retry_due(pane, attempt);
-                }
+                });
             },
             ServiceEvent::ReconnectLocated {
                 project,
@@ -753,13 +721,13 @@ impl ServiceRuntime {
                 generation,
                 record,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_reconnect_located(
                         pane,
                         generation,
                         record.map(|record| *record),
                     );
-                }
+                });
             },
             ServiceEvent::LogRead {
                 project,
@@ -767,9 +735,9 @@ impl ServiceRuntime {
                 read,
                 result,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_log_read(pane, read, *result);
-                }
+                });
             },
             ServiceEvent::AdoptionProbed {
                 project,
@@ -778,14 +746,14 @@ impl ServiceRuntime {
                 asked,
                 record,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_adoption_probed(
                         pane,
                         attempt,
                         asked,
                         record.map(|record| *record),
                     );
-                }
+                });
             },
             ServiceEvent::ProbePassed {
                 project,
@@ -793,9 +761,9 @@ impl ServiceRuntime {
                 generation,
                 probe,
             } => {
-                if let Some(supervisor) = self.supervisors.get_mut(&project) {
+                self.on_supervisor(&project, |supervisor| {
                     supervisor.handle_probe_passed(pane, generation, &probe);
-                }
+                });
             },
             ServiceEvent::PortsSampled { ports } => {
                 for supervisor in self.supervisors.values_mut() {
@@ -813,6 +781,52 @@ impl ServiceRuntime {
             },
         }
         Flow::Continue
+    }
+
+    /// Has the supervisor of `project` do `act`, when the project is loaded:
+    /// an event of one unloaded since is dropped.
+    fn on_supervisor(&mut self, project: &ProjectRoot, act: impl FnOnce(&mut Supervisor)) {
+        if let Some(supervisor) = self.supervisors.get_mut(project) {
+            act(supervisor);
+        }
+    }
+
+    /// What holds `port`, whose `occupant` a launch found: a supervised
+    /// process when its lineage leads to one.
+    fn port_block(&self, port: LocalPort, occupant: PortOccupant) -> PortBlock {
+        let lineage = occupant.lineage();
+        let holder = self
+            .supervisors
+            .values()
+            .find_map(|supervisor| supervisor.holder_of_pids(&lineage))
+            .map_or(PortOwner::Other(occupant), PortOwner::Supervised);
+        PortBlock::builder().port(port).holder(holder).build()
+    }
+
+    /// Queues for the shell whose entering began `launch` the note that
+    /// `block` refused it.
+    fn note_refusal(&mut self, launch: &EnteredLaunch, block: PortBlock) {
+        let refusal = Refusal::builder()
+            .name(launch.name().clone())
+            .reason(block.to_string())
+            .block(Some(block))
+            .build();
+        self.shell_notes.queue(*launch.shell(), ShellNote::Refused {
+            project: launch.project().clone(),
+            refusal,
+        });
+    }
+
+    /// Forgets the ended `shells`, each no longer in its project.
+    fn shells_gone(&mut self, shells: Vec<ShellId>) {
+        let mut changes = Vec::new();
+        for shell in shells {
+            self.shell_notes.forget(&shell);
+            self.entering.forget_shell(&shell);
+            self.shell_environments.remove(&shell);
+            changes.extend(self.occupancy.remove(&shell));
+        }
+        self.occupancy_changed(&changes, Instant::now());
     }
 
     /// Answers one client request on `reply`: at once, once a worker has read
@@ -844,64 +858,15 @@ impl ServiceRuntime {
         request: ServiceRequest,
         reply: &Sender<ServiceResponse>,
     ) -> Result<Reply, ServiceErrorBody> {
-        match &request {
-            ServiceRequest::Up { project, .. } | ServiceRequest::Control { project, .. } => {
-                self.refresh_stack(project)?;
-                self.supervisor(project)?;
-                self.share_held_ports();
-            },
-            ServiceRequest::Ps {
-                project: Some(project),
-            }
-            | ServiceRequest::Events {
-                project: Some(project),
-                ..
-            } => self.refresh_stack(project)?,
-            ServiceRequest::Ps { project: None } => {
-                let loaded: Vec<ProjectRoot> = self.supervisors.keys().cloned().collect();
-                for project in &loaded {
-                    self.refresh_stack(project)?;
-                }
-            },
-            ServiceRequest::Events { project: None, .. }
-            | ServiceRequest::Hello { .. }
-            | ServiceRequest::Down { .. }
-            | ServiceRequest::Wait { .. }
-            | ServiceRequest::Locate { .. }
-            | ServiceRequest::Log { .. }
-            | ServiceRequest::Screen { .. }
-            | ServiceRequest::Notices { .. }
-            | ServiceRequest::Workspace { .. }
-            | ServiceRequest::StackChanged { .. }
-            | ServiceRequest::SettingsChanged
-            | ServiceRequest::ShellReport { .. }
-            | ServiceRequest::Replace
-            | ServiceRequest::Stop => {},
-        }
+        self.refresh_for(&request)?;
         let response = match request {
             ServiceRequest::Replace | ServiceRequest::Stop => return Ok(Reply::Exit),
-            ServiceRequest::Screen { project, name } => {
-                let screen = self.process(&project, &name)?.screen(&name);
-                return screen.map(Reply::Screen).ok_or_else(|| {
-                    refused(
-                        ServiceErrorKind::UnknownProcess,
-                        format!("{UNKNOWN_PROCESS}: {name}"),
-                    )
-                });
-            },
+            ServiceRequest::Screen { project, name } => return self.screen(&project, &name),
             ServiceRequest::Workspace {
                 project,
                 request: WorkspaceRequest::SendInput { name, data },
             } => {
-                if !self
-                    .process(&project, &name)?
-                    .send_input(&name, data.as_bytes())
-                {
-                    return Err(refused(
-                        ServiceErrorKind::NotRunning,
-                        NOT_RUNNING.to_string(),
-                    ));
-                }
+                self.send_input(&project, &name, data.as_bytes())?;
                 ServiceResponse::Ok
             },
             ServiceRequest::Hello { .. } => ServiceResponse::Hello {
@@ -911,24 +876,8 @@ impl ServiceRuntime {
             ServiceRequest::Up {
                 project,
                 environment,
-                wait: None,
-            } => {
-                let outcome = self.supervisor(&project)?.up(&environment);
-                self.client_acts_on(&project);
-                self.hold_up(&project);
-                ServiceResponse::Batch(outcome)
-            },
-            ServiceRequest::Up {
-                project,
-                environment,
-                wait: Some(wait),
-            } => {
-                self.supervisor(&project)?
-                    .up_waiting(&environment, &wait, reply.clone())?;
-                self.client_acts_on(&project);
-                self.hold_up(&project);
-                return Ok(Reply::Held);
-            },
+                wait,
+            } => return self.up(&project, &environment, wait.as_ref(), reply),
             ServiceRequest::Wait {
                 project,
                 name,
@@ -966,63 +915,23 @@ impl ServiceRuntime {
                 name,
                 action,
                 environment,
-                wait: None,
+                wait,
             } => {
-                let supervisor = self.process(&project, &name)?;
-                let held = brings_up(action);
-                if held {
-                    supervisor.hold_up();
-                }
-                control(supervisor, &name, action, &environment);
-                if held {
-                    self.entering.forget_project(&project);
-                }
-                self.client_acts_on(&project);
-                ServiceResponse::Ok
-            },
-            ServiceRequest::Control {
-                project,
-                name,
-                action,
-                environment,
-                wait: Some(wait),
-            } => {
-                let supervisor = self.process(&project, &name)?;
-                let mut prepared = supervisor.prepare_wait(&name, &wait)?;
-                let held = brings_up(action);
-                if held {
-                    supervisor.hold_up();
-                }
-                let fresh = match action {
-                    ProcessAction::Start if supervisor.runs_or_starts(&name) => {
-                        prepared = prepared.on_a_running_process();
-                        false
-                    },
-                    ProcessAction::Start | ProcessAction::Restart => true,
-                    ProcessAction::Stop
-                    | ProcessAction::Pause
-                    | ProcessAction::Resume
-                    | ProcessAction::Kill => false,
-                };
-                let before = supervisor.generation_of(&name);
-                control(supervisor, &name, action, &environment);
-                supervisor.begin_wait(prepared, fresh.then_some(before), reply.clone());
-                if held {
-                    self.entering.forget_project(&project);
-                }
-                self.client_acts_on(&project);
-                return Ok(Reply::Held);
+                let order = ControlOrder::builder()
+                    .project(project)
+                    .name(name)
+                    .action(action)
+                    .environment(environment)
+                    .build();
+                return self.carry_out(&order, wait.as_ref(), reply);
             },
             ServiceRequest::Locate { project, name } => {
                 self.locate(&project, &name, reply.clone())?;
                 return Ok(Reply::Held);
             },
-            ServiceRequest::Notices { project } => ServiceResponse::Notices(
-                self.notices
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .recent(&project),
-            ),
+            ServiceRequest::Notices { project } => {
+                ServiceResponse::Notices(self.notices.locked().recent(&project))
+            },
             ServiceRequest::StackChanged { project } => {
                 self.stack_changed(&project)?;
                 ServiceResponse::Ok
@@ -1035,8 +944,173 @@ impl ServiceRuntime {
                 record,
                 environment,
             } => ServiceResponse::ShellNotes(self.shell_report(&record, environment.as_ref())?),
+            ServiceRequest::RetryWake { arrival } => {
+                if let Some(retrier) = &self.wake_retrier {
+                    retrier.retry(arrival);
+                }
+                ServiceResponse::Ok
+            },
         };
         Ok(Reply::Now(response))
+    }
+
+    /// Reads the stored stack again for a request whose answer depends on it,
+    /// and shares the held ports before one that launches.
+    ///
+    /// # Errors
+    /// Returns the refusal when a project cannot be loaded or read.
+    fn refresh_for(&mut self, request: &ServiceRequest) -> Result<(), ServiceErrorBody> {
+        match request {
+            ServiceRequest::Up { project, .. } | ServiceRequest::Control { project, .. } => {
+                self.refresh_stack(project)?;
+                self.supervisor(project)?;
+                self.share_held_ports();
+            },
+            ServiceRequest::Ps {
+                project: Some(project),
+            }
+            | ServiceRequest::Events {
+                project: Some(project),
+                ..
+            } => self.refresh_stack(project)?,
+            ServiceRequest::Ps { project: None } => {
+                let loaded: Vec<ProjectRoot> = self.supervisors.keys().cloned().collect();
+                for project in &loaded {
+                    self.refresh_stack(project)?;
+                }
+            },
+            ServiceRequest::Events { project: None, .. }
+            | ServiceRequest::Hello { .. }
+            | ServiceRequest::Down { .. }
+            | ServiceRequest::Wait { .. }
+            | ServiceRequest::Locate { .. }
+            | ServiceRequest::Log { .. }
+            | ServiceRequest::Screen { .. }
+            | ServiceRequest::Notices { .. }
+            | ServiceRequest::Workspace { .. }
+            | ServiceRequest::StackChanged { .. }
+            | ServiceRequest::SettingsChanged
+            | ServiceRequest::ShellReport { .. }
+            | ServiceRequest::RetryWake { .. }
+            | ServiceRequest::Replace
+            | ServiceRequest::Stop => {},
+        }
+        Ok(())
+    }
+
+    /// The screen of the process `name` of `project`.
+    ///
+    /// # Errors
+    /// Returns the refusal when the project or process is unknown.
+    fn screen(
+        &mut self,
+        project: &ProjectRoot,
+        name: &ProcessName,
+    ) -> Result<Reply, ServiceErrorBody> {
+        self.process(project, name)?
+            .screen(name)
+            .map(Reply::Screen)
+            .ok_or_else(|| {
+                refused(
+                    ServiceErrorKind::UnknownProcess,
+                    format!("{UNKNOWN_PROCESS}: {name}"),
+                )
+            })
+    }
+
+    /// Types `bytes` into the process `name` of `project`.
+    ///
+    /// # Errors
+    /// Returns the refusal when the project or process is unknown, or the
+    /// process does not run.
+    fn send_input(
+        &mut self,
+        project: &ProjectRoot,
+        name: &ProcessName,
+        bytes: &[u8],
+    ) -> Result<(), ServiceErrorBody> {
+        if self.process(project, name)?.send_input(name, bytes) {
+            return Ok(());
+        }
+        Err(refused(
+            ServiceErrorKind::NotRunning,
+            NOT_RUNNING.to_string(),
+        ))
+    }
+
+    /// Starts the autostart set of `project` with `environment`, answering
+    /// at once with what it did, or on `reply` once `wait` ends when given.
+    ///
+    /// # Errors
+    /// Returns the refusal when the project is unknown or the wait cannot be
+    /// taken.
+    fn up(
+        &mut self,
+        project: &ProjectRoot,
+        environment: &LaunchEnvironment,
+        wait: Option<&WaitSpec>,
+        reply: &Sender<ServiceResponse>,
+    ) -> Result<Reply, ServiceErrorBody> {
+        let supervisor = self.supervisor(project)?;
+        let answer = match wait {
+            None => Reply::Now(ServiceResponse::Batch(supervisor.up(environment))),
+            Some(wait) => {
+                supervisor.up_waiting(environment, wait, reply.clone())?;
+                Reply::Held
+            },
+        };
+        self.client_acts_on(project);
+        self.hold_up(project);
+        Ok(answer)
+    }
+
+    /// Carries out `order`, answering at once, or on `reply` once `wait` on
+    /// the run it leaves ends when given.
+    ///
+    /// # Errors
+    /// Returns the refusal when the project or process is unknown or the
+    /// wait cannot be taken, the action then not applied.
+    fn carry_out(
+        &mut self,
+        order: &ControlOrder,
+        wait: Option<&WaitSpec>,
+        reply: &Sender<ServiceResponse>,
+    ) -> Result<Reply, ServiceErrorBody> {
+        let (name, action) = (order.name(), order.action());
+        let supervisor = self.process(order.project(), name)?;
+        let prepared = wait
+            .map(|wait| supervisor.prepare_wait(name, wait))
+            .transpose()?;
+        let held = brings_up(action);
+        if held {
+            supervisor.hold_up();
+        }
+        let already_up = action == ProcessAction::Start && supervisor.runs_or_starts(name);
+        let begins_run = match action {
+            ProcessAction::Start | ProcessAction::Restart => !already_up,
+            ProcessAction::Stop
+            | ProcessAction::Pause
+            | ProcessAction::Resume
+            | ProcessAction::Kill => false,
+        };
+        let before = supervisor.generation_of(name);
+        control(supervisor, name, action, order.environment());
+        let answer = match prepared {
+            None => Reply::Now(ServiceResponse::Ok),
+            Some(prepared) if already_up => {
+                supervisor.begin_wait(prepared.on_a_running_process(), None, reply.clone());
+                Reply::Held
+            },
+            Some(prepared) => {
+                supervisor.begin_wait(prepared, begins_run.then_some(before), reply.clone());
+                Reply::Held
+            },
+        };
+        if held {
+            self.entering.forget_project(order.project());
+        }
+        self.client_acts_on(order.project());
+        Ok(answer)
     }
 
     /// Applies `record`, a shell's report that its folder is in its project:
@@ -1206,12 +1280,17 @@ impl ServiceRuntime {
         project: &ProjectRoot,
         pane: PaneId,
         generation: SpawnGeneration,
-    ) -> Option<(ShellId, ProjectName, ProcessName)> {
+    ) -> Option<EnteredLaunch> {
         let supervisor = self.supervisors.get(project)?;
         let name = supervisor.workspace().process(pane)?.name().clone();
         let shell = self.entering.settle(project, &name)?;
-        (supervisor.generations().get(&pane) == Some(&generation))
-            .then(|| (shell, supervisor.project().name().clone(), name))
+        (supervisor.generations().get(&pane) == Some(&generation)).then(|| {
+            EnteredLaunch::builder()
+                .shell(shell)
+                .project(supervisor.project().name().clone())
+                .name(name)
+                .build()
+        })
     }
 
     /// Asks the sweeper which known shells ended once the sweep interval
@@ -1294,10 +1373,7 @@ impl ServiceRuntime {
             Some(raised) => Some(*raised),
             None => self.raised.raised_through(project).map_err(store_refusal)?,
         };
-        let mut log = self
-            .event_log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut log = self.event_log.locked();
         for edit in edits
             .iter()
             .filter(|edit| raised.is_none_or(|raised| *edit.id() > raised))
@@ -1374,11 +1450,7 @@ impl ServiceRuntime {
     /// newest event: the loop records every event, so each one up to it
     /// happened before they were read and each later one after.
     fn status_answer(&self, projects: Vec<ProjectStatus>) -> ServiceResponse {
-        let cursor = self
-            .event_log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .latest();
+        let cursor = self.event_log.locked().latest();
         ServiceResponse::Status(
             StatusAnswer::builder()
                 .projects(projects)
@@ -1488,27 +1560,27 @@ impl ServiceRuntime {
     /// cannot be read.
     fn supervisor(&mut self, project: &ProjectRoot) -> Result<&mut Supervisor, ServiceErrorBody> {
         if !self.supervisors.contains_key(project) {
-            let scan = self.holders.scan_records(Some(project));
-            self.load(project, &scan)?;
+            let records = self.holders.live_records();
+            self.load(project, &records)?;
         }
         self.supervisors
             .get_mut(project)
             .ok_or_else(|| unknown_project(project))
     }
 
-    /// Loads `project`'s supervisor over its stored stack and adopts each
-    /// record of `scan` that runs one of its processes, in the scan's
-    /// order, so a live copy of a process is adopted before an exit left of
-    /// it. A project no longer registered is loaded over an empty stack only
-    /// while `scan` shows it still runs something, which is then stopped.
-    /// An exit a holder left that a later run overtook, or a service settled
-    /// since its run began, is dropped with a notice, never replayed.
+    /// Loads `project`'s supervisor over its stored stack and adopts each of
+    /// `records` that runs one of its processes. A project no longer
+    /// registered is loaded over an empty stack only while `records` show it
+    /// still runs something, which is then stopped.
     ///
     /// # Errors
     /// Returns the refusal when `project` is not registered and runs nothing,
     /// or its stack cannot be read.
-    fn load(&mut self, project: &ProjectRoot, scan: &RecordScan) -> Result<(), ServiceErrorBody> {
-        let records = scan.live();
+    fn load(
+        &mut self,
+        project: &ProjectRoot,
+        records: &[HolderRecord],
+    ) -> Result<(), ServiceErrorBody> {
         let held: Vec<&HolderRecord> = records
             .iter()
             .filter(|record| record.project() == project)
@@ -1526,7 +1598,6 @@ impl ServiceRuntime {
             None => return Err(unknown_project(project)),
         };
         let ended = self.runs.ended_runs(project).map_err(store_refusal)?;
-        let settled = self.runs.settled_runs(project).map_err(store_refusal)?;
         self.raise_edits(project)?;
         let shared = SharedHolders::new(Arc::clone(&self.holders));
         let deps = SupervisorDeps::builder()
@@ -1544,30 +1615,12 @@ impl ServiceRuntime {
             Supervisor::new(stack.project().clone(), &stack, deps).with_adopter(Box::new(shared));
         supervisor.restore_ends(&ended);
         supervisor.set_shells(occupants(&self.occupancy, project));
-        for record in &held {
-            if scan.is_stranded(record) && is_overtaken(record, &held, scan, &settled) {
-                self.forget_stranded(project, record);
-                continue;
-            }
-            supervisor.adopt((*record).clone());
+        for record in held {
+            supervisor.adopt(record.clone());
         }
         self.supervisors.insert(project.clone(), supervisor);
         self.stack_revisions.insert(project.clone(), revision);
         Ok(())
-    }
-
-    /// Drops the exit the holder `record` names left for a later service,
-    /// which a later run or a settled one overtook, with its record, and
-    /// says so for `project`.
-    fn forget_stranded(&mut self, project: &ProjectRoot, record: &HolderRecord) {
-        let message = match self.holders.forget_stranded(record) {
-            Ok(()) => format!("{STRANDED_DROPPED_NOTICE} {}", record.process()),
-            Err(error) => format!(
-                "{STRANDED_DROPPED_NOTICE} {}; {STRANDED_KEPT_NOTICE}: {error}",
-                record.process()
-            ),
-        };
-        self.notify(Some(project.clone()), NoticeLevel::Warning, message);
     }
 
     /// Lets go of every process without stopping any.
@@ -1625,10 +1678,7 @@ impl ServiceRuntime {
         if let Some(project) = &project {
             self.supervisor(project)?;
         }
-        let log = self
-            .event_log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let log = self.event_log.locked();
         let page = log.page(project.as_ref(), since, &kinds);
         if !page.events().is_empty() || wait.is_zero() || *page.gap() {
             return Ok(Reply::Now(ServiceResponse::Events(page)));
@@ -1651,10 +1701,7 @@ impl ServiceRuntime {
         if self.event_waiters.is_empty() {
             return;
         }
-        let log = self
-            .event_log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let log = self.event_log.locked();
         self.event_waiters.retain(|waiter| {
             let page = log.page(waiter.project.as_ref(), Some(waiter.since), &waiter.kinds);
             if page.events().is_empty() && now < waiter.deadline {
@@ -1704,17 +1751,14 @@ impl ServiceRuntime {
         kind: EventKind,
         message: String,
     ) {
-        self.event_log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record(
-                EventDraft::builder()
-                    .project(project.clone())
-                    .process(None)
-                    .kind(kind)
-                    .detail(message.clone())
-                    .build(),
-            );
+        self.event_log.locked().record(
+            EventDraft::builder()
+                .project(project.clone())
+                .process(None)
+                .kind(kind)
+                .detail(message.clone())
+                .build(),
+        );
         let notice = Notice::builder()
             .at(SystemTime::now())
             .project(project)
@@ -1722,10 +1766,7 @@ impl ServiceRuntime {
             .level(level)
             .message(message)
             .build();
-        self.notices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(notice);
+        self.notices.locked().push(notice);
     }
 }
 
@@ -1767,8 +1808,10 @@ fn relay_exit_signals(
 }
 
 /// Ends the service at once on `signal`, as its default action does, for a
-/// second terminate or hangup while a graceful exit runs.
+/// second terminate or hangup while a graceful exit runs. A helper call in
+/// flight, such as a token command, ends with it.
 fn exit_at_once(signal: i32) {
+    child_group::kill_all();
     let _ = emulate_default_handler(signal);
 }
 
@@ -1795,29 +1838,6 @@ fn occupants(occupancy: &Occupancy, project: &ProjectRoot) -> u32 {
     u32::try_from(occupancy.occupants(project)).unwrap_or(u32::MAX)
 }
 
-/// Whether the exit the stranded holder `record` left was overtaken, so it
-/// is never replayed against what came after it: another of `held`, the
-/// records of its project, runs its process, as a live holder or a child
-/// running on, or began a later run of it, or a service settled a run of
-/// it, as `settled` stores, after this run began.
-fn is_overtaken(
-    record: &HolderRecord,
-    held: &[&HolderRecord],
-    scan: &RecordScan,
-    settled: &[SettledRun],
-) -> bool {
-    let started = record.child_started_at();
-    let later_copy = held.iter().any(|other| {
-        other.id() != record.id()
-            && other.process() == record.process()
-            && (!scan.is_stranded(other) || other.child_started_at() > started)
-    });
-    later_copy
-        || settled
-            .iter()
-            .any(|run| run.process() == record.process() && *run.at() > started)
-}
-
 /// Whether `action` brings a process up, as a client asking holds a
 /// project's idle stop off.
 fn brings_up(action: ProcessAction) -> bool {
@@ -1841,10 +1861,9 @@ fn idle_stop_message(
     if outcome.acted().is_empty() {
         return None;
     }
-    let names: Vec<&str> = outcome.acted().iter().map(AsRef::as_ref).collect();
     Some(format!(
         "{project}: {IDLE_STOPPED} {}: {NO_SHELL_FOR} {idle_stop}",
-        names.join(NAME_SEPARATOR)
+        ValueList::of_values(outcome.acted()).written(ListForm::Commas)
     ))
 }
 
@@ -1890,7 +1909,6 @@ fn sweep_notice(failure: &SweepFailure, folder_notice: &str) -> String {
         SweepTarget::Folder => folder_notice,
         SweepTarget::HandoverFile => SWEEP_FAILED_NOTICE,
         SweepTarget::Socket => ORPHAN_SOCKET_NOTICE,
-        SweepTarget::LeftExit => ORPHAN_EXIT_NOTICE,
     };
     format!(
         "{opening} {}: {}",
@@ -1920,12 +1938,10 @@ mod tests {
         port::{PortOccupant, ProcessRunner, SettingsStore, StackStore},
         process::{
             LogPattern, PatternKind, PatternText, ProcessState, Readiness, ReadyCheck, ReadyProbe,
-            RestartPolicy, StopPolicy, StopSignal,
+            StopPolicy, StopSignal,
         },
-        pty::{ExitOutcome, ProcessOutput, PtySize},
-        value::{
-            CommandLine, EpochNanos, LocalPort, OutputCursor, PaneId, PositiveDuration, StopGrace,
-        },
+        pty::{ProcessOutput, PtySize},
+        value::{CommandLine, EpochNanos, LocalPort, PaneId, PositiveDuration, StopGrace},
     };
     use muster_os::{
         private_dir::create_private_dir_all,
@@ -1934,9 +1950,7 @@ mod tests {
         test_wait::{POLL, REPLY, WAIT, wait_until, wait_within},
     };
     use muster_protocol::{
-        holder::{
-            ClientMessage, ClientRole, HolderId, LeftExit, LogQuery, client::greet, read_log,
-        },
+        holder::{ClientMessage, ClientRole, HolderId, LogQuery, ProcessLog, client::greet},
         ipc,
         service::{
             BatchOutcome, EventPage, OccupancyStatus, StateGoal, WaitCondition, WaitSpec,
@@ -1962,15 +1976,13 @@ mod tests {
         instance::running::Running,
         supervisor::{
             ChannelOutputSink, SpawnGeneration,
-            testing::{KillCountHandle, Orphan, test_settings, test_stop},
+            testing::{KillCountHandle, Orphan, StubHandle, test_settings, test_stop},
         },
     };
 
     /// Longest the loop may take to answer a request while a holder read,
     /// launch or adoption is stalled, far below the holder timeouts.
     const PROMPT_ANSWER: Duration = Duration::from_secs(2);
-    /// How long before a service settled a run that run began.
-    const SETTLED_AFTER: Duration = Duration::from_secs(60);
     /// How long a gated holder waits after the service is told to stop,
     /// well inside the holder ready timeout.
     const GATE_DELAY: Duration = Duration::from_millis(300);
@@ -2066,7 +2078,7 @@ mod tests {
             Singleton::acquire(&fixture.state_dir()).unwrap().is_some(),
             "the lock is released"
         );
-        let live = fixture.runner().scan_records(None).live();
+        let live = fixture.runner().live_records();
         assert_eq!(live.len(), 1, "the holder keeps running");
         assert_eq!(live[0].child_pid(), pid);
 
@@ -2118,7 +2130,7 @@ mod tests {
         let status = service.wait_for(&project, "eager", ProcessState::Running);
         assert!(process(&status, "eager").pid().is_some());
         assert_eq!(*process(&status, "lazy").state(), ProcessState::Pending);
-        assert_eq!(fixture.runner().scan_records(None).live().len(), 1);
+        assert_eq!(fixture.runner().live_records().len(), 1);
         service.stop();
     }
 
@@ -2196,7 +2208,7 @@ mod tests {
         }) else {
             panic!("a running process is located");
         };
-        let record = &fixture.runner().scan_records(None).live()[0];
+        let record = &fixture.runner().live_records()[0];
         assert_eq!(located.socket(), record.socket());
         assert_eq!(located.log(), record.log());
 
@@ -2428,202 +2440,6 @@ mod tests {
             .build()
     }
 
-    /// A pid that belonged to a process that has exited.
-    fn gone_pid() -> Pid {
-        let mut exited = process::Command::new("true").spawn().unwrap();
-        let pid = Pid::try_new(exited.id()).unwrap();
-        exited.wait().unwrap();
-        pid
-    }
-
-    /// The exit a holder left beside its record, unable to have it
-    /// collected, lands like any collected exit once a service starts: `ps`
-    /// shows it as the last exit of a process it settles, it is stored as how
-    /// the run ended, a process restarting on failure is restarted by its
-    /// policy, and the records go.
-    #[test]
-    fn a_stranded_exit_lands_like_any_collected_exit() {
-        let fixture = Fixture::new();
-        let project = fixture.project(vec![
-            sleeper("api", false).with_restart(RestartPolicy::OnFailure),
-            sleeper("once", false),
-        ]);
-        let stranded: Vec<HolderRecord> = ["api", "once"]
-            .into_iter()
-            .map(|name| strand(&fixture, &project, name, SystemTime::now()))
-            .collect();
-
-        let service = fixture.start(Arc::new(fixture.runner()));
-
-        let once = service.wait_for(&project, "once", ProcessState::Crashed);
-        let api = service.wait_for(&project, "api", ProcessState::Running);
-        assert_eq!(
-            process(&once, "once")
-                .last_exit()
-                .as_ref()
-                .map(|last| last.outcome().clone()),
-            Some(ExitOutcome::FAILED_UNKNOWN)
-        );
-        assert_eq!(*process(&api, "api").restarts(), 1, "restarted by policy");
-        wait_until("the crash to be stored", || {
-            fixture
-                .store()
-                .ended_runs(&project)
-                .unwrap()
-                .iter()
-                .any(|run| {
-                    run.process().as_ref() == "once"
-                        && *run.outcome() == ExitOutcome::FAILED_UNKNOWN
-                })
-        });
-        wait_until("the stranded records to go", || {
-            let live = fixture.runner().scan_records(None).live();
-            stranded.iter().all(|record| !live.contains(record))
-        });
-        service.stop();
-    }
-
-    /// Saves the record of a dead holder of `name` in `project` whose run
-    /// began at `started`, with a failed exit left beside it, as a holder no
-    /// supervisor could reach leaves it.
-    fn strand(
-        fixture: &Fixture,
-        project: &ProjectRoot,
-        name: &str,
-        started: SystemTime,
-    ) -> HolderRecord {
-        let left = HolderRecord::builder()
-            .id(HolderId::generate().unwrap())
-            .project(project.clone())
-            .process(ProcessName::try_new(name).unwrap())
-            .command(CommandLine::try_new(SLEEPER).unwrap())
-            .stop(test_stop())
-            .socket(fixture.scratch().path().join("gone.sock"))
-            .holder_pid(Pid::try_new(process::id()).unwrap())
-            .child_pid(gone_pid())
-            .child_start_token(None)
-            .log(fixture.scratch().path().join("api.log"))
-            .child_started_at(started)
-            .build();
-        left.save_stranded(
-            fixture.dirs().records(),
-            &LeftExit::builder()
-                .outcome(ExitOutcome::FAILED_UNKNOWN)
-                .run_start(OutputCursor::new(0))
-                .build(),
-        )
-        .unwrap();
-        left
-    }
-
-    /// Whether a notice of `project` says a stranded exit was dropped.
-    fn told_dropped(service: &Running, project: &ProjectRoot) -> bool {
-        service
-            .notices(project)
-            .iter()
-            .any(|notice| notice.message().starts_with(STRANDED_DROPPED_NOTICE))
-    }
-
-    /// An exit a holder left of a process a live holder runs, whether its
-    /// run began before or after the live one's, is dropped with a notice:
-    /// the live copy is adopted as it runs, never restarted by the exit's
-    /// policy, and the exits' records go.
-    #[test]
-    fn a_stranded_exit_beside_a_live_copy_of_its_process_is_dropped() {
-        let fixture = Fixture::new();
-        let project = fixture.project(vec![
-            sleeper("api", true).with_restart(RestartPolicy::OnFailure),
-        ]);
-        let before = SystemTime::now();
-        let service = fixture.start(Arc::new(fixture.runner()));
-        service.up(&project);
-        let running = service.wait_for(&project, "api", ProcessState::Running);
-        let pid = process(&running, "api").pid().unwrap();
-        service.stop();
-        let stranded = [
-            strand(&fixture, &project, "api", before),
-            strand(&fixture, &project, "api", SystemTime::now()),
-        ];
-
-        let successor = fixture.start(Arc::new(fixture.runner()));
-
-        let api = successor.wait_for(&project, "api", ProcessState::Running);
-        assert_eq!(*process(&api, "api").pid(), Some(pid), "the live copy");
-        assert_eq!(*process(&api, "api").restarts(), 0, "never restarted");
-        assert!(told_dropped(&successor, &project));
-        let left = fixture.runner().scan_records(None).live();
-        assert!(stranded.iter().all(|record| !left.contains(record)));
-        successor.stop();
-    }
-
-    /// An exit a holder left of a run a service settled after it began, as
-    /// one that stopped the process or saw it gone while unsupervised, is
-    /// dropped with a notice: never reported, stored or restarted.
-    #[test]
-    fn a_stranded_exit_of_a_run_settled_since_is_dropped() {
-        let fixture = Fixture::new();
-        let project = fixture.project(vec![
-            sleeper("api", false).with_restart(RestartPolicy::OnFailure),
-        ]);
-        let began = SystemTime::now() - SETTLED_AFTER;
-        let stranded = strand(&fixture, &project, "api", began);
-        fixture
-            .store()
-            .record_settled(
-                &project,
-                &SettledRun::builder()
-                    .process(ProcessName::try_new("api").unwrap())
-                    .at(SystemTime::now())
-                    .build(),
-            )
-            .unwrap();
-
-        let service = fixture.start(Arc::new(fixture.runner()));
-
-        wait_until("the exit to be dropped", || {
-            told_dropped(&service, &project)
-        });
-        let status = service.status(&project);
-        assert_eq!(*process(&status, "api").state(), ProcessState::Pending);
-        assert_eq!(*process(&status, "api").restarts(), 0);
-        assert!(fixture.store().ended_runs(&project).unwrap().is_empty());
-        assert!(
-            !fixture
-                .runner()
-                .scan_records(None)
-                .live()
-                .contains(&stranded)
-        );
-        service.stop();
-    }
-
-    /// A stop of a process left running unsupervised stores its run as
-    /// settled, so an exit its holder leaves for a later service is dropped
-    /// rather than restart a process the user stopped.
-    #[test]
-    fn stopping_an_unsupervised_child_stores_its_run_as_settled() {
-        let fixture = Fixture::new();
-        let project = fixture.project(commands(&[("api", false)]));
-        let orphan = Orphan::spawn();
-        let pool = FakePool::new(vec![record(&fixture, &project, "api", orphan.pid())], None);
-        let before = SystemTime::now();
-        let service = fixture.start(Arc::new(pool));
-        service.wait_for(&project, "api", ProcessState::Unsupervised);
-
-        service.control(&project, "api", ProcessAction::Stop);
-
-        service.wait_for(&project, "api", ProcessState::Exited);
-        wait_until("the settled run to be stored", || {
-            fixture
-                .store()
-                .settled_runs(&project)
-                .unwrap()
-                .iter()
-                .any(|run| run.process().as_ref() == "api" && *run.at() > before)
-        });
-        service.stop();
-    }
-
     /// A holder still running a process that cannot be adopted leaves the
     /// process unsupervised, and neither `up` nor `start` launches a second
     /// copy beside it.
@@ -2853,7 +2669,7 @@ mod tests {
             let _ = open.send(());
         });
         service.stop();
-        let live = fixture.runner().scan_records(None).live();
+        let live = fixture.runner().live_records();
         assert_eq!(
             live.len(),
             1,
@@ -3162,7 +2978,9 @@ mod tests {
             first_line.at()
         );
         assert!(*second_line.at() >= run_start);
-        let slice = read_log(&log, &LogQuery::builder().since(Some(run_start)).build()).unwrap();
+        let slice = ProcessLog::at(&log)
+            .slice(&LogQuery::builder().since(Some(run_start)).build())
+            .unwrap();
         assert_eq!(slice.lines(), &vec![second_line.line().clone()]);
         assert_ne!(first_line.line(), second_line.line());
         service.stop();
@@ -3391,7 +3209,7 @@ mod tests {
             find(&service.status(&project), "web").is_none()
         });
         wait_until("web's holder to end once its exit was collected", || {
-            fixture.runner().scan_records(None).live().len() == 1
+            fixture.runner().live_records().len() == 1
         });
         service.stop();
     }
@@ -3723,7 +3541,7 @@ mod tests {
             "{notices:?}"
         );
         wait_until("gone's holder to end once its exit was collected", || {
-            fixture.runner().scan_records(None).live().len() == 1
+            fixture.runner().live_records().len() == 1
         });
         successor.stop();
     }
@@ -3744,7 +3562,7 @@ mod tests {
 
         wait_until("the project to be let go", || successor.loaded().is_empty());
         wait_until("the holder to finish once its exit was collected", || {
-            fixture.runner().scan_records(None).live().is_empty()
+            fixture.runner().live_records().is_empty()
         });
         successor.stop();
     }
@@ -3774,8 +3592,7 @@ mod tests {
         let size_of = |name: &str| {
             let record = fixture
                 .runner()
-                .scan_records(None)
-                .live()
+                .live_records()
                 .into_iter()
                 .find(|record| record.process().as_ref() == name)
                 .unwrap();
@@ -3800,9 +3617,10 @@ mod tests {
     fn a_result_for_a_project_without_a_supervisor_is_discarded() {
         let kills = Arc::new(AtomicUsize::new(0));
 
-        release_unrecorded(Ok(Box::new(
-            KillCountHandle::builder().kills(Arc::clone(&kills)).build(),
-        )));
+        release_unrecorded(Ok(KillCountHandle::builder()
+            .kills(Arc::clone(&kills))
+            .build()
+            .boxed()));
 
         assert_eq!(kills.load(Ordering::SeqCst), 1);
     }
@@ -4296,7 +4114,7 @@ mod tests {
 
         let loaded = service.loaded();
         assert!(loaded.is_empty(), "nothing was entered: {loaded:?}");
-        assert!(fixture.runner().scan_records(None).live().is_empty());
+        assert!(fixture.runner().live_records().is_empty());
         service.stop();
     }
 
@@ -4315,7 +4133,7 @@ mod tests {
         let status = service.status(&project);
         assert_eq!(status.occupancy().shells(), 1);
         assert!(!process(&status, "api").state().may_be_running());
-        assert!(fixture.runner().scan_records(None).live().is_empty());
+        assert!(fixture.runner().live_records().is_empty());
         service.stop();
     }
 
@@ -4394,7 +4212,7 @@ mod tests {
         service.wait_for(&project, "api", ProcessState::Running);
 
         assert!(report(&service, shell, 1, Some(&project)).is_empty());
-        assert_eq!(fixture.runner().scan_records(None).live().len(), 1);
+        assert_eq!(fixture.runner().live_records().len(), 1);
         service.stop();
     }
 
@@ -4905,7 +4723,7 @@ mod tests {
         assert!(report(&service, shell, 1, Some(&fixture.folder("elsewhere"))).is_empty());
 
         assert!(service.loaded().is_empty());
-        assert!(fixture.runner().scan_records(None).live().is_empty());
+        assert!(fixture.runner().live_records().is_empty());
         service.stop();
     }
 

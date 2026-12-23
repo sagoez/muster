@@ -6,22 +6,12 @@ use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 
 use crate::{
     config::{config_get_arg::ConfigGetArg, config_set_arg::ConfigSetArg},
-    process::definition::process_fields::{KEY_FIELD, choice},
-    result::{tool_error::ToolError, tool_result::ToolResult},
-    runtime::server::{MusterMcp, json, structured},
+    result::{
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
+    },
+    runtime::{ToolName, arg_field::ArgField, server::MusterMcp},
 };
-
-/// The setting tool, as a read-only refusal names it.
-pub(crate) const CONFIG_SET: &str = "config_set";
-
-/// The setting key an agent typed as `raw`.
-///
-/// # Errors
-/// Returns the caller's mistake for a key that names no setting, listing
-/// every key.
-fn setting_key(raw: &str) -> Result<SettingKey, ToolError> {
-    choice(KEY_FIELD, raw)
-}
 
 #[tool_router(router = config_router, vis = "pub(crate)")]
 impl MusterMcp {
@@ -33,11 +23,15 @@ impl MusterMcp {
             isError that lists the valid keys."
     )]
     pub(super) async fn config_get(&self, Parameters(arg): Parameters<ConfigGetArg>) -> ToolResult {
-        let key = arg.key().as_deref().map(setting_key).transpose()?;
+        let key = arg
+            .key()
+            .as_deref()
+            .map(|raw| ArgField::Key.choice::<SettingKey>(raw))
+            .transpose()?;
         let settings = self.deps.settings().load()?;
         match key {
-            Some(key) => structured(json(&SettingView::of(&settings, key))?, false),
-            None => structured(json(&SettingsView::from(&settings))?, false),
+            Some(key) => structured(&SettingView::of(&settings, key)),
+            None => structured(&SettingsView::from(&settings)),
         }
     }
 
@@ -52,19 +46,19 @@ impl MusterMcp {
             any change while the user's mcp-stack-edits setting is read-only."
     )]
     pub(crate) async fn config_set(&self, Parameters(arg): Parameters<ConfigSetArg>) -> ToolResult {
-        let key = setting_key(arg.key())?;
+        let key = ArgField::Key.choice::<SettingKey>(arg.key())?;
         if !key.agent_may_set() {
             return Err(ToolError::SettingNotForAgents(key).into());
         }
         let change = SettingChange::parse(key, arg.value())?;
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let settings = self
             .blocking(move |deps| {
-                deps.allow_stack_edit(CONFIG_SET)?;
+                deps.allow_stack_edit(ToolName::ConfigSet)?;
                 Ok(deps.editor().configure(&change, &author)?)
             })
             .await?;
-        structured(json(&SettingView::of(&settings, key))?, false)
+        structured(&SettingView::of(&settings, key))
     }
 }
 

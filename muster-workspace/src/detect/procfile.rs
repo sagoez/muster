@@ -1,10 +1,4 @@
-use std::path::Path;
-
-use super::{
-    candidate::Candidate,
-    detect_source::DetectSource,
-    source_file::{candidate, read_each},
-};
+use super::{candidate::Candidate, detect_source::DetectSource, source_folder::SourceFolder};
 
 /// The Procfiles read, in order: the development one first, so its
 /// definition of a name wins.
@@ -14,21 +8,23 @@ const COMMENT: char = '#';
 /// Separates a process's name from its command.
 const NAME_SEPARATOR: char = ':';
 
-/// One suggested candidate per `name: command` line of `Procfile.dev` and
-/// `Procfile`.
-pub fn detect(root: &Path) -> Vec<Candidate> {
-    read_each(root, PROCFILES)
-        .iter()
-        .flat_map(|text| text.lines())
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.starts_with(COMMENT) {
-                return None;
-            }
-            let (name, command) = line.split_once(NAME_SEPARATOR)?;
-            candidate(name.trim(), command.trim(), DetectSource::Procfile, true)
-        })
-        .collect()
+impl SourceFolder<'_> {
+    /// One suggested candidate per `name: command` line of `Procfile.dev` and
+    /// `Procfile`.
+    pub fn procfile_processes(self) -> Vec<Candidate> {
+        self.read_each(PROCFILES)
+            .iter()
+            .flat_map(|text| text.lines())
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.starts_with(COMMENT) {
+                    return None;
+                }
+                let (name, command) = line.split_once(NAME_SEPARATOR)?;
+                Candidate::offered(DetectSource::Procfile, name.trim(), command.trim())
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -50,7 +46,8 @@ mod tests {
         )
         .unwrap();
 
-        let found: Vec<(String, String, bool)> = detect(dir.path())
+        let found: Vec<(String, String, bool)> = SourceFolder(dir.path())
+            .procfile_processes()
             .iter()
             .map(|candidate| {
                 (

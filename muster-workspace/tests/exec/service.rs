@@ -14,8 +14,11 @@ use std::{
 
 use muster_domain::{
     config::{Environment, ProcessSpec},
-    coordination::Author,
-    port::{RunHistory, StackStore},
+    coordination::{
+        AgentId, Author, IssueKey, LedgerDetail, LedgerKind, NewLedgerEntry, NewTodoTitle,
+        TodoDeps, testing::linear_connection,
+    },
+    port::{CoordinationStore, Ledger, RunHistory, StackStore, TrackerStore},
     process::{ProcessState, RestartPolicy, StopPolicy, StopSignal},
     value::{CommandLine, Pid, ProcessName, ProjectRoot, StopGrace},
 };
@@ -67,6 +70,8 @@ const OPEN_FILES_ROW: &str = "Max open files";
 /// The open-files soft limit a service is started with, below the hard limit
 /// `sysinfo` would raise it to.
 const SERVICE_OPEN_FILES: u64 = 1000;
+/// The file a waiting token command leaves its pid in.
+const TOKEN_PID: &str = "token.pid";
 /// How long a test holds the database's write lock: past the 5 s the store
 /// waits for another writer.
 const LOCK_HELD: Duration = Duration::from_secs(6);
@@ -287,6 +292,51 @@ impl Scratch {
             panic!("ps answers a status");
         };
         answer.into_projects()
+    }
+
+    /// Connects `project` to a tracker whose token command writes its pid and
+    /// then waits, as one asking for a fingerprint does, with an entry due.
+    fn await_token(&self, project: &ProjectRoot) {
+        let pid = self.root().join(TOKEN_PID);
+        let command = format!(
+            "echo $$ > '{0}.new' && mv '{0}.new' '{0}' && exec sleep 600",
+            pid.display()
+        );
+        let store = self.store();
+        store
+            .connect_tracker(project, &linear_connection("ENG", &command))
+            .unwrap();
+        let todo = store
+            .add_todo(
+                project,
+                &Author::human(),
+                &NewTodoTitle::try_new("ship it").unwrap(),
+                &TodoDeps::try_new(Vec::new()).unwrap(),
+            )
+            .unwrap();
+        store
+            .link_issue(project, todo.id(), &IssueKey::try_new("ENG-1").unwrap())
+            .unwrap();
+        store
+            .record(
+                &NewLedgerEntry::builder()
+                    .agent(AgentId::parse("builder").unwrap())
+                    .project(project.clone())
+                    .todo(Some(todo.id().clone()))
+                    .kind(LedgerKind::Intent)
+                    .detail(LedgerDetail::try_new("ship").unwrap())
+                    .build(),
+            )
+            .unwrap();
+    }
+
+    /// The pid of the waiting token command, once it wrote it.
+    fn token_pid(&self) -> Option<u32> {
+        fs::read_to_string(self.root().join(TOKEN_PID))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     /// Stops the service `child` and waits until it has exited cleanly.
@@ -829,4 +879,43 @@ fn a_terminate_or_hangup_stops_the_service_and_flushes_its_records() {
             "{sent:?} lost the crash"
         );
     }
+}
+
+/// A token command still waiting when the service stops ends with it, and
+/// being cut short does not pause the project.
+#[test]
+fn a_waiting_token_command_ends_with_the_service() {
+    let scratch = Scratch::new();
+    let project = scratch.api_project();
+    scratch.await_token(&project);
+    let service = scratch.start_service();
+    wait_until("the token command to run", || scratch.token_pid().is_some());
+    let command = scratch.token_pid().unwrap();
+    assert!(alive(command));
+
+    scratch.stop_service(service);
+
+    wait_until("the token command to end", || exited(command));
+    let tracker = scratch.store().tracker(&project).unwrap().unwrap();
+    assert_eq!(*tracker.paused(), None);
+}
+
+/// A logout ends the token command and the service together, the command
+/// first, and that does not pause the project either.
+#[test]
+fn a_token_command_ended_by_a_logout_pauses_nothing() {
+    let scratch = Scratch::new();
+    let project = scratch.api_project();
+    scratch.await_token(&project);
+    let mut service = scratch.start_service();
+    wait_until("the token command to run", || scratch.token_pid().is_some());
+
+    signal(scratch.token_pid().unwrap(), Signal::TERM);
+    signal(service.id(), Signal::TERM);
+
+    wait_until("the service to exit", || {
+        service.try_wait().unwrap().is_some()
+    });
+    let tracker = scratch.store().tracker(&project).unwrap().unwrap();
+    assert_eq!(*tracker.paused(), None);
 }

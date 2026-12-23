@@ -3,16 +3,12 @@ use std::{error::Error as StdError, path::PathBuf};
 use thiserror::Error;
 
 use crate::{
-    config::{OverCap, PROCESSES_MAX, RepeatedPort, SettingKey, TooManyPorts},
-    coordination::LOCKS_PER_SESSION_MAX,
+    config::{OverCap, PROCESSES_MAX, RepeatedPort, SettingKey, StartOrderError, TooManyPorts},
+    coordination::{AgentId, LOCKS_PER_SESSION_MAX, MAIL_WAITING_MAX, TrackerRefusal},
     pty::PtyError,
+    text::{ListForm, Mark, ValueList},
     value::{ProcessName, ProjectName, refused_name},
 };
-
-/// Separates names listed in an error message.
-const NAME_SEPARATOR: &str = ", ";
-/// Stands in for an empty list of names in an error message.
-const NO_NAMES: &str = "none";
 
 /// Errors from muster's stored state: projects, stacks, settings and
 /// coordination.
@@ -90,6 +86,9 @@ pub enum ConfigError {
     /// A list of ports names one port more than once.
     #[error(transparent)]
     RepeatedPort(#[from] RepeatedPort),
+    /// A write would leave the stack's start order broken.
+    #[error(transparent)]
+    StartOrder(#[from] StartOrderError),
     /// A write would leave the project with more processes than it may have.
     #[error(
         "this would leave the project with {found} processes, more than the {PROCESSES_MAX} it may have; remove one first"
@@ -103,6 +102,28 @@ pub enum ConfigError {
         "this connection already holds {LOCKS_PER_SESSION_MAX} locks, the most it may; release one first"
     )]
     TooManyLocks,
+    /// A recipient already has as much undelivered mail waiting as it may.
+    #[error(
+        "{recipient} already has {MAIL_WAITING_MAX} undelivered messages waiting, the most one \
+         may; send again once it has read some"
+    )]
+    InboxFull {
+        /// The agent the message was for.
+        recipient: AgentId,
+    },
+    /// An agent would send itself a message, which its own hooks would show
+    /// it as news.
+    #[error(
+        "{agent} is the name you write under: a message goes to another agent; keep what you \
+         must remember in a note"
+    )]
+    MailToSelf {
+        /// The agent on both ends.
+        agent: AgentId,
+    },
+    /// A tracker connection or link cannot be changed as asked.
+    #[error(transparent)]
+    Tracker(#[from] TrackerRefusal),
     /// A process of that name, by NFC key, already exists in the project.
     #[error("a process named '{name}' already exists in this project")]
     DuplicateProcessName {
@@ -179,15 +200,10 @@ impl ConfigError {
 }
 
 /// `names` joined for an error message.
-fn list(names: &[ProcessName]) -> String {
-    if names.is_empty() {
-        return NO_NAMES.to_string();
-    }
-    names
-        .iter()
-        .map(|name| format!("'{name}'"))
-        .collect::<Vec<_>>()
-        .join(NAME_SEPARATOR)
+pub(crate) fn list(names: &[ProcessName]) -> String {
+    ValueList::of_values(names)
+        .marked(Mark::Quote)
+        .written_or_none(ListForm::Commas)
 }
 
 #[cfg(test)]

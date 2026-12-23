@@ -1,4 +1,7 @@
-use muster_domain::config::ConfigError;
+use muster_domain::{
+    config::{ConfigError, StartOrderError},
+    coordination::TrackerRefusal,
+};
 use muster_protocol::service::ServiceErrorKind;
 use serde::Serialize;
 
@@ -109,13 +112,33 @@ impl From<&ConfigError> for FailureKind {
             | ConfigError::HoldsProject { .. }
             | ConfigError::InsideProject { .. }
             | ConfigError::TooManyProcesses { .. }
-            | ConfigError::TooManyLocks => Self::Conflict,
-            ConfigError::InvalidSetting { .. }
+            | ConfigError::TooManyLocks
+            | ConfigError::InboxFull { .. }
+            | ConfigError::Tracker(
+                TrackerRefusal::NotConnected
+                | TrackerRefusal::AlreadyLinked(_)
+                | TrackerRefusal::HasLinks(_),
+            )
+            | ConfigError::StartOrder(StartOrderError::Needed { .. }) => Self::Conflict,
+            ConfigError::Tracker(TrackerRefusal::UnknownTodo(_)) => Self::UnknownTodo,
+            ConfigError::StartOrder(
+                StartOrderError::Repeated { .. }
+                | StartOrderError::TooMany { .. }
+                | StartOrderError::Unknown { .. }
+                | StartOrderError::Cycle { .. },
+            ) => Self::InvalidInput,
+            ConfigError::Tracker(
+                TrackerRefusal::OtherTeam { .. }
+                | TrackerRefusal::NeedsSite(_)
+                | TrackerRefusal::TakesNoSite(_),
+            )
+            | ConfigError::InvalidSetting { .. }
             | ConfigError::InvalidDefaultSize { .. }
             | ConfigError::TooLarge { .. }
             | ConfigError::OverCap { .. }
             | ConfigError::TooManyPorts(_)
             | ConfigError::RepeatedPort(_)
+            | ConfigError::MailToSelf { .. }
             | ConfigError::RootNotADirectory { .. }
             | ConfigError::RootNotUtf8 { .. } => Self::InvalidInput,
             ConfigError::UnsupportedSchema { .. } => Self::InvalidConfig,

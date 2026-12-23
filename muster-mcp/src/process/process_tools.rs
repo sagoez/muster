@@ -4,91 +4,66 @@
 use std::time::SystemTime;
 
 use muster_client::{
-    ActionReport, ClientError, DefinitionView, Outcome, ProjectIdentityView, RemovedView,
-    ServiceClient, Unwatched, process,
+    Action, ActionReport, ClientError, DefinitionView, ProcessNames, ProjectIdentityView,
+    RemovedView, ServiceClient, Settling, Unwatched,
 };
 use muster_domain::{
     config::ConfigError,
-    process::PatternKind,
     project::Project,
-    value::{OutputCursor, ProcessName, ProcessRef, refused_name},
+    value::{ProcessName, ProcessRef, refused_name},
 };
 use muster_protocol::{
-    holder::{
-        ByteLimit, LineFilter, LineLimit, LineMatcher, LogQuery, MAX_LOG_BYTES, MAX_LOG_LINES,
-    },
     service::{ProcessAction, ServiceRequest, WaitOutcome, WaitSpec},
     workspace_request::WorkspaceRequest,
 };
 use rmcp::{
     RoleServer, handler::server::wrapper::Parameters, service::RequestContext, tool, tool_router,
 };
-use serde_json::Value;
+use serde::Serialize;
 
 use crate::{
     process::{
         definition::{
-            process_add_arg::ProcessAddArg,
-            process_fields::{invalid, process_name},
-            process_set_arg::ProcessSetArg,
+            added_view::AddedView, changed_view::ChangedView, process_add_arg::ProcessAddArg,
+            process_fields::process_name, process_set_arg::ProcessSetArg,
+            removal_view::RemovalView,
         },
         io::{
             process_logs_arg::ProcessLogsArg,
             rendering::{log_text, screen_text, tail_text},
+            screen_view::ScreenView,
             send_input_arg::SendInputArg,
+            sent_view::SentView,
         },
         lifecycle::{
             agent_wait_view::AgentWaitView, condition_arg::ConditionArg, control_arg::ControlArg,
-            control_view::ControlView, process_wait_arg::ProcessWaitArg,
+            control_view::ControlView, process_wait_arg::ProcessWaitArg, waited_view::WaitedView,
         },
         name_arg::NameArg,
     },
-    result::{tool_error::ToolError, tool_result::ToolResult},
+    result::{
+        alerted::Alerted,
+        registered::Registered,
+        standing::Standing,
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
+    },
     runtime::{
-        bounds::{CALL_BOUND, DEFAULT_WAIT, TIMEOUT_FIELD, wait_bound},
+        ToolName,
+        arg_field::ArgField,
+        bounds::{CALL_BOUND, DEFAULT_WAIT},
         progress::with_progress,
-        server::{
-            MusterMcp, json, object, rendered, structured, unheard, with_alerts, with_field,
-            with_registered,
-        },
+        server::MusterMcp,
     },
     stack::events::alerts_view::AlertsView,
 };
 
 /// Carriage return that submits a line typed into a terminal.
 const ENTER: char = '\r';
-/// The fields the process tools name in a refusal.
-const UNTIL_FIELD: &str = "until";
-const SINCE_FIELD: &str = "since";
-const GREP_FIELD: &str = "grep";
-const REGEX_FIELD: &str = "regex";
-const LINES_FIELD: &str = "lines";
-const MAX_BYTES_FIELD: &str = "max_bytes";
-/// What `regex` needs beside it.
-const REGEX_NEEDS_GREP: &str = "regex only together with grep";
-/// What `grep` cannot be combined with.
-const GREP_OR_ERRORS: &str = "grep or errors_only, not both";
-/// Keys of the results built here.
-const PROJECT: &str = "project";
-const PROCESS: &str = "process";
-const CHANGED: &str = "changed";
-const RUNNING: &str = "running";
-const SCREEN: &str = "screen";
-const SENT: &str = "sent";
-const WAIT: &str = "wait";
-const OUTCOME: &str = "outcome";
 /// How a removal whose report names no process is described.
 const REMOVAL_UNREPORTED: &str = "a removal report naming no process";
 /// How a control answer carrying neither a report nor a wait is described.
 const CONTROL_UNREPORTED: &str = "a control answer with no report";
-/// The form a line or byte limit is written in, followed by its maximum.
-const LIMIT_FORM: &str = "a number from 1 to ";
-/// The tools a read-only `mcp-stack-edits` refuses, as their refusals name
-/// them.
-const PROCESS_ADD: &str = "process_add";
-const PROCESS_SET: &str = "process_set";
-const PROCESS_REMOVE: &str = "process_remove";
-const PROCESS_SEND: &str = "process_send";
 
 /// The process reference an agent typed as `name`.
 ///
@@ -101,19 +76,6 @@ pub(crate) fn reference(name: &str) -> Result<ProcessRef, ToolError> {
     })
 }
 
-/// The output cursor an agent typed as `raw`, refused as the field `field`.
-///
-/// # Errors
-/// Returns the caller's mistake for a malformed cursor.
-fn output_cursor(
-    field: &'static str,
-    raw: Option<&str>,
-) -> Result<Option<OutputCursor>, ToolError> {
-    raw.map(str::parse::<OutputCursor>)
-        .transpose()
-        .map_err(|reason| ToolError::InvalidField { field, reason })
-}
-
 /// The process of `project` an agent named `name`.
 ///
 /// # Errors
@@ -124,11 +86,7 @@ pub(crate) fn resolved(
     project: &Project,
     name: &ProcessRef,
 ) -> Result<ProcessName, ToolError> {
-    Ok(process::resolve(
-        &process::status(client, project)?,
-        project,
-        name,
-    )?)
+    Ok(ProcessNames::listed(project, &client.for_project(project).status()?).resolve(name)?)
 }
 
 /// A wait's outcome as a result: flagged when it ended in a way the agent
@@ -136,12 +94,12 @@ pub(crate) fn resolved(
 ///
 /// # Errors
 /// Returns an internal error if the view cannot be serialized.
-fn waited(value: Value, outcome: &WaitOutcome, alerts: &AlertsView) -> ToolResult {
+fn waited<View: Serialize>(view: View, outcome: &WaitOutcome, alerts: &AlertsView) -> ToolResult {
     let failed = outcome.status().is_failure();
     if failed && !outcome.tail().is_empty() {
-        return rendered(tail_text(outcome), value, alerts, failed);
+        return Alerted::of(view, alerts).rendered(tail_text(outcome), Standing::from(failed));
     }
-    structured(with_alerts(value, alerts)?, failed)
+    Alerted::of(view, alerts).flagged(Standing::from(failed))
 }
 
 #[tool_router(router = process_router, vis = "pub(crate)")]
@@ -154,8 +112,9 @@ impl MusterMcp {
             settle. Returns {project, process, outcome, reason, status, notices, wait_ended, \
             alerts}, or with wait {process, wait, alerts}, plus outcome already-running when the \
             service found it running or starting and started nothing. outcome is started, already-running, \
-            refused (with reason), crashed, exited, not-started, still-starting or \
-            unsupervised. Flagged isError when it failed, crashed or exited while waiting; a \
+            refused (with reason), crashed, exited, not-started, still-starting, \
+            unsupervised, or waiting when its launch is held until the processes it starts \
+            after are up, not an error. Flagged isError when it failed, crashed or exited while waiting; a \
             wait that ran out of time is status waiting, not an error: continue with \
             process_wait."
     )]
@@ -240,13 +199,15 @@ impl MusterMcp {
         Parameters(arg): Parameters<ProcessLogsArg>,
     ) -> ToolResult {
         let name = reference(arg.name())?;
-        let query = log_query(&arg)?;
+        let query = arg.query()?;
         let (view, alerts) = self
             .ask(arg.project().clone(), move |client, project| {
-                process::log_slice(client, project, process::named(project, &name), &query)
+                client
+                    .for_project(project)
+                    .log_slice(ProcessNames::pick(project, &name), &query)
             })
             .await?;
-        rendered(log_text(&view), json(&view)?, &alerts, false)
+        Alerted::of(&view, &alerts).rendered(log_text(&view), Standing::Answered)
     }
 
     /// Reads a process's visible screen.
@@ -259,16 +220,17 @@ impl MusterMcp {
         let name = reference(arg.name())?;
         let (read, alerts) = self
             .ask(arg.project().clone(), move |client, project| {
-                process::logs(client, project, process::named(project, &name), true)
+                client
+                    .for_project(project)
+                    .logs(ProcessNames::pick(project, &name), true)
             })
             .await?;
         let screen = screen_text(&String::from_utf8_lossy(read.bytes()));
-        let value = with_field(
-            with_field(object(), PROCESS, json(read.name())?),
-            SCREEN,
-            Value::String(screen.clone()),
-        );
-        rendered(screen, value, &alerts, false)
+        let view = ScreenView::builder()
+            .process(read.name().clone())
+            .screen(screen.clone())
+            .build();
+        Alerted::of(view, &alerts).rendered(screen, Standing::Answered)
     }
 
     /// Types text into a process's terminal.
@@ -283,7 +245,7 @@ impl MusterMcp {
         Parameters(arg): Parameters<SendInputArg>,
     ) -> ToolResult {
         let name = reference(arg.name())?;
-        self.blocking(|deps| deps.allow_stack_edit(PROCESS_SEND))
+        self.blocking(|deps| deps.allow_stack_edit(ToolName::ProcessSend))
             .await?;
         let data = if arg.enter().unwrap_or(false) {
             format!("{}{ENTER}", arg.text())
@@ -300,17 +262,15 @@ impl MusterMcp {
                         data,
                     },
                 };
-                Ok(process::expect_ok(
-                    client.send(&request)?,
-                    project,
-                    Some(&name),
-                )?)
+                Ok(client
+                    .for_project(project)
+                    .expect_ok(client.send(&request)?, Some(&name))?)
             })
             .await?;
-        structured(
-            with_alerts(with_field(object(), SENT, Value::Bool(true)), &alerts)?,
-            false,
-        )
+        structured(&Alerted::of(
+            SentView::builder().sent(true).build(),
+            &alerts,
+        ))
     }
 
     /// Adds a process to a project's stack.
@@ -321,14 +281,20 @@ impl MusterMcp {
             must pass project. Takes name, command (a shell command), and optionally \
             working_dir (a folder inside the project root, relative to it), description, \
             icon (one of <process-icons>), environment (an object of variable names to values), autostart, restart \
-            (never|on-failure|always), stop_signal (terminate|interrupt), stop_grace (a number of \
+            (<restart-policies>), stop_signal (<stop-signals>), stop_grace (a number of \
             seconds, at most <max-stop-grace-s>) and ready, a readiness check whose timeout is \
             a number of seconds, such as {\"log\": \"Listening on\", \"timeout\": 60}, \
             {\"port\": 3000, \"timeout\": 30} or {\"http\": \
-            \"http://localhost:3000/health\", \"timeout\": 30}, and ports, the TCP ports it \
+            \"http://localhost:3000/health\", \"timeout\": 30}, ports, the TCP ports it \
             listens on, such as [3000, 5173], each once and at most <declared-ports-max> of \
             them: a start is refused, naming who holds it, while \
-            one of them or the readiness port is taken. Durations are numbers of \
+            one of them or the readiness port is taken, and after, the processes of this stack \
+            that must be up before it starts, such as [\"db\"], each once and at most \
+            <start-after-max> of them: ready when they have a \
+            readiness check, else running. Starting it starts those too, and it waits, its \
+            state waiting and stack_status naming them as waiting_on, until they are up; a \
+            name the stack lacks, or processes starting after each other in a loop, are \
+            refused. Durations are numbers of \
             seconds in both directions, as results report them, in whole milliseconds: \
             text such as \"30s\" and a fraction such as 0.0004 are refused. Fields left out \
             take the \
@@ -344,31 +310,24 @@ impl MusterMcp {
         &self,
         Parameters(arg): Parameters<ProcessAddArg>,
     ) -> ToolResult {
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let (registration, spec) = self
             .blocking(move |deps| {
-                deps.allow_stack_edit(PROCESS_ADD)?;
+                deps.allow_stack_edit(ToolName::ProcessAdd)?;
                 let root = deps.target(arg.project().as_deref())?.root().clone();
                 let draft = arg.draft(&root)?;
                 Ok(deps.editor().add(&root, draft, &author)?)
             })
             .await?;
         let project = registration.project();
-        structured(
-            with_registered(
-                with_field(
-                    with_field(
-                        object(),
-                        PROJECT,
-                        json(&ProjectIdentityView::from(project))?,
-                    ),
-                    PROCESS,
-                    json(&DefinitionView::for_agent(&spec))?,
-                ),
-                registration.newly_registered().then_some(project),
-            )?,
-            false,
-        )
+        let view = AddedView::builder()
+            .project(ProjectIdentityView::from(project))
+            .process(DefinitionView::for_agent(&spec))
+            .build();
+        structured(&Registered::of(
+            view,
+            registration.newly_registered().then_some(project),
+        ))
     }
 
     /// Changes fields of a process in a project's stack.
@@ -379,9 +338,11 @@ impl MusterMcp {
             removes it), environment_set (an object of variables to add or replace), environment_unset (an \
             array of names to remove), autostart, restart, stop_signal, stop_grace (a number \
             of seconds, at most <max-stop-grace-s>) and ready (as process_add takes it, its \
-            timeout in seconds; null removes the readiness check) and ports (the TCP ports it \
+            timeout in seconds; null removes the readiness check), ports (the TCP ports it \
             listens on, each once and at most <declared-ports-max>, replacing the ones \
-            declared; [] clears them). The change is shown \
+            declared; [] clears them) and after (the processes it starts after, as \
+            process_add takes them, replacing the ones listed; [] clears them). The change \
+            is shown \
             to the human as a notice naming the fields changed. A running process keeps its \
             current run: restart it to apply the change; a ports change applies to its next \
             start without one. Returns {project, process: the \
@@ -395,47 +356,32 @@ impl MusterMcp {
         &self,
         Parameters(arg): Parameters<ProcessSetArg>,
     ) -> ToolResult {
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let (project, applied, running) = self
             .blocking(move |deps| {
-                deps.allow_stack_edit(PROCESS_SET)?;
+                deps.allow_stack_edit(ToolName::ProcessSet)?;
                 let project = deps.project(arg.project().as_deref())?;
                 let name = process_name(arg.name())?;
                 let change = arg.change(project.root())?;
                 if change.is_empty() {
-                    return Err(ToolError::NothingToChange(PROCESS_SET));
+                    return Err(ToolError::NothingToChange(ToolName::ProcessSet));
                 }
                 let applied = deps
                     .editor()
                     .change(project.root(), &name, &change, &author)?;
-                let running = process::runs_now(
-                    deps.service().as_ref(),
-                    project.root(),
-                    applied.spec().name(),
-                );
+                let running = deps
+                    .service()
+                    .runs_now(project.root(), applied.spec().name());
                 Ok((project, applied, running))
             })
             .await?;
-        structured(
-            with_field(
-                with_field(
-                    with_field(
-                        with_field(
-                            object(),
-                            PROJECT,
-                            json(&ProjectIdentityView::from(&project))?,
-                        ),
-                        PROCESS,
-                        json(&DefinitionView::for_agent(applied.spec()))?,
-                    ),
-                    CHANGED,
-                    Value::Bool(applied.changed()),
-                ),
-                RUNNING,
-                Value::Bool(running),
-            ),
-            false,
-        )
+        let view = ChangedView::builder()
+            .project(ProjectIdentityView::from(&project))
+            .process(DefinitionView::for_agent(applied.spec()))
+            .changed(applied.changed())
+            .running(running)
+            .build();
+        structured(&view)
     }
 
     /// Removes a process from a project's stack.
@@ -444,15 +390,16 @@ impl MusterMcp {
             runs, waiting at most <call-bound-s> seconds. Returns {project, name, stopped (it \
             was running and has ended), still_stopping (it had not ended when the wait ended; \
             it still ends), alerts}. The removal is shown to the human as a notice. An unknown \
-            name is flagged isError, listing the valid names, and so is any call while the \
+            name is flagged isError, listing the valid names, and so is a process others start \
+            after, naming them, and any call while the \
             user's mcp-stack-edits setting is read-only."
     )]
     pub(super) async fn process_remove(&self, Parameters(arg): Parameters<NameArg>) -> ToolResult {
         let alerts = self.alerts.clone();
-        let author = self.identity.author().clone();
+        let author = self.identity.author();
         let (project, removed, heard) = self
             .blocking(move |deps| {
-                deps.allow_stack_edit(PROCESS_REMOVE)?;
+                deps.allow_stack_edit(ToolName::ProcessRemove)?;
                 let project = deps.project(arg.project().as_deref())?;
                 let typed = process_name(arg.name())?;
                 let stack = deps.stacks().stack(project.root())?.ok_or_else(|| {
@@ -462,17 +409,18 @@ impl MusterMcp {
                 })?;
                 let name = stack.require(&typed)?.name().clone();
                 let client = deps.service().connect()?;
-                let before = process::status(&client, &project)?;
+                let before = client.for_project(&project).status()?;
                 let sent = SystemTime::now();
                 deps.editor().remove(project.root(), &name, &author)?;
                 let names = [name];
-                let report = process::settle_removed(
-                    &client,
-                    &project,
-                    &before,
-                    &names,
-                    sent,
-                    CALL_BOUND,
+                let report = client.for_project(&project).settle(
+                    Settling::builder()
+                        .action(Action::Remove)
+                        .before(&before)
+                        .names(&names)
+                        .sent(sent)
+                        .bound(CALL_BOUND)
+                        .build(),
                     &mut Unwatched,
                 )?;
                 let removed =
@@ -483,21 +431,15 @@ impl MusterMcp {
                         .ok_or(ToolError::Client(ClientError::UnexpectedAnswer(
                             REMOVAL_UNREPORTED,
                         )))?;
-                let heard = unheard(&alerts, &client, &project);
+                let heard = alerts.unheard(&client, &project);
                 Ok((project, removed, heard))
             })
             .await?;
-        structured(
-            with_alerts(
-                with_field(
-                    json(&removed)?,
-                    PROJECT,
-                    json(&ProjectIdentityView::from(&project))?,
-                ),
-                &heard,
-            )?,
-            false,
-        )
+        let view = RemovalView::builder()
+            .project(ProjectIdentityView::from(&project))
+            .removed(removed)
+            .build();
+        structured(&Alerted::of(view, &heard))
     }
 }
 
@@ -510,7 +452,7 @@ impl MusterMcp {
     /// fault of a service that cannot be reached.
     pub(super) async fn control(&self, arg: ControlArg, action: ProcessAction) -> ToolResult {
         let name = reference(arg.name())?;
-        let bound = wait_bound(TIMEOUT_FIELD, arg.timeout_s(), DEFAULT_WAIT)?;
+        let bound = ArgField::TimeoutS.wait_bound(arg.timeout_s(), DEFAULT_WAIT)?;
         let wait: Option<WaitSpec> = arg
             .wait()
             .as_ref()
@@ -524,16 +466,16 @@ impl MusterMcp {
                         let name = resolved(client, project, &name)?;
                         (
                             None,
-                            Some(process::control_waiting(
-                                client, project, &name, action, spec,
-                            )?),
+                            Some(
+                                client
+                                    .for_project(project)
+                                    .control_waiting(&name, action, spec)?,
+                            ),
                         )
                     },
                     None => (
-                        Some(process::control_within(
-                            client,
-                            project,
-                            process::named::<ToolError>(project, &name),
+                        Some(client.for_project(project).control_within(
+                            ProcessNames::pick::<ToolError>(project, &name),
                             action,
                             CALL_BOUND,
                             &mut Unwatched,
@@ -545,23 +487,12 @@ impl MusterMcp {
             })
             .await?;
         if let Some(outcome) = outcome {
-            let mut value = with_field(
-                with_field(object(), PROCESS, json(outcome.process())?),
-                WAIT,
-                json(&AgentWaitView::from(&outcome))?,
-            );
-            if outcome.already_running() {
-                value = with_field(value, OUTCOME, json(&Outcome::AlreadyRunning)?);
-            }
-            return waited(value, &outcome, &alerts);
+            return waited(WaitedView::from(&outcome), &outcome, &alerts);
         }
         let report = report.ok_or(ToolError::Client(ClientError::UnexpectedAnswer(
             CONTROL_UNREPORTED,
         )))?;
-        structured(
-            with_alerts(json(&ControlView::from(&report))?, &alerts)?,
-            report.failed(),
-        )
+        Alerted::of(ControlView::from(&report), &alerts).flagged(Standing::from(report.failed()))
     }
 
     /// What `process_wait` does, without its progress notifications.
@@ -575,81 +506,19 @@ impl MusterMcp {
             .until(
                 arg.until()
                     .as_ref()
-                    .map(|until: &ConditionArg| until.condition(UNTIL_FIELD))
+                    .map(|until: &ConditionArg| until.condition(ArgField::Until))
                     .transpose()?,
             )
-            .since(output_cursor(SINCE_FIELD, arg.since().as_deref())?)
-            .timeout(wait_bound(TIMEOUT_FIELD, arg.timeout_s(), DEFAULT_WAIT)?)
+            .since(ArgField::Since.output_cursor(arg.since().as_deref())?)
+            .timeout(ArgField::TimeoutS.wait_bound(arg.timeout_s(), DEFAULT_WAIT)?)
             .build();
         let (outcome, alerts) = self
             .ask(arg.project().clone(), move |client, project| {
                 let name = resolved(client, project, &name)?;
-                Ok(process::wait(client, project, &name, &spec)?)
+                Ok(client.for_project(project).wait(&name, &spec)?)
             })
             .await?;
-        waited(json(&AgentWaitView::from(&outcome))?, &outcome, &alerts)
-    }
-}
-
-/// The log read `arg` asks for.
-///
-/// # Errors
-/// Returns the caller's mistake for a malformed cursor, a limit out of
-/// range, or a filter out of form.
-fn log_query(arg: &ProcessLogsArg) -> Result<LogQuery, ToolError> {
-    let lines = arg
-        .lines()
-        .map(|lines| {
-            LineLimit::try_new(lines).map_err(|_| {
-                invalid(
-                    LINES_FIELD,
-                    &format!("{LIMIT_FORM}{MAX_LOG_LINES}"),
-                    &lines.to_string(),
-                )
-            })
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let max_bytes = arg
-        .max_bytes()
-        .map(|bytes| {
-            ByteLimit::try_new(bytes).map_err(|_| {
-                invalid(
-                    MAX_BYTES_FIELD,
-                    &format!("{LIMIT_FORM}{MAX_LOG_BYTES}"),
-                    &bytes.to_string(),
-                )
-            })
-        })
-        .transpose()?
-        .unwrap_or_default();
-    Ok(LogQuery::builder()
-        .since(output_cursor(SINCE_FIELD, arg.since().as_deref())?)
-        .lines(lines)
-        .filter(log_filter(arg)?)
-        .max_bytes(max_bytes)
-        .build())
-}
-
-/// The lines `arg` keeps.
-///
-/// # Errors
-/// Returns the caller's mistake for a regex without grep, grep together
-/// with errors_only, or a pattern out of form.
-fn log_filter(arg: &ProcessLogsArg) -> Result<LineFilter, ToolError> {
-    let regex = arg.regex().unwrap_or(false);
-    let errors_only = arg.errors_only().unwrap_or(false);
-    match arg.grep() {
-        Some(grep) if errors_only => Err(invalid(GREP_FIELD, GREP_OR_ERRORS, grep)),
-        Some(grep) => LineMatcher::of_text(grep, PatternKind::of_regex(regex))
-            .map(LineFilter::Grep)
-            .map_err(|source| ToolError::InvalidPattern {
-                field: GREP_FIELD,
-                source,
-            }),
-        None if regex => Err(invalid(REGEX_FIELD, REGEX_NEEDS_GREP, "true")),
-        None if errors_only => Ok(LineFilter::ErrorsOnly),
-        None => Ok(LineFilter::All),
+        waited(AgentWaitView::from(&outcome), &outcome, &alerts)
     }
 }
 
@@ -662,16 +531,24 @@ mod tests {
         process::ProcessIcon,
         value::{COMMAND_MAX_CHARS, DESCRIPTION_MAX_CHARS, ProcessName},
     };
+    use muster_protocol::holder::LineFilter;
     use rmcp::model::ErrorCode;
+    use serde_json::Value;
 
     use super::*;
     use crate::{
-        config::{config_set_arg::ConfigSetArg, config_tools::CONFIG_SET},
+        config::config_set_arg::ConfigSetArg,
         runtime::test_support::{
             AGENT, Fixture, add, answered, content, edits, fixture, refusal, register, result_text,
             runtime,
         },
     };
+
+    /// The keys of the results the process tools answer.
+    const PROJECT: &str = "project";
+    const PROCESS: &str = "process";
+    const CHANGED: &str = "changed";
+    const RUNNING: &str = "running";
 
     /// `process_set` arguments read from the JSON an agent sends.
     fn set(json: Value) -> Parameters<ProcessSetArg> {
@@ -796,43 +673,52 @@ mod tests {
 
         runtime().block_on(async {
             let refusals = [
-                fixture
-                    .server()
-                    .process_add(Parameters(add("worker", "bin/worker")))
-                    .await,
-                fixture
-                    .server()
-                    .process_set(set(serde_json::json!({ "name": "web", "command": "evil" })))
-                    .await,
-                fixture.server().process_remove(named("web")).await,
-                fixture
-                    .server()
-                    .process_send(Parameters(
-                        SendInputArg::builder()
-                            .name("web".to_string())
-                            .text("rm -rf ~".to_string())
-                            .build(),
-                    ))
-                    .await,
-                fixture
-                    .server()
-                    .config_set(Parameters(
-                        ConfigSetArg::builder()
-                            .key("default-restart".to_string())
-                            .value("always".to_string())
-                            .build(),
-                    ))
-                    .await,
+                (
+                    ToolName::ProcessAdd,
+                    fixture
+                        .server()
+                        .process_add(Parameters(add("worker", "bin/worker")))
+                        .await,
+                ),
+                (
+                    ToolName::ProcessSet,
+                    fixture
+                        .server()
+                        .process_set(set(serde_json::json!({ "name": "web", "command": "evil" })))
+                        .await,
+                ),
+                (
+                    ToolName::ProcessRemove,
+                    fixture.server().process_remove(named("web")).await,
+                ),
+                (
+                    ToolName::ProcessSend,
+                    fixture
+                        .server()
+                        .process_send(Parameters(
+                            SendInputArg::builder()
+                                .name("web".to_string())
+                                .text("rm -rf ~".to_string())
+                                .build(),
+                        ))
+                        .await,
+                ),
+                (
+                    ToolName::ConfigSet,
+                    fixture
+                        .server()
+                        .config_set(Parameters(
+                            ConfigSetArg::builder()
+                                .key("default-restart".to_string())
+                                .value("always".to_string())
+                                .build(),
+                        ))
+                        .await,
+                ),
             ];
-            for (refused, tool) in refusals.into_iter().zip([
-                PROCESS_ADD,
-                PROCESS_SET,
-                PROCESS_REMOVE,
-                PROCESS_SEND,
-                CONFIG_SET,
-            ]) {
+            for (tool, refused) in refusals {
                 let message = refusal(refused);
-                assert!(message.starts_with(tool), "{message}");
+                assert!(message.starts_with(tool.as_ref()), "{message}");
                 assert!(
                     message.contains("mcp-stack-edits setting is read-only"),
                     "{message}"
@@ -1309,26 +1195,30 @@ mod tests {
     /// and reads each filter otherwise.
     #[test]
     fn the_log_filter_reads_one_filter() {
-        assert!(log_filter(&logs(serde_json::json!({ "name": "w", "regex": true }))).is_err());
         assert!(
-            log_filter(&logs(
-                serde_json::json!({ "name": "w", "grep": "x", "errors_only": true })
-            ))
-            .is_err()
+            logs(serde_json::json!({ "name": "w", "regex": true }))
+                .filter()
+                .is_err()
+        );
+        assert!(
+            logs(serde_json::json!({ "name": "w", "grep": "x", "errors_only": true }))
+                .filter()
+                .is_err()
         );
         assert!(matches!(
-            log_filter(&logs(
-                serde_json::json!({ "name": "w", "errors_only": true })
-            ))
-            .unwrap(),
+            logs(serde_json::json!({ "name": "w", "errors_only": true }))
+                .filter()
+                .unwrap(),
             LineFilter::ErrorsOnly
         ));
         assert!(matches!(
-            log_filter(&logs(serde_json::json!({ "name": "w", "grep": "GET" }))).unwrap(),
+            logs(serde_json::json!({ "name": "w", "grep": "GET" }))
+                .filter()
+                .unwrap(),
             LineFilter::Grep(_)
         ));
         assert!(matches!(
-            log_filter(&logs(serde_json::json!({ "name": "w" }))).unwrap(),
+            logs(serde_json::json!({ "name": "w" })).filter().unwrap(),
             LineFilter::All
         ));
     }
@@ -1392,6 +1282,61 @@ mod tests {
             .iter()
             .map(|port| port.into_inner())
             .collect()
+    }
+
+    /// `process_add` stores the start order it is given, `process_set`
+    /// replaces it and an empty list clears it; a name the stack lacks or a
+    /// loop is refused as `invalid-input`.
+    #[test]
+    fn process_add_and_set_take_a_start_order() {
+        let fixture = fixture();
+        register(&fixture);
+        runtime().block_on(async {
+            let added = content(
+                fixture
+                    .server()
+                    .process_add(Parameters(
+                        serde_json::from_value(serde_json::json!({
+                            "name": "api",
+                            "command": "bin/api",
+                            "after": ["web"],
+                        }))
+                        .unwrap(),
+                    ))
+                    .await,
+            );
+            assert_eq!(added[PROCESS]["after"], serde_json::json!(["web"]));
+
+            for (after, says) in [
+                (serde_json::json!(["wbe"]), "'wbe', which is not a process"),
+                (serde_json::json!(["web", "web"]), "'web' is listed twice"),
+                (serde_json::json!([""]), "after"),
+            ] {
+                let text = refusal(
+                    fixture
+                        .server()
+                        .process_set(set(serde_json::json!({ "name": "api", "after": after })))
+                        .await,
+                );
+                assert!(text.contains(says), "{text}");
+            }
+            let looped = refusal(
+                fixture
+                    .server()
+                    .process_set(set(serde_json::json!({ "name": "web", "after": ["api"] })))
+                    .await,
+            );
+            assert!(looped.contains("in a loop"), "{looped}");
+
+            let cleared = content(
+                fixture
+                    .server()
+                    .process_set(set(serde_json::json!({ "name": "api", "after": [] })))
+                    .await,
+            );
+            assert_eq!(cleared[PROCESS]["after"], serde_json::json!([]));
+            assert_eq!(cleared[CHANGED], true);
+        });
     }
 
     /// `process_add` stores the ports it is given, `process_set` replaces

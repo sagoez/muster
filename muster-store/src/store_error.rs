@@ -43,6 +43,11 @@ pub enum StoreError {
 }
 
 impl StoreError {
+    /// `error` as the domain's error, keeping `rusqlite` out of the domain.
+    pub(crate) fn sqlite(error: SqliteError) -> ConfigError {
+        Self::Sqlite(error).into()
+    }
+
     /// Whether SQLite refused because another writer held the database.
     fn is_busy(&self) -> bool {
         match self {

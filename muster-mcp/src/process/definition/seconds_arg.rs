@@ -1,11 +1,16 @@
 use std::time::Duration;
 
+use muster_domain::value::{MAX_STOP_GRACE, StopGrace};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, de::Error as DeError};
 use serde_json::{Number, Value};
 
+use crate::{result::tool_error::ToolError, runtime::arg_field::ArgField};
+
 /// What a duration argument must be, named when another shape is sent.
 const SECONDS_FORM: &str = "a number of seconds such as 30";
+/// The form a stop grace is written in, followed by its maximum.
+const STOP_GRACE_FORM: &str = "a positive number of seconds in whole milliseconds up to ";
 
 /// A duration an agent writes as a number of seconds, the shape every result
 /// reports one in. Text such as `"30s"` is refused.
@@ -25,6 +30,22 @@ impl SecondsArg {
         self.0
             .as_f64()
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+    }
+
+    /// The stop grace these seconds ask for.
+    ///
+    /// # Errors
+    /// Returns the refusal of zero, a negative number, or more than
+    /// [`MAX_STOP_GRACE`].
+    pub fn stop_grace(&self) -> Result<StopGrace, ToolError> {
+        self.duration()
+            .and_then(|grace| StopGrace::try_new(grace).ok())
+            .ok_or_else(|| {
+                ArgField::StopGrace.invalid(
+                    &format!("{STOP_GRACE_FORM}{}", MAX_STOP_GRACE.as_secs()),
+                    &self.written(),
+                )
+            })
     }
 }
 

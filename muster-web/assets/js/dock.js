@@ -1,32 +1,28 @@
-// The dock: the notes chip, and how many of the floor stand in each room.
-import { counted } from "./format.js";
-import { Icon, ROOM, html, line } from "./marks.js";
-import { newestFirst } from "./notes.js";
+// The dock: the chips that open the reader, and how many of the floor stand in each room.
+import { Icon, ROOM, html } from "./marks.js";
+import { TABS } from "./reader.js";
 
 /** The order the counters read in, the rooms that need a look first. */
 const TALLY_ORDER = [ROOM.failed, ROOM.restarting, ROOM.starting, ROOM.running, ROOM.off];
-/** The chip's line icon. */
-const NOTE_ICON = line("sticky-note");
-/** What the chip says with no notes on the floor. */
-const NO_NOTES = "Nothing left yet";
+/** What each chip says when its tab holds nothing. */
+const NONE = { notes: "Nothing left yet", ledger: "Nothing recorded yet", mail: "No agent has written yet" };
 
-/** The chip that opens the notes, showing the newest one. */
-function NotesChip({ notes, open, onToggle }) {
-  const newest = newestFirst(notes)[0];
+/** A chip that opens the reader on `tab`, showing the words of its `newest` entry and its `count`. */
+function Chip({ tab, newest, count, open, onToggle }) {
   return html`<button
     type="button"
     class="chip"
-    id="notes-chip"
+    id=${`${tab.panel}-chip`}
     aria-expanded=${open ? "true" : "false"}
-    aria-controls="notes"
+    aria-controls=${tab.panel}
     onClick=${(event) => {
       event.stopPropagation();
       onToggle();
     }}
   >
-    <span class="note-icon"><${Icon} name=${NOTE_ICON} /></span>
-    <p>Notes<span>${newest ? newest.body : NO_NOTES}</span></p>
-    ${notes.length > 0 && html`<span class="more">${counted(notes.length, "note")}</span>`}
+    <span class="note-icon"><${Icon} name=${tab.icon} /></span>
+    <p>${tab.title}<span>${newest || NONE[tab.panel]}</span></p>
+    ${count && html`<span class="more">${count.words}</span>`}
   </button>`;
 }
 
@@ -51,10 +47,26 @@ function Tally({ processes }) {
   </div>`;
 }
 
-/** The dock under the floor. */
-export function Dock({ processes, notes, notesOpen, onToggleNotes }) {
+/**
+ * The dock under the floor: a chip for each of the reader's tabs, with the
+ * words of the `newest` entry and the `counts` of each by panel. `open` names the panel
+ * open, if any, and `onToggle` flips one by name.
+ */
+export function Dock({ processes, newest, counts, open, onToggle }) {
   return html`<div class="dock">
-    <${NotesChip} notes=${notes} open=${notesOpen} onToggle=${onToggleNotes} />
+    <div class="chips">
+      ${TABS.map(
+        (tab) =>
+          html`<${Chip}
+            key=${tab.panel}
+            tab=${tab}
+            newest=${newest[tab.panel]}
+            count=${counts[tab.panel]}
+            open=${open === tab.panel}
+            onToggle=${() => onToggle(tab.panel)}
+          />`,
+      )}
+    </div>
     <${Tally} processes=${processes} />
   </div>`;
 }

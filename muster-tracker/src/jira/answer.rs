@@ -1,0 +1,130 @@
+use std::collections::BTreeMap;
+
+use muster_domain::coordination::TrackerFailure;
+use serde::Deserialize;
+
+use crate::http::{RawAnswer, said};
+
+/// The status of a request that does not do.
+const BAD_REQUEST: u16 = 400;
+/// The status of what the token may not do.
+const FORBIDDEN: u16 = 403;
+/// The status of an issue that is not there or that the token may not see.
+pub(super) const NOT_FOUND: u16 = 404;
+/// The status of a comment past the most an issue holds.
+const TOO_LARGE: u16 = 413;
+/// What a [`NOT_FOUND`] means.
+const NO_SUCH_ISSUE: &str = "it finds no such issue, or the token may not see it";
+
+/// What Jira answered.
+pub(super) struct JiraAnswer(pub(super) RawAnswer);
+
+/// What Jira says about a failure.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ErrorCollection {
+    /// What went wrong.
+    error_messages: Option<Vec<String>>,
+    /// What is wrong with each field sent.
+    errors: Option<BTreeMap<String, String>>,
+}
+
+impl JiraAnswer {
+    /// Nothing, for a request that was carried out. An issue not found is
+    /// asked for again later, not refused, since Jira says the same of one the
+    /// token may not see. A refusal is only what Jira itself explains.
+    ///
+    /// # Errors
+    /// Returns the [`TrackerFailure`] the status means.
+    pub(super) fn done(&self) -> Result<(), TrackerFailure> {
+        self.0.admitted()?;
+        match *self.0.status() {
+            FORBIDDEN => Err(self
+                .words()
+                .map_or_else(|| self.0.unexplained(), TrackerFailure::NotAllowed)),
+            NOT_FOUND => Err(TrackerFailure::Unanswered(NO_SUCH_ISSUE.to_string())),
+            BAD_REQUEST | TOO_LARGE => Err(self
+                .words()
+                .map_or_else(|| self.0.unexplained(), TrackerFailure::Refused)),
+            _ if self.0.is_success() => Ok(()),
+            _ => Err(self.0.unexplained()),
+        }
+    }
+
+    /// The data asked for.
+    ///
+    /// # Errors
+    /// Returns the [`TrackerFailure`] of [`Self::done`], or that the answer
+    /// does not read.
+    pub(super) fn data<T: for<'de> Deserialize<'de>>(&self) -> Result<T, TrackerFailure> {
+        self.done()?;
+        self.0.json()
+    }
+
+    /// The first thing Jira says went wrong, made printable and short.
+    fn words(&self) -> Option<String> {
+        let errors: ErrorCollection = self.0.json().ok()?;
+        errors
+            .error_messages
+            .into_iter()
+            .flatten()
+            .chain(errors.errors.into_iter().flat_map(BTreeMap::into_values))
+            .find(|message| !message.trim().is_empty())
+            .map(|message| said(&message))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// How an answer of `status` and `body` fails.
+    fn failure(status: u16, body: &str) -> TrackerFailure {
+        JiraAnswer(
+            RawAnswer::builder()
+                .status(status)
+                .retry_after(Some(Duration::from_secs(7)))
+                .body(body.as_bytes().to_vec())
+                .build(),
+        )
+        .done()
+        .unwrap_err()
+    }
+
+    /// Only what Jira explains refuses an entry or pauses a project; a bare
+    /// status and an issue not found are tried again.
+    #[test]
+    fn only_what_jira_explains_is_final() {
+        let said = r#"{"errorMessages":[],"errors":{"comment":"too long"}}"#;
+        assert_eq!(
+            failure(400, said),
+            TrackerFailure::Refused("too long".into())
+        );
+        assert_eq!(
+            failure(413, said),
+            TrackerFailure::Refused("too long".into())
+        );
+        assert_eq!(
+            failure(403, r#"{"errorMessages":["no"]}"#),
+            TrackerFailure::NotAllowed("no".into())
+        );
+        for status in [302, 400, 403, 404, 413, 500] {
+            assert!(
+                matches!(failure(status, "<html>"), TrackerFailure::Unanswered(_)),
+                "{status}"
+            );
+        }
+        assert!(matches!(
+            failure(404, r#"{"errorMessages":["Issue does not exist"]}"#),
+            TrackerFailure::Unanswered(_)
+        ));
+        assert_eq!(failure(401, ""), TrackerFailure::TokenRejected);
+        for status in [429, 503] {
+            assert_eq!(failure(status, ""), TrackerFailure::RateLimited {
+                retry_after: Some(Duration::from_secs(7))
+            });
+        }
+    }
+}

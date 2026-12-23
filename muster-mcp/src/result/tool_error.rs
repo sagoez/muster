@@ -3,10 +3,13 @@ use std::path::{Path, PathBuf};
 use muster_client::{ClientError, FailureKind, RefusedFolder, ResolveError, open::attach_hint};
 use muster_domain::{
     config::{ConfigError, McpStackEdits, SettingKey},
+    coordination::MailImageError,
     value::{NameProblem, ProcessName, ProjectRoot, ValueParseError, printable},
 };
 use muster_protocol::holder::PatternError;
 use thiserror::Error;
+
+use crate::runtime::{ToolName, arg_field::ArgField};
 
 /// Most candidate names a refusal lists, so a large project cannot flood the
 /// caller.
@@ -44,6 +47,9 @@ pub enum ToolError {
     /// Stored state refused or could not be used.
     #[error(transparent)]
     Config(#[from] ConfigError),
+    /// A message cannot carry the image it was given.
+    #[error(transparent)]
+    Image(#[from] MailImageError),
     /// No registered project contains the folder a call resolved from.
     #[error(
         "no muster project contains {}; pass project, or register this folder with \
@@ -112,7 +118,7 @@ pub enum ToolError {
     #[error("invalid {field}: {reason}")]
     InvalidField {
         /// The field.
-        field: &'static str,
+        field: ArgField,
         /// What it accepts and what it got.
         reason: ValueParseError,
     },
@@ -120,13 +126,13 @@ pub enum ToolError {
     #[error("invalid {field}: {source}")]
     InvalidPattern {
         /// The field.
-        field: &'static str,
+        field: ArgField,
         /// Why the pattern is refused.
         source: PatternError,
     },
     /// A call that edits fields was given none to change.
     #[error("{0} names nothing to change; pass at least one field to change")]
-    NothingToChange(&'static str),
+    NothingToChange(ToolName),
     /// A note key was blank.
     #[error("'{0}' is not a valid note key")]
     InvalidNoteKey(String),
@@ -183,7 +189,7 @@ pub enum ToolError {
         value = McpStackEdits::ReadOnly,
         allow = McpStackEdits::Allow
     )]
-    StackEditsReadOnly(&'static str),
+    StackEditsReadOnly(ToolName),
     /// An agent asked to change a setting only the user may change.
     #[error(
         "the {0} setting cannot be changed over MCP, only the default-* settings can; ask the \
@@ -248,6 +254,8 @@ impl ToolError {
             Self::UnknownNote { .. } => FailureKind::UnknownNote,
             Self::UnknownTodo { .. } => FailureKind::UnknownTodo,
             Self::UnknownValue { .. } => FailureKind::UnknownKey,
+            Self::Image(MailImageError::NotKept(_)) => FailureKind::Io,
+            Self::Image(_) => FailureKind::InvalidInput,
             Self::NothingToChange(_) => FailureKind::Usage,
             Self::Unregistrable {
                 why: RefusedFolder::HoldsProject(_) | RefusedFolder::InsideProject(_),
@@ -296,6 +304,7 @@ impl ToolError {
             | Self::UnknownTodo { valid, .. }
             | Self::UnknownValue { valid, .. } => valid.clone(),
             Self::Config(_)
+            | Self::Image(_)
             | Self::NoProjectHere { .. }
             | Self::Unregistrable { .. }
             | Self::InvalidProject(_)

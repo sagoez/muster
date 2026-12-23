@@ -9,7 +9,7 @@ const EVENTS_PATH = "events";
  * Every kind of message the floor sends, each its own SSE event. Exported
  * for the demo recorder, which reads the same stream.
  */
-export const KINDS = ["snapshot", "projects", "process", "pin", "float", "speaking", "notes"];
+export const KINDS = ["snapshot", "projects", "process", "pin", "float", "speaking", "notes", "ledger", "mail"];
 /** The kinds that can move a face, which the walk measures before. */
 const MOVING_KINDS = new Set(["snapshot", "projects", "process"]);
 /** The stylesheet's time a pin stays before it is gone, lift included. */
@@ -36,6 +36,12 @@ export const projects = signal([]);
  * an `Object.prototype` key reads as itself and never as that key.
  */
 export const notes = signal(new Map());
+/** Each project's ledger, `{ entries, more }`, by project name; a `Map` as the notes are. */
+export const ledgers = signal(new Map());
+/** The newest messages agents sent each other, on every floor, newest first. */
+export const mail = signal([]);
+/** Whether more messages are kept than `mail` holds. */
+export const moreMail = signal(false);
 /** The pin up on each face, by `faceKey`: `{ pin, id }`. */
 export const pins = signal(new Map());
 /** The floats rising off faces: `{ id, key, float, port, drift }`. */
@@ -78,8 +84,8 @@ function withProcess(project, name, change) {
   });
 }
 
-/** `kept`'s notes of only the projects `floors` lists, so a removed project's go with it. */
-function notesOf(kept, floors) {
+/** What `kept` holds of only the projects `floors` lists, so a removed project's notes and ledger go with it. */
+function onlyOf(kept, floors) {
   const listed = new Set(floors.map((floor) => floor.name));
   return new Map([...kept].filter(([project]) => listed.has(project)));
 }
@@ -120,6 +126,9 @@ function apply(message) {
         here.value = message.here;
         projects.value = message.projects;
         notes.value = new Map(Object.entries(message.notes));
+        ledgers.value = new Map(Object.entries(message.ledgers));
+        mail.value = message.mail;
+        moreMail.value = message.more_mail;
         pins.value = new Map();
         floats.value = [];
       });
@@ -128,7 +137,8 @@ function apply(message) {
       batch(() => {
         here.value = message.here;
         projects.value = message.projects;
-        notes.value = notesOf(notes.value, message.projects);
+        notes.value = onlyOf(notes.value, message.projects);
+        ledgers.value = onlyOf(ledgers.value, message.projects);
       });
       break;
     case "process":
@@ -147,6 +157,15 @@ function apply(message) {
       break;
     case "notes":
       notes.value = new Map(notes.value).set(message.project, message.notes);
+      break;
+    case "ledger":
+      ledgers.value = new Map(ledgers.value).set(message.project, message.ledger);
+      break;
+    case "mail":
+      batch(() => {
+        mail.value = message.messages;
+        moreMail.value = message.more;
+      });
       break;
     default:
       break;

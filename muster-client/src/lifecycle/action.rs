@@ -88,22 +88,29 @@ impl Action {
     /// launched so recently that it may yet exit at once, so a launch report
     /// sees a child that dies at once crash rather than start.
     pub fn settling(self, process: &ProcessStatus) -> bool {
-        let launches = match self {
+        self.in_transition(*process.state()) || (self.launches() && process.in_quick_exit_window())
+    }
+
+    /// Whether the action launches processes.
+    pub fn launches(self) -> bool {
+        match self {
             Self::Up | Self::Start | Self::Restart | Self::Run => true,
             Self::Down | Self::Stop | Self::Kill | Self::Remove | Self::Pause | Self::Resume => {
                 false
             },
-        };
-        self.in_transition(*process.state()) || (launches && process.in_quick_exit_window())
+        }
     }
 
     /// Whether a process in `state` is still on its way to what this action
     /// asked for, so the command keeps waiting before it reports. A removed
     /// process is on its way for as long as it may still run, since the
-    /// service stops it once it hears of the removal.
+    /// service stops it once it hears of the removal. A process waiting on
+    /// those it starts after is on its way for a launch, which reports it
+    /// waiting if the settle runs out first.
     pub fn in_transition(self, state: ProcessState) -> bool {
         match state {
             ProcessState::Starting => true,
+            ProcessState::Waiting => self.launches(),
             ProcessState::Stopping => self.halts() || self == Self::Restart,
             ProcessState::Running
             | ProcessState::Paused

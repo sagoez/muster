@@ -61,349 +61,456 @@ const CUT_OPEN: &str = " [... ";
 /// Closes the note on a cut line.
 const CUT_CLOSE: &str = " chars cut]";
 
-/// Reads what `query` asks of the log at `log` and its rotated generation.
-/// With a cursor, output after it, starting at the oldest kept byte when
-/// rotation discarded what the cursor names; without one, the newest lines
-/// that pass the filter. The returned cursor is the end of the log as read,
-/// and `from` where the returned output starts: the first line kept when
-/// the caps dropped older ones, otherwise where the read began.
-///
-/// # Errors
-/// Returns [`HolderError::CursorAhead`] for a cursor past the end of the
-/// log, or [`HolderError::Io`] when the files cannot be read.
-pub fn read_log(log: &Path, query: &LogQuery) -> Result<LogSlice, HolderError> {
-    let span = Span::open(log)?;
-    let (start, rotated_away_bytes) = match query.since() {
-        Some(since) if since > span.end() => {
-            return Err(HolderError::CursorAhead {
-                cursor: since,
-                end: span.end(),
-            });
-        },
-        Some(since) if since.max(span.oldest()) == span.end() => {
-            return Ok(LogSlice::builder()
-                .from(span.end())
-                .cursor(span.end())
-                .omitted_lines(0)
-                .lines(Vec::new())
-                .rotated_away_bytes(span.oldest().bytes_since(since))
-                .unrendered_lines(0)
-                .build());
-        },
-        Some(since) => (since.max(span.oldest()), span.oldest().bytes_since(since)),
-        None => (span.newest_start(query)?, 0),
-    };
-    // The newest lines are found by testing each raw line on its own, which
-    // cannot tell every line the stream's rendering drops. Reading from the
-    // line boundary at the look-back before them lets the caps keep the
-    // newest the stream shows; the lines before the estimate count as
-    // omitted only if they are kept.
-    let mut renderer = match query.since() {
-        Some(_) => renderer_at(&span, start)?,
-        None => PlacedRenderer::new(line_start_before(&span, start)?),
-    };
-    let begin = renderer.next();
-    let mut kept = Kept::new(query);
-    let mut filter = FilterState::new(query.filter());
-    let mut reader = BufReader::with_capacity(BLOCK_BYTES, SpanReader::new(&span, begin));
-    let mut offer = |lines: Vec<LogLine>, at: OutputCursor| {
-        kept.count_from_now(at >= start);
-        for line in &lines {
-            filter.offer(cut(line.plain()), at, &mut kept);
-        }
-    };
-    let mut line_at = begin;
-    let mut at = begin;
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            break;
-        }
-        let (taken, ended) = match buffer.iter().position(|byte| *byte == LINE_FEED) {
-            Some(end) => (end + 1, true),
-            None => (buffer.len(), false),
-        };
-        renderer.advance(&buffer[..taken]);
-        reader.consume(taken);
-        at = at.advanced(taken as u64);
-        let lines = renderer.take_lines();
-        let produced = !lines.is_empty();
-        offer(lines, line_at);
-        if ended || produced {
-            line_at = at;
-        }
+/// A process's log on disk, by its live path: the live file and the rotated
+/// generation beside it, read as one stream.
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessLog<'a>(&'a Path);
+
+impl<'a> ProcessLog<'a> {
+    /// The log whose live file is at `path`.
+    pub fn at(path: &'a Path) -> Self {
+        Self(path)
     }
-    renderer.finish();
-    offer(renderer.take_lines(), line_at);
-    let from = kept
-        .first_at()
-        .filter(|first| kept.omitted() > 0 || *first < start)
-        .unwrap_or(start);
-    Ok(LogSlice::builder()
-        .from(from)
-        .cursor(span.end())
-        .omitted_lines(kept.omitted())
-        .lines(kept.into_lines())
-        .rotated_away_bytes(rotated_away_bytes)
-        .unrendered_lines(renderer.take_faults())
-        .build())
-}
 
-/// Every byte still kept of the log at `log` and its rotated generation, the
-/// older first, exactly as written: the span [`read_log`] reads, unstripped,
-/// for a reader that wants the raw stream. It comes with the cursor of its
-/// first byte, so a reader knows where in the output it stands.
-///
-/// # Errors
-/// Returns [`HolderError::Io`] when the files cannot be read.
-pub fn read_log_stream(log: &Path) -> Result<(OutputCursor, Vec<u8>), HolderError> {
-    let span = Span::open(log)?;
-    let mut bytes = Vec::new();
-    SpanReader::new(&span, span.oldest()).read_to_end(&mut bytes)?;
-    Ok((span.oldest(), bytes))
-}
-
-/// Where `live`, a file opened from the live path of the log at `log`,
-/// starts in the process's output: what the sidecar records for it, or
-/// where the rotated file ends when the sidecar predates the rotation.
-///
-/// # Errors
-/// Returns an [`io::Error`] when a file cannot be inspected.
-pub fn live_start(log: &Path, live: &File) -> io::Result<OutputCursor> {
-    let rotated = match File::open(rotated_path(log)) {
-        Ok(file) => Some(Generation::of(&file)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let resolved = LogBase::resolve(LogBase::read(log), Some(Generation::of(live)?), rotated);
-    Ok(OutputCursor::new(resolved.offset()))
-}
-
-/// Where the output logged at `log` ends now.
-///
-/// # Errors
-/// Returns [`HolderError::Io`] when the files cannot be inspected.
-pub fn log_end(log: &Path) -> Result<OutputCursor, HolderError> {
-    Ok(Span::open(log)?.end())
-}
-
-/// The raw bytes of the log at `log` from `from` up to `to`, at most `max`
-/// of them, and where they start: at the oldest kept byte when rotation
-/// discarded what `from` names, so the bound counts from there and a reader
-/// sees the gap in where the bytes start.
-///
-/// # Errors
-/// Returns [`HolderError::Io`] when the files cannot be read.
-pub fn read_log_range(
-    log: &Path,
-    from: OutputCursor,
-    to: OutputCursor,
-    max: u64,
-) -> Result<(OutputCursor, Vec<u8>), HolderError> {
-    let span = Span::open(log)?;
-    let start = from.max(span.oldest());
-    let length = to
-        .min(span.end())
-        .min(start.advanced(max))
-        .bytes_since(start);
-    let mut bytes = Vec::new();
-    SpanReader::new(&span, start)
-        .take(length)
-        .read_to_end(&mut bytes)?;
-    Ok((start, bytes))
-}
-
-/// The last bytes of the log at `log`, at most `max`, and where they start:
-/// just past the first line feed among them, so they begin on a line
-/// boundary, unless they hold all the log keeps or no line feed at all.
-///
-/// # Errors
-/// Returns [`HolderError::Io`] when the files cannot be read.
-pub fn read_log_tail(log: &Path, max: u64) -> Result<(OutputCursor, Vec<u8>), HolderError> {
-    let span = Span::open(log)?;
-    let from = span
-        .oldest()
-        .max(OutputCursor::new(span.end().offset().saturating_sub(max)));
-    let mut bytes = Vec::new();
-    SpanReader::new(&span, from)
-        .take(span.end().bytes_since(from))
-        .read_to_end(&mut bytes)?;
-    if from == span.oldest() {
-        return Ok((from, bytes));
-    }
-    let boundary = bytes
-        .iter()
-        .position(|byte| *byte == LINE_FEED)
-        .map_or(0, |feed| feed + 1);
-    Ok((from.advanced(boundary as u64), bytes.split_off(boundary)))
-}
-
-/// The first line of the log at `log` that begins from `from` up to `until`
-/// and `matcher` matches, with where the scan began.
-///
-/// # Errors
-/// Returns [`HolderError::Io`] when the log cannot be read.
-pub fn first_match(
-    log: &Path,
-    from: OutputCursor,
-    until: OutputCursor,
-    matcher: &LineMatcher,
-) -> Result<LogScan, HolderError> {
-    let mut matched = None;
-    let (began, unrendered) = visit_lines(log, from, until, |piece| {
-        let Some((index, text)) = piece
-            .texts()
-            .iter()
-            .enumerate()
-            .find(|(_, text)| matcher.is_match(text))
-        else {
-            return ControlFlow::Continue(());
+    /// Reads what `query` asks of the log and its rotated generation.
+    /// With a cursor, output after it, starting at the oldest kept byte when
+    /// rotation discarded what the cursor names; without one, the newest lines
+    /// that pass the filter. The returned cursor is the end of the log as read,
+    /// and `from` where the returned output starts: the first line kept when
+    /// the caps dropped older ones, otherwise where the read began.
+    ///
+    /// # Errors
+    /// Returns [`HolderError::CursorAhead`] for a cursor past the end of the
+    /// log, or [`HolderError::Io`] when the files cannot be read.
+    pub fn slice(&self, query: &LogQuery) -> Result<LogSlice, HolderError> {
+        let span = Span::open(self.0)?;
+        let (start, rotated_away_bytes) = match query.since() {
+            Some(since) if since > span.end() => {
+                return Err(HolderError::CursorAhead {
+                    cursor: since,
+                    end: span.end(),
+                });
+            },
+            Some(since) if since.max(span.oldest()) == span.end() => {
+                return Ok(LogSlice::builder()
+                    .from(span.end())
+                    .cursor(span.end())
+                    .omitted_lines(0)
+                    .lines(Vec::new())
+                    .rotated_away_bytes(span.oldest().bytes_since(since))
+                    .unrendered_lines(0)
+                    .build());
+            },
+            Some(since) => (since.max(span.oldest()), span.oldest().bytes_since(since)),
+            None => (span.newest_start(query)?, 0),
         };
-        matched = Some(
-            LoggedLine::builder()
-                .at(piece.began(index))
-                .text(text.clone())
-                .build(),
-        );
-        ControlFlow::Break(())
-    })?;
-    Ok(LogScan::builder()
-        .from(began)
-        .matched(matched)
-        .unrendered_lines(unrendered)
-        .build())
-}
-
-/// The last `count` lines of the log at `log` that begin from `from` up to
-/// `until`, stripped, oldest first, read from at most `max` bytes before
-/// `until`; a line cut by that bound is left out.
-///
-/// # Errors
-/// Returns [`HolderError::Io`] when the log cannot be read.
-pub fn last_lines(
-    log: &Path,
-    from: OutputCursor,
-    until: OutputCursor,
-    count: usize,
-    max: u64,
-) -> Result<LogLines, HolderError> {
-    if count == 0 {
-        return Ok(LogLines::default());
-    }
-    let mut lines = VecDeque::with_capacity(count);
-    let bound = from.max(OutputCursor::new(until.offset().saturating_sub(max)));
-    let mut cut = bound > from;
-    let start = if cut {
-        OutputCursor::new(bound.offset() - 1)
-    } else {
-        bound
-    };
-    let (_, unrendered) = visit_lines(log, start, until, |piece| {
-        if mem::take(&mut cut) && piece.at() == start {
-            return ControlFlow::Continue(());
-        }
-        for text in piece.texts() {
-            if lines.len() == count {
-                lines.pop_front();
-            }
-            lines.push_back(text.clone());
-        }
-        ControlFlow::Continue(())
-    })?;
-    Ok(LogLines::builder()
-        .lines(lines.into())
-        .unrendered_lines(unrendered)
-        .build())
-}
-
-/// Hands `visit` each raw line of the log at `log` that begins from `from` up
-/// to `until`, with where it began, the text of the lines its rendering, as
-/// part of the whole stream, finished, and where the first of those began;
-/// reading at most [`CATCH_UP_CHUNK_BYTES`] at a time. A line cut at
-/// [`LINE_MAX_BYTES`], at a gap rotation left, or at `until` is handed as it
-/// stands, and the last one with the text of the line it leaves unfinished.
-/// Once `visit` breaks it is never called again. Returns where the read
-/// began: `from`, or past the oldest byte kept when that is newer, and how
-/// many lines rendering dropped.
-///
-/// # Errors
-/// Returns [`HolderError::Io`] when the first read fails; a later failure
-/// ends the lines early.
-pub fn visit_lines(
-    log: &Path,
-    from: OutputCursor,
-    until: OutputCursor,
-    mut visit: impl FnMut(&VisitedPiece<'_>) -> ControlFlow<()>,
-) -> Result<(OutputCursor, usize), HolderError> {
-    let mut renderer = {
-        let span = Span::open(log)?;
-        renderer_at(&span, from.max(span.oldest()))?
-    };
-    let start = renderer.next().max(from);
-    let mut began = None;
-    let mut next = start;
-    let mut line: Vec<u8> = Vec::new();
-    let mut line_at = start;
-    let mut drawn_from = start;
-    while next < until {
-        let (at, bytes) = match read_log_range(log, next, until, CATCH_UP_CHUNK_BYTES) {
-            Ok(read) => read,
-            Err(error) if began.is_none() => return Err(error),
-            Err(_) => break,
+        // The newest lines are found by testing each raw line on its own, which
+        // cannot tell every line the stream's rendering drops. Reading from the
+        // line boundary at the look-back before them lets the caps keep the
+        // newest the stream shows; the lines before the estimate count as
+        // omitted only if they are kept.
+        let mut renderer = match query.since() {
+            Some(_) => span.renderer_at(start)?,
+            None => PlacedRenderer::new(span.line_start_before(start)?),
         };
-        began.get_or_insert(at);
-        if bytes.is_empty() {
-            break;
-        }
-        if at > next {
-            let (flow, _) = hand_line(
-                &mut visit,
-                &mut renderer,
-                &mut line,
-                (line_at, drawn_from),
-                true,
-            );
-            if flow.is_break() {
-                return Ok((began.unwrap_or(start), renderer.take_faults()));
+        let begin = renderer.next();
+        let mut kept = Kept::new(query);
+        let mut filter = FilterState::new(query.filter());
+        let mut reader = BufReader::with_capacity(BLOCK_BYTES, SpanReader::new(&span, begin));
+        let mut offer = |lines: Vec<LogLine>, at: OutputCursor| {
+            kept.count_from_now(at >= start);
+            for line in &lines {
+                filter.offer(cut(line.plain()), at, &mut kept);
             }
-            renderer.skip_to(at);
-            drawn_from = at;
-        }
-        let mut cursor = at;
-        for piece in bytes.split_inclusive(|byte| *byte == LINE_FEED) {
-            if line.is_empty() {
-                line_at = cursor;
+        };
+        let mut line_at = begin;
+        let mut at = begin;
+        loop {
+            let buffer = reader.fill_buf()?;
+            if buffer.is_empty() {
+                break;
             }
-            line.extend_from_slice(piece);
-            cursor = cursor.advanced(piece.len() as u64);
-            let ended = piece.ends_with(&[LINE_FEED]);
-            if !ended && line.len() < LINE_MAX_BYTES {
-                continue;
-            }
-            let (flow, produced) = hand_line(
-                &mut visit,
-                &mut renderer,
-                &mut line,
-                (line_at, drawn_from),
-                false,
-            );
-            if flow.is_break() {
-                return Ok((began.unwrap_or(start), renderer.take_faults()));
-            }
+            let (taken, ended) = match buffer.iter().position(|byte| *byte == LINE_FEED) {
+                Some(end) => (end + 1, true),
+                None => (buffer.len(), false),
+            };
+            renderer.advance(&buffer[..taken]);
+            reader.consume(taken);
+            at = at.advanced(taken as u64);
+            let lines = renderer.take_lines();
+            let produced = !lines.is_empty();
+            offer(lines, line_at);
             if ended || produced {
-                drawn_from = cursor;
+                line_at = at;
             }
         }
-        next = cursor;
+        renderer.finish();
+        offer(renderer.take_lines(), line_at);
+        let from = kept
+            .first_at()
+            .filter(|first| kept.omitted() > 0 || *first < start)
+            .unwrap_or(start);
+        Ok(LogSlice::builder()
+            .from(from)
+            .cursor(span.end())
+            .omitted_lines(kept.omitted())
+            .lines(kept.into_lines())
+            .rotated_away_bytes(rotated_away_bytes)
+            .unrendered_lines(renderer.take_faults())
+            .build())
     }
-    let _ = hand_line(
-        &mut visit,
-        &mut renderer,
-        &mut line,
-        (line_at, drawn_from),
-        true,
-    );
-    Ok((began.unwrap_or(start), renderer.take_faults()))
+
+    /// Every byte still kept of the log and its rotated generation, the
+    /// older first, exactly as written: the span [`Self::slice`] reads, unstripped,
+    /// for a reader that wants the raw stream. It comes with the cursor of its
+    /// first byte, so a reader knows where in the output it stands.
+    ///
+    /// # Errors
+    /// Returns [`HolderError::Io`] when the files cannot be read.
+    pub fn stream(&self) -> Result<(OutputCursor, Vec<u8>), HolderError> {
+        let span = Span::open(self.0)?;
+        let mut bytes = Vec::new();
+        SpanReader::new(&span, span.oldest()).read_to_end(&mut bytes)?;
+        Ok((span.oldest(), bytes))
+    }
+
+    /// Where `live`, a file opened from the live path of the log,
+    /// starts in the process's output: what the sidecar records for it, or
+    /// where the rotated file ends when the sidecar predates the rotation.
+    ///
+    /// # Errors
+    /// Returns an [`io::Error`] when a file cannot be inspected.
+    pub fn live_start(&self, live: &File) -> io::Result<OutputCursor> {
+        let rotated = match File::open(rotated_path(self.0)) {
+            Ok(file) => Some(Generation::of(&file)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let resolved =
+            LogBase::resolve(LogBase::read(self.0), Some(Generation::of(live)?), rotated);
+        Ok(OutputCursor::new(resolved.offset()))
+    }
+
+    /// Where the output logged ends now.
+    ///
+    /// # Errors
+    /// Returns [`HolderError::Io`] when the files cannot be inspected.
+    pub fn end(&self) -> Result<OutputCursor, HolderError> {
+        Ok(Span::open(self.0)?.end())
+    }
+
+    /// The raw bytes of the log from `from` up to `to`, at most `max`
+    /// of them, and where they start: at the oldest kept byte when rotation
+    /// discarded what `from` names, so the bound counts from there and a reader
+    /// sees the gap in where the bytes start.
+    ///
+    /// # Errors
+    /// Returns [`HolderError::Io`] when the files cannot be read.
+    pub fn range(
+        &self,
+        from: OutputCursor,
+        to: OutputCursor,
+        max: u64,
+    ) -> Result<(OutputCursor, Vec<u8>), HolderError> {
+        let span = Span::open(self.0)?;
+        let start = from.max(span.oldest());
+        let length = to
+            .min(span.end())
+            .min(start.advanced(max))
+            .bytes_since(start);
+        let mut bytes = Vec::new();
+        SpanReader::new(&span, start)
+            .take(length)
+            .read_to_end(&mut bytes)?;
+        Ok((start, bytes))
+    }
+
+    /// The last bytes of the log, at most `max`, and where they start:
+    /// just past the first line feed among them, so they begin on a line
+    /// boundary, unless they hold all the log keeps or no line feed at all.
+    ///
+    /// # Errors
+    /// Returns [`HolderError::Io`] when the files cannot be read.
+    pub fn tail(&self, max: u64) -> Result<(OutputCursor, Vec<u8>), HolderError> {
+        let span = Span::open(self.0)?;
+        let from = span
+            .oldest()
+            .max(OutputCursor::new(span.end().offset().saturating_sub(max)));
+        let mut bytes = Vec::new();
+        SpanReader::new(&span, from)
+            .take(span.end().bytes_since(from))
+            .read_to_end(&mut bytes)?;
+        if from == span.oldest() {
+            return Ok((from, bytes));
+        }
+        let boundary = bytes
+            .iter()
+            .position(|byte| *byte == LINE_FEED)
+            .map_or(0, |feed| feed + 1);
+        Ok((from.advanced(boundary as u64), bytes.split_off(boundary)))
+    }
+
+    /// The first line of the log that begins from `from` up to `until`
+    /// and `matcher` matches, with where the scan began.
+    ///
+    /// # Errors
+    /// Returns [`HolderError::Io`] when the log cannot be read.
+    pub fn first_match(
+        &self,
+        from: OutputCursor,
+        until: OutputCursor,
+        matcher: &LineMatcher,
+    ) -> Result<LogScan, HolderError> {
+        let mut matched = None;
+        let (began, unrendered) = self.visit_lines(from, until, |piece| {
+            let Some((index, text)) = piece
+                .texts()
+                .iter()
+                .enumerate()
+                .find(|(_, text)| matcher.is_match(text))
+            else {
+                return ControlFlow::Continue(());
+            };
+            matched = Some(
+                LoggedLine::builder()
+                    .at(piece.began(index))
+                    .text(text.clone())
+                    .build(),
+            );
+            ControlFlow::Break(())
+        })?;
+        Ok(LogScan::builder()
+            .from(began)
+            .matched(matched)
+            .unrendered_lines(unrendered)
+            .build())
+    }
+
+    /// The last `count` lines of the log that begin from `from` up to
+    /// `until`, stripped, oldest first, read from at most `max` bytes before
+    /// `until`; a line cut by that bound is left out.
+    ///
+    /// # Errors
+    /// Returns [`HolderError::Io`] when the log cannot be read.
+    pub fn last_lines(
+        &self,
+        from: OutputCursor,
+        until: OutputCursor,
+        count: usize,
+        max: u64,
+    ) -> Result<LogLines, HolderError> {
+        if count == 0 {
+            return Ok(LogLines::default());
+        }
+        let mut lines = VecDeque::with_capacity(count);
+        let bound = from.max(OutputCursor::new(until.offset().saturating_sub(max)));
+        let mut cut = bound > from;
+        let start = if cut {
+            OutputCursor::new(bound.offset() - 1)
+        } else {
+            bound
+        };
+        let (_, unrendered) = self.visit_lines(start, until, |piece| {
+            if mem::take(&mut cut) && piece.at() == start {
+                return ControlFlow::Continue(());
+            }
+            for text in piece.texts() {
+                if lines.len() == count {
+                    lines.pop_front();
+                }
+                lines.push_back(text.clone());
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(LogLines::builder()
+            .lines(lines.into())
+            .unrendered_lines(unrendered)
+            .build())
+    }
+
+    /// Hands `visit` each raw line of the log that begins from `from` up
+    /// to `until`, with where it began, the text of the lines its rendering, as
+    /// part of the whole stream, finished, and where the first of those began;
+    /// reading at most [`CATCH_UP_CHUNK_BYTES`] at a time. A line cut at
+    /// [`LINE_MAX_BYTES`], at a gap rotation left, or at `until` is handed as it
+    /// stands, and the last one with the text of the line it leaves unfinished.
+    /// Once `visit` breaks it is never called again. Returns where the read
+    /// began: `from`, or past the oldest byte kept when that is newer, and how
+    /// many lines rendering dropped.
+    ///
+    /// # Errors
+    /// Returns [`HolderError::Io`] when the first read fails; a later failure
+    /// ends the lines early.
+    pub fn visit_lines(
+        &self,
+        from: OutputCursor,
+        until: OutputCursor,
+        mut visit: impl FnMut(&VisitedPiece<'_>) -> ControlFlow<()>,
+    ) -> Result<(OutputCursor, usize), HolderError> {
+        let mut renderer = {
+            let span = Span::open(self.0)?;
+            span.renderer_at(from.max(span.oldest()))?
+        };
+        let start = renderer.next().max(from);
+        let mut began = None;
+        let mut next = start;
+        let mut line: Vec<u8> = Vec::new();
+        let mut line_at = start;
+        let mut drawn_from = start;
+        while next < until {
+            let (at, bytes) = match self.range(next, until, CATCH_UP_CHUNK_BYTES) {
+                Ok(read) => read,
+                Err(error) if began.is_none() => return Err(error),
+                Err(_) => break,
+            };
+            began.get_or_insert(at);
+            if bytes.is_empty() {
+                break;
+            }
+            if at > next {
+                let (flow, _) = hand_line(
+                    &mut visit,
+                    &mut renderer,
+                    &mut line,
+                    (line_at, drawn_from),
+                    true,
+                );
+                if flow.is_break() {
+                    return Ok((began.unwrap_or(start), renderer.take_faults()));
+                }
+                renderer.skip_to(at);
+                drawn_from = at;
+            }
+            let mut cursor = at;
+            for piece in bytes.split_inclusive(|byte| *byte == LINE_FEED) {
+                if line.is_empty() {
+                    line_at = cursor;
+                }
+                line.extend_from_slice(piece);
+                cursor = cursor.advanced(piece.len() as u64);
+                let ended = piece.ends_with(&[LINE_FEED]);
+                if !ended && line.len() < LINE_MAX_BYTES {
+                    continue;
+                }
+                let (flow, produced) = hand_line(
+                    &mut visit,
+                    &mut renderer,
+                    &mut line,
+                    (line_at, drawn_from),
+                    false,
+                );
+                if flow.is_break() {
+                    return Ok((began.unwrap_or(start), renderer.take_faults()));
+                }
+                if ended || produced {
+                    drawn_from = cursor;
+                }
+            }
+            next = cursor;
+        }
+        let _ = hand_line(
+            &mut visit,
+            &mut renderer,
+            &mut line,
+            (line_at, drawn_from),
+            true,
+        );
+        Ok((began.unwrap_or(start), renderer.take_faults()))
+    }
+}
+
+impl Span {
+    /// A renderer for a read of the output this span holds from `start`, in the
+    /// state the whole stream's rendering is in there: it renders, without
+    /// showing, the output from where [`Self::look_back`] begins up to `start`, and
+    /// ends there the line `start` falls inside, so the read shows from
+    /// `start`. The sequence state `start` falls inside is kept, so a read
+    /// never starts mid-escape. The look-back is read once, the rendering
+    /// starting over where it learns the read begins later.
+    ///
+    /// # Errors
+    /// Returns an [`io::Error`] when the files cannot be read.
+    fn renderer_at(&self, start: OutputCursor) -> io::Result<PlacedRenderer> {
+        let mut drawn: Option<(OutputCursor, PlacedRenderer)> = None;
+        let begin = self.look_back(start, |begin, _, piece| {
+            let (_, renderer) = match &mut drawn {
+                Some(drawn) if drawn.0 == begin => drawn,
+                _ => drawn.insert((begin, PlacedRenderer::new(begin))),
+            };
+            renderer.advance(piece);
+            renderer.take_lines();
+            ControlFlow::Continue(())
+        })?;
+        let mut renderer = drawn.map_or_else(|| PlacedRenderer::new(begin), |(_, drawn)| drawn);
+        renderer.finish();
+        renderer.take_lines();
+        renderer.take_faults();
+        if renderer.next() < start {
+            renderer.skip_to(start);
+        }
+        Ok(renderer)
+    }
+
+    /// Where a read from `start` of the output this span holds begins rendering,
+    /// as [`Self::look_back`] finds it, reading only up to the line start it finds.
+    ///
+    /// # Errors
+    /// Returns an [`io::Error`] when the files cannot be read.
+    fn line_start_before(&self, start: OutputCursor) -> io::Result<OutputCursor> {
+        self.look_back(start, |_, on_line, _| {
+            if on_line {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    }
+
+    /// Reads, once, the output this span holds between the look-back bound before
+    /// `start` and `start`, and hands `take` each piece with where the read
+    /// begins rendering as far as is known, and whether that is a line start.
+    /// The look-back bound lies no more than [`RENDER_LOOKBACK_BYTES`] back;
+    /// the read begins at the oldest byte kept, where the log starts each
+    /// generation on a line, or just past the first line feed after the bound,
+    /// so it never begins inside a sequence, or at the bound for a line longer
+    /// than the look-back. A piece handed under a later beginning starts over.
+    /// Reading stops when `take` breaks. Returns where the read begins.
+    ///
+    /// # Errors
+    /// Returns an [`io::Error`] when the files cannot be read.
+    fn look_back(
+        &self,
+        start: OutputCursor,
+        mut take: impl FnMut(OutputCursor, bool, &[u8]) -> ControlFlow<()>,
+    ) -> io::Result<OutputCursor> {
+        let bound = self.oldest().max(OutputCursor::new(
+            start.offset().saturating_sub(RENDER_LOOKBACK_BYTES),
+        ));
+        let mut begin = bound;
+        let mut on_line = bound == self.oldest();
+        if on_line && take(begin, on_line, &[]).is_break() {
+            return Ok(begin);
+        }
+        let mut reader = SpanReader::new(self, bound).take(start.bytes_since(bound));
+        let mut block = vec![0; BLOCK_BYTES];
+        let mut at = bound;
+        loop {
+            let read = reader.read(&mut block)?;
+            if read == 0 {
+                return Ok(begin);
+            }
+            let mut piece = &block[..read];
+            if !on_line && let Some(index) = piece.iter().position(|byte| *byte == LINE_FEED) {
+                on_line = true;
+                begin = at.advanced(index as u64 + 1);
+                piece = &piece[index + 1..];
+            }
+            at = at.advanced(read as u64);
+            if take(begin, on_line, piece).is_break() {
+                return Ok(begin);
+            }
+        }
+    }
 }
 
 /// Renders `line`, which began at the first of `(at, drawn_from)` while the
@@ -437,98 +544,6 @@ fn hand_line(
     );
     line.clear();
     (flow, !texts.is_empty())
-}
-
-/// A renderer for a read of the output `span` holds from `start`, in the
-/// state the whole stream's rendering is in there: it renders, without
-/// showing, the output from where [`look_back`] begins up to `start`, and
-/// ends there the line `start` falls inside, so the read shows from
-/// `start`. The sequence state `start` falls inside is kept, so a read
-/// never starts mid-escape. The look-back is read once, the rendering
-/// starting over where it learns the read begins later.
-///
-/// # Errors
-/// Returns an [`io::Error`] when the files cannot be read.
-fn renderer_at(span: &Span, start: OutputCursor) -> io::Result<PlacedRenderer> {
-    let mut drawn: Option<(OutputCursor, PlacedRenderer)> = None;
-    let begin = look_back(span, start, |begin, _, piece| {
-        let (_, renderer) = match &mut drawn {
-            Some(drawn) if drawn.0 == begin => drawn,
-            _ => drawn.insert((begin, PlacedRenderer::new(begin))),
-        };
-        renderer.advance(piece);
-        renderer.take_lines();
-        ControlFlow::Continue(())
-    })?;
-    let mut renderer = drawn.map_or_else(|| PlacedRenderer::new(begin), |(_, drawn)| drawn);
-    renderer.finish();
-    renderer.take_lines();
-    renderer.take_faults();
-    if renderer.next() < start {
-        renderer.skip_to(start);
-    }
-    Ok(renderer)
-}
-
-/// Where a read from `start` of the output `span` holds begins rendering,
-/// as [`look_back`] finds it, reading only up to the line start it finds.
-///
-/// # Errors
-/// Returns an [`io::Error`] when the files cannot be read.
-fn line_start_before(span: &Span, start: OutputCursor) -> io::Result<OutputCursor> {
-    look_back(span, start, |_, on_line, _| {
-        if on_line {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    })
-}
-
-/// Reads, once, the output `span` holds between the look-back bound before
-/// `start` and `start`, and hands `take` each piece with where the read
-/// begins rendering as far as is known, and whether that is a line start.
-/// The look-back bound lies no more than [`RENDER_LOOKBACK_BYTES`] back;
-/// the read begins at the oldest byte kept, where the log starts each
-/// generation on a line, or just past the first line feed after the bound,
-/// so it never begins inside a sequence, or at the bound for a line longer
-/// than the look-back. A piece handed under a later beginning starts over.
-/// Reading stops when `take` breaks. Returns where the read begins.
-///
-/// # Errors
-/// Returns an [`io::Error`] when the files cannot be read.
-fn look_back(
-    span: &Span,
-    start: OutputCursor,
-    mut take: impl FnMut(OutputCursor, bool, &[u8]) -> ControlFlow<()>,
-) -> io::Result<OutputCursor> {
-    let bound = span.oldest().max(OutputCursor::new(
-        start.offset().saturating_sub(RENDER_LOOKBACK_BYTES),
-    ));
-    let mut begin = bound;
-    let mut on_line = bound == span.oldest();
-    if on_line && take(begin, on_line, &[]).is_break() {
-        return Ok(begin);
-    }
-    let mut reader = SpanReader::new(span, bound).take(start.bytes_since(bound));
-    let mut block = vec![0; BLOCK_BYTES];
-    let mut at = bound;
-    loop {
-        let read = reader.read(&mut block)?;
-        if read == 0 {
-            return Ok(begin);
-        }
-        let mut piece = &block[..read];
-        if !on_line && let Some(index) = piece.iter().position(|byte| *byte == LINE_FEED) {
-            on_line = true;
-            begin = at.advanced(index as u64 + 1);
-            piece = &piece[index + 1..];
-        }
-        at = at.advanced(read as u64);
-        if take(begin, on_line, piece).is_break() {
-            return Ok(begin);
-        }
-    }
 }
 
 /// `text` cut to [`LINE_MAX_CHARS`] with a note of how many characters went.
@@ -598,11 +613,9 @@ mod tests {
     #[test]
     fn a_missing_log_reads_as_empty_at_zero() {
         let scratch = TempDir::new().unwrap();
-        let slice = read_log(
-            &scratch.path().join("none.log"),
-            &LogQuery::builder().build(),
-        )
-        .unwrap();
+        let slice = ProcessLog::at(&scratch.path().join("none.log"))
+            .slice(&LogQuery::builder().build())
+            .unwrap();
         assert_eq!(slice.from(), OutputCursor::new(0));
         assert_eq!(slice.cursor(), OutputCursor::new(0));
         assert!(slice.lines().is_empty());
@@ -718,12 +731,18 @@ mod tests {
     #[test]
     fn the_raw_stream_is_both_generations_unchanged() {
         let mut fixture = Fixture::with_cap(12);
-        assert!(read_log_stream(fixture.path()).unwrap().1.is_empty());
+        assert!(
+            ProcessLog::at(fixture.path())
+                .stream()
+                .unwrap()
+                .1
+                .is_empty()
+        );
         fixture.write(b"\x1b[31maaaa\n");
         fixture.write(b"live \xff\n");
 
         assert_eq!(
-            read_log_stream(fixture.path()).unwrap().1,
+            ProcessLog::at(fixture.path()).stream().unwrap().1,
             b"\x1b[31maaaa\nlive \xff\n"
         );
     }
@@ -739,15 +758,15 @@ mod tests {
         let last = fixture.write(b"dd2\n");
         let matcher = LineMatcher::of_text("d", PatternKind::Substring).unwrap();
 
-        let rotated = first_match(fixture.path(), first, last.advanced(4), &matcher).unwrap();
-        let bounded = first_match(fixture.path(), second, second.advanced(5), &matcher).unwrap();
-        let kept = first_match(
-            fixture.path(),
-            second.advanced(6),
-            last.advanced(4),
-            &matcher,
-        )
-        .unwrap();
+        let rotated = ProcessLog::at(fixture.path())
+            .first_match(first, last.advanced(4), &matcher)
+            .unwrap();
+        let bounded = ProcessLog::at(fixture.path())
+            .first_match(second, second.advanced(5), &matcher)
+            .unwrap();
+        let kept = ProcessLog::at(fixture.path())
+            .first_match(second.advanced(6), last.advanced(4), &matcher)
+            .unwrap();
 
         assert_eq!(rotated.from(), second);
         let found = rotated.matched().clone().unwrap();
@@ -774,9 +793,15 @@ mod tests {
         fixture.write(b"cccc\ndddd\n");
         let end = fixture.write(b"eeee\n").advanced(5);
 
-        let whole = last_lines(fixture.path(), first, end, 2, BLOCK_BYTES as u64).unwrap();
-        let cut = last_lines(fixture.path(), first, end, 10, 7).unwrap();
-        let aligned = last_lines(fixture.path(), first, end, 10, 10).unwrap();
+        let whole = ProcessLog::at(fixture.path())
+            .last_lines(first, end, 2, BLOCK_BYTES as u64)
+            .unwrap();
+        let cut = ProcessLog::at(fixture.path())
+            .last_lines(first, end, 10, 7)
+            .unwrap();
+        let aligned = ProcessLog::at(fixture.path())
+            .last_lines(first, end, 10, 10)
+            .unwrap();
 
         assert_eq!(*whole.lines(), ["dddd", "eeee"]);
         assert_eq!(*cut.lines(), ["eeee"]);
@@ -799,13 +824,13 @@ mod tests {
     fn a_cursor_past_the_end_is_refused() {
         let mut fixture = Fixture::default();
         fixture.write(b"one\n");
-        let error = read_log(
-            fixture.path(),
-            &LogQuery::builder()
-                .since(Some(OutputCursor::new(99)))
-                .build(),
-        )
-        .unwrap_err();
+        let error = ProcessLog::at(fixture.path())
+            .slice(
+                &LogQuery::builder()
+                    .since(Some(OutputCursor::new(99)))
+                    .build(),
+            )
+            .unwrap_err();
         assert!(matches!(error, HolderError::CursorAhead { .. }), "{error}");
     }
 
@@ -999,11 +1024,19 @@ mod tests {
         log.write(b"still on it\n");
         let end = log.end();
 
-        let every = read_log(&path, &LogQuery::builder().build()).unwrap();
-        let newest = read_log(&path, &LogQuery::builder().lines(lines(1)).build()).unwrap();
-        let since = read_log(&path, &LogQuery::builder().since(Some(run2)).build()).unwrap();
+        let every = ProcessLog::at(&path)
+            .slice(&LogQuery::builder().build())
+            .unwrap();
+        let newest = ProcessLog::at(&path)
+            .slice(&LogQuery::builder().lines(lines(1)).build())
+            .unwrap();
+        let since = ProcessLog::at(&path)
+            .slice(&LogQuery::builder().since(Some(run2)).build())
+            .unwrap();
         let matcher = LineMatcher::of_text("on it", PatternKind::Substring).unwrap();
-        let scan = first_match(&path, run2, end, &matcher).unwrap();
+        let scan = ProcessLog::at(&path)
+            .first_match(run2, end, &matcher)
+            .unwrap();
 
         assert_eq!(every.lines(), &[
             "run1 before",
@@ -1015,7 +1048,8 @@ mod tests {
         assert_eq!(since.lines(), &["run2 hello", FULL_SCREEN_LINE]);
         assert_eq!(*scan.matched(), None);
         assert_eq!(
-            *last_lines(&path, run2, end, 5, BLOCK_BYTES as u64)
+            *ProcessLog::at(&path)
+                .last_lines(run2, end, 5, BLOCK_BYTES as u64)
                 .unwrap()
                 .lines(),
             ["run2 hello", FULL_SCREEN_LINE]
@@ -1052,8 +1086,8 @@ mod tests {
             let span = Span::open(fixture.path()).unwrap();
             let bytes = fs::read(fixture.path()).unwrap();
 
-            let begin = line_start_before(&span, last).unwrap();
-            let early = line_start_before(&span, OutputCursor::new(5)).unwrap();
+            let begin = span.line_start_before(last).unwrap();
+            let early = span.line_start_before(OutputCursor::new(5)).unwrap();
 
             assert!(begin <= last && last.bytes_since(begin) <= RENDER_LOOKBACK_BYTES);
             let before = usize::try_from(begin.offset()).unwrap() - 1;
@@ -1080,7 +1114,9 @@ mod tests {
         let end = fixture.log().end();
         let matcher = LineMatcher::of_text("needle", PatternKind::Substring).unwrap();
 
-        let scan = first_match(fixture.path(), OutputCursor::new(0), end, &matcher).unwrap();
+        let scan = ProcessLog::at(fixture.path())
+            .first_match(OutputCursor::new(0), end, &matcher)
+            .unwrap();
 
         let matched = scan.matched().clone().expect("the long line matches");
         assert_eq!(matched.at(), began);
@@ -1099,11 +1135,12 @@ mod tests {
         let end = fixture.log().end();
         let mut visits = 0;
 
-        visit_lines(fixture.path(), OutputCursor::new(0), end, |_| {
-            visits += 1;
-            ControlFlow::Break(())
-        })
-        .unwrap();
+        ProcessLog::at(fixture.path())
+            .visit_lines(OutputCursor::new(0), end, |_| {
+                visits += 1;
+                ControlFlow::Break(())
+            })
+            .unwrap();
 
         assert_eq!(visits, 1);
     }
@@ -1126,10 +1163,18 @@ mod tests {
         let end = log.end();
         let matcher = LineMatcher::of_text("frame", PatternKind::Substring).unwrap();
 
-        let newest = read_log(&path, &LogQuery::builder().lines(lines(3)).build()).unwrap();
-        let since = read_log(&path, &LogQuery::builder().since(Some(start)).build()).unwrap();
-        let scan = first_match(&path, start, end, &matcher).unwrap();
-        let tail = last_lines(&path, start, end, 5, BLOCK_BYTES as u64).unwrap();
+        let newest = ProcessLog::at(&path)
+            .slice(&LogQuery::builder().lines(lines(3)).build())
+            .unwrap();
+        let since = ProcessLog::at(&path)
+            .slice(&LogQuery::builder().since(Some(start)).build())
+            .unwrap();
+        let scan = ProcessLog::at(&path)
+            .first_match(start, end, &matcher)
+            .unwrap();
+        let tail = ProcessLog::at(&path)
+            .last_lines(start, end, 5, BLOCK_BYTES as u64)
+            .unwrap();
 
         assert!(end.bytes_since(start) < 128, "{end}");
         assert_eq!(newest.lines(), &["pre", FULL_SCREEN_LINE]);
@@ -1155,14 +1200,14 @@ mod tests {
             log.write(format!("run {run}\n").as_bytes());
         }
 
-        let all = read_log(
-            &path,
-            &LogQuery::builder()
-                .since(Some(OutputCursor::new(0)))
-                .lines(lines(2 * SHORT_RUNS))
-                .build(),
-        )
-        .unwrap();
+        let all = ProcessLog::at(&path)
+            .slice(
+                &LogQuery::builder()
+                    .since(Some(OutputCursor::new(0)))
+                    .lines(lines(2 * SHORT_RUNS))
+                    .build(),
+            )
+            .unwrap();
 
         let expected: Vec<String> = [FULL_SCREEN_LINE.to_string()]
             .into_iter()
@@ -1183,16 +1228,13 @@ mod tests {
         render_fault::arm();
         let slice = fixture.read(&LogQuery::builder().build());
         render_fault::arm();
-        let scan = first_match(fixture.path(), OutputCursor::new(0), end, &every).unwrap();
+        let scan = ProcessLog::at(fixture.path())
+            .first_match(OutputCursor::new(0), end, &every)
+            .unwrap();
         render_fault::arm();
-        let tail = last_lines(
-            fixture.path(),
-            OutputCursor::new(0),
-            end,
-            5,
-            BLOCK_BYTES as u64,
-        )
-        .unwrap();
+        let tail = ProcessLog::at(fixture.path())
+            .last_lines(OutputCursor::new(0), end, 5, BLOCK_BYTES as u64)
+            .unwrap();
 
         assert_eq!(slice.lines(), &["two", "three"]);
         assert_eq!(slice.unrendered_lines(), 1);

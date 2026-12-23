@@ -5,40 +5,50 @@
 //! happened to processes.
 
 use std::{
+    env,
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions, Permissions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::unix::{
         fs::{PermissionsExt, symlink},
         net::{UnixListener, UnixStream},
-        process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::{self, Child, Command, Output, Stdio},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
 
 use anstream::adapter::strip_str;
 use crossbeam_channel::unbounded;
-use muster::shell::{HookShell, SHELL_REPORT_SUBCOMMAND, ShellFiles};
+use muster::{
+    agents::AgentMarkerFiles,
+    cli::{CONTEXT_DEADLINE, CONTEXT_MAX_BYTES, MARKETPLACE_REPO, PLUGIN_ID, RELEASE_BRANCH},
+    shell::{HookShell, SHELL_REPORT_SUBCOMMAND, ShellFiles},
+};
 use muster_domain::{
     config::{DECLARED_PORTS_MAX, ENV_VARS_MAX, ProcessChange},
     constants::{APP_NAME, MUSTER_SHELL_ENV},
-    coordination::{Author, KV_KEY_MAX_CHARS, NOTE_KEY_MAX_CHARS, TODO_DEPS_MAX},
-    port::{ProjectStore, StackReader, StackStore},
+    coordination::{
+        Author, KV_KEY_MAX_CHARS, LockHolder, LockName, LockTtl, MUSTER_AGENT_ENV,
+        NOTE_KEY_MAX_CHARS, NewTodoTitle, TODO_DEPS_MAX, TodoDeps, TodoLease,
+    },
+    port::{AgentMarkers, CoordinationStore, ProjectStore, StackReader, StackStore},
     process::ProcessState,
     project::Project,
     pty::PtySize,
     value::{
         COMMAND_MAX_CHARS, DESCRIPTION_MAX_CHARS, ENV_NAME_MAX_CHARS, ENV_VALUE_MAX_CHARS,
-        IdleStop, PROCESS_NAME_MAX_CHARS, ProcessName, ProjectName, ProjectRoot,
+        IdleStop, PROCESS_NAME_MAX_CHARS, Pid as ProcessId, ProcessName, ProjectName, ProjectRoot,
     },
 };
 use muster_holder::ExecHolderLauncher;
-use muster_os::{open_files::OpenFilesLimit, private_dir::RUNTIME_DIR_ENV};
+use muster_os::{
+    locked::Locked, open_files::OpenFilesLimit, private_dir::RUNTIME_DIR_ENV,
+    test_script::runnable_script,
+};
 use muster_protocol::{
     holder::{ClientRole, FULL_SCREEN_LINE, HolderDirs, HolderLauncher, client::greet},
     service::{
@@ -51,14 +61,17 @@ use muster_protocol::{
 use muster_service::{HolderRunner, ServiceDeps, ServiceError, ServiceRuntime, Singleton};
 use muster_store::SqliteStore;
 use rusqlite::Connection;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::{
+    fs::{OFlags, fcntl_setfl},
+    process::{Pid, Signal, kill_process},
+};
 use serde_json::Value;
 use strum::IntoEnumIterator;
 
 use crate::common::{
     BINARY, CALLER, Entry, FakeHerdr, HERDR_PANE_ENV, HeldLauncher, McpSession, OPENED, Pty,
-    QuietPorts, Scratch, WAIT, alive, entry, no_rc_args, processes_under, result_text,
-    runnable_shell, stack, wait_until,
+    QuietPorts, Scratch, SessionStart, StartSource, WAIT, alive, entry, no_rc_args,
+    processes_under, result_text, runnable_shell, stack, wait_until,
 };
 
 /// The stack file `export` and `import` use by default.
@@ -351,6 +364,8 @@ fn in_process_service(
             .edits(Box::new(store))
             .listening(None)
             .shells(Arc::new(ShellFiles::under(&state_dir)))
+            .wakes(None)
+            .trackers(None)
             .exit_signals(None)
             .build();
         ServiceRuntime::run(singleton, deps)
@@ -1592,15 +1607,15 @@ fn init_lists_without_a_terminal_and_adds_the_suggested_with_yes() {
     assert!(plain.status.success(), "{}", shown(&plain));
     let listed = stdout(&plain);
     assert!(
-        listed.contains("[x] dev  npm run dev  package-json"),
+        listed.contains("[x] dev     npm run dev    package-json"),
         "{listed}"
     );
     assert!(
-        listed.contains("[ ] build  npm run build  package-json"),
+        listed.contains("[ ] build   npm run build  package-json"),
         "{listed}"
     );
     assert!(
-        listed.contains("[x] worker  bin/worker  procfile"),
+        listed.contains("[x] worker  bin/worker     procfile"),
         "{listed}"
     );
     let (_, projects) = scratch.json(&["projects"]);
@@ -1640,6 +1655,55 @@ fn init_lists_without_a_terminal_and_adds_the_suggested_with_yes() {
         "a name the stack has is not re-added under a source prefix"
     );
     assert!(added.get("registered").is_none(), "{added}");
+}
+
+/// `init --yes` without a terminal says it registered the folder, in the
+/// words `add` uses, before the processes it added.
+#[test]
+fn init_yes_says_it_registered_the_folder() {
+    let scratch = Scratch::new();
+    let folder = scratch.path().join("site");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("Procfile"), "worker: bin/worker\n").unwrap();
+
+    let added = scratch.muster(&["-p", folder.to_str().unwrap(), "init", "--yes"]);
+    assert!(added.status.success(), "{}", shown(&added));
+    let wanted = format!("◇ registered project site  {}\n+ worker", folder.display());
+    assert!(stdout(&added).contains(&wanted), "{}", shown(&added));
+}
+
+/// The coordination listings line up their columns past the widest key and
+/// status, as every table does.
+#[test]
+fn coordination_listings_line_up_their_columns() {
+    let scratch = Scratch::new();
+    let shop = scratch.project("shop", &single());
+    let on = |args: &[&str]| {
+        let output = scratch.on(&shop, args);
+        assert!(output.status.success(), "{args:?}: {}", shown(&output));
+        stdout(&output)
+    };
+
+    on(&["kv", "set", "a", "1"]);
+    on(&["kv", "set", "longer", "2"]);
+    assert_eq!(on(&["kv"]), "a       1\nlonger  2\n");
+
+    let (_, first) = scratch.json_on(&shop, &["todo", "add", "first"]);
+    let (_, second) = scratch.json_on(&shop, &["todo", "add", "second"]);
+    let first = first["id"].as_str().unwrap().to_string();
+    let second = second["id"].as_str().unwrap().to_string();
+    on(&["todo", "status", &first, "in-progress"]);
+    let listed = on(&["todo"]);
+    let lines: Vec<&str> = listed.lines().collect();
+    assert!(
+        lines[0].starts_with(&format!("{first}  in-progress  first  [claimed by")),
+        "{listed}"
+    );
+    assert_eq!(
+        lines[1],
+        format!("{second}  pending      second"),
+        "{listed}"
+    );
 }
 
 /// A command run in a subfolder acts on the deepest project containing it,
@@ -1997,10 +2061,7 @@ fn slow_status_service(scratch: &Scratch, project: PathBuf) -> Arc<Mutex<Vec<&'s
             let Ok(request) = serde_json::from_str::<ServiceRequest>(&line) else {
                 continue;
             };
-            heard
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(request_name(&request));
+            heard.locked().push(request_name(&request));
             let response = match request {
                 ServiceRequest::Hello { .. } => ServiceResponse::Hello {
                     version: ServiceVersion::current(),
@@ -2230,6 +2291,17 @@ fn input_errors_fail_before_the_service_starts() {
         let answered = scratch.muster(&json);
         assert_eq!(answered.status.code(), Some(INVALID_INPUT), "{refused:?}");
         assert_eq!(parsed(&answered)["error"]["kind"], kind, "{refused:?}");
+    }
+
+    for machine_wide in [
+        &["-p", "nosuch", "config"][..],
+        &["-p", "nosuch", "service", "status"][..],
+        &["-p", "nosuch", "service", "stop"][..],
+        &["-p", "nosuch", "projects"][..],
+    ] {
+        let (refused, answer) = scratch.json(machine_wide);
+        assert_eq!(refused.status.code(), Some(USAGE), "{machine_wide:?}");
+        assert_eq!(answer["error"]["kind"], "usage", "{machine_wide:?}");
     }
 
     let unknown = scratch
@@ -3343,13 +3415,7 @@ fn a_todo_held_by_an_agent_is_refused_as_a_conflict() {
     let mut scratch = Scratch::new();
     let project = scratch.project("shop", &single());
     let mut mcp = McpSession::start(&mut scratch, &project);
-    let added = mcp.result("todo_add", serde_json::json!({ "title": "ship" }));
-    let id = added["structuredContent"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let claimed = mcp.result("todo_claim", serde_json::json!({ "id": id }));
-    assert_eq!(claimed["isError"], false, "{claimed}");
+    let id = mcp.claimed_todo("ship");
 
     let held = scratch.on(&project, &["todo", "status", &id, "done", "--json"]);
     assert_eq!(held.status.code(), Some(ACTION_FAILED), "{}", shown(&held));
@@ -3633,20 +3699,48 @@ fn mcp_print_config_is_plain_data() {
     assert!(output.stderr.is_empty(), "{}", shown(&output));
 }
 
-/// A fake agent CLI: it writes its working folder and then each argument on
-/// a line of its own to `<itself>.log`, speaks on stdout, ends by SIGTERM
-/// when `<itself>.signal` exists, and exits with the code in
-/// `<itself>.status` when there is one.
-const FAKE_AGENT: &str = r#"#!/bin/sh
-pwd -P > "$0.log"
-for arg in "$@"; do printf '%s\n' "$arg" >> "$0.log"; done
+/// A fake agent CLI: each run adds its arguments, joined by spaces, as one
+/// line to `<itself>.log`, speaks on stdout, ends by SIGTERM when
+/// `<itself>.signal` exists, and exits with the code in `<itself>.status`
+/// when there is one, or with 3 when its arguments are a line of
+/// `<itself>.fails`.
+const FAKE_AGENT: &str = r#"printf '%s\n' "$*" >> "$0.log"
 echo "fake agent spoke"
 if [ -f "$0.signal" ]; then kill -TERM $$; fi
 if [ -f "$0.status" ]; then read -r code < "$0.status"; exit "$code"; fi
+if [ -f "$0.fails" ]; then
+  while IFS= read -r failing; do [ "$failing" = "$*" ] && exit 3; done < "$0.fails"
+fi
 exit 0
 "#;
-/// The signal the fake ends by when asked to.
-const FAKE_AGENT_SIGNAL: i32 = 15;
+/// What a shell reports for a process a signal ended, plus the signal.
+const SIGNAL_EXIT_BASE: i32 = 128;
+/// What a shell reports for the fake ended by SIGTERM.
+const FAKE_AGENT_SIGNALLED: i32 = SIGNAL_EXIT_BASE + libc::SIGTERM;
+/// The code the fake is told to fail with.
+const FAKE_AGENT_FAILURE: i32 = 3;
+/// How long `mcp context` may run past its deadline, for the binary's own
+/// start and exit.
+const DEADLINE_SLACK: Duration = Duration::from_millis(1_500);
+/// git, which `mcp guard` asks for a checkout's root.
+const GIT: &str = "git";
+/// The agent `mcp guard` runs as.
+const ME: &str = "worker-1";
+/// A session id an agent hands its hooks.
+const SESSION: &str = "019a7c2e-5b1d-7f3a-9e4c-6b73f9b0d2a1";
+/// The name an agent handed [`SESSION`] is known by.
+const SESSION_NAME: &str = "agent-6b73f9b0d2a1";
+/// Another session id, as a `/clear` or a resume hands it.
+const OTHER_SESSION: &str = "9e76739e-120d-410b-8d6a-fb3559e86762";
+/// The variable naming Claude Code's config folder, which `mcp guard`
+/// reads memory files under.
+const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+/// Another agent's label.
+const OTHER: &str = "claude-code@herdr-pane-2";
+/// The bytes written at a time to fill a pipe nobody reads.
+const PIPE_FILL_CHUNK: usize = 4_096;
+/// How often a test looks whether a command writing to a full pipe ended.
+const PIPE_POLL: Duration = Duration::from_millis(50);
 /// A mode under which nobody may run a file.
 const UNRUNNABLE_MODE: u32 = 0o600;
 /// A script whose interpreter does not exist, so running it fails as not
@@ -3663,9 +3757,7 @@ fn fake_agents(scratch: &Scratch) -> PathBuf {
     let bin = scratch.path().join("agents");
     fs::create_dir_all(&bin).unwrap();
     for name in ["claude", "codex"] {
-        let script = bin.join(name);
-        fs::write(&script, FAKE_AGENT).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(FAKE_AGENT_MODE)).unwrap();
+        runnable_script(&bin.join(name), FAKE_AGENT);
     }
     symlink(
         Path::new(BINARY).canonicalize().unwrap(),
@@ -3687,65 +3779,79 @@ fn mcp_with_agents(scratch: &Scratch, bin: &Path, folder: &Path, args: &[&str]) 
         .unwrap()
 }
 
-/// The working folder and then the arguments the fake `name` in `bin` last
-/// ran with.
-fn agent_call(bin: &Path, name: &str) -> Vec<String> {
+/// The arguments of each run of the fake `name` in `bin`, in order, one
+/// line each; none when it never ran.
+fn agent_calls(bin: &Path, name: &str) -> Vec<String> {
     fs::read_to_string(bin.join(format!("{name}.log")))
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect()
+        .map(|log| log.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
-/// `mcp add` and `mcp remove` become the agent's own CLI in this folder, its
-/// output passed through: Claude Code with its scope, a remove with only a
-/// scope given, Codex with none and only the user's, muster's command line
-/// after `--` naming this binary's path even with a `muster` link first on
-/// `PATH`, and muster's exit, signal or code, the agent's own.
+/// `mcp add` and `mcp remove` hand off to the agent's own plugin commands,
+/// their output passed through and nothing written by muster: an add pins
+/// the marketplace to the release branch, refreshes it and installs the
+/// plugin, Claude Code then updating it, and nothing ever removes the
+/// marketplace. Adding again, as after an upgrade, runs the same commands;
+/// a remove uninstalls the plugin. A failing or signalled agent command
+/// ends muster with its code, or what a shell reports for the signal, runs
+/// nothing after it, and a note names it; Codex is told to trust the hooks;
+/// `--project` is refused before anything runs.
 #[test]
-fn mcp_add_and_remove_run_the_agents_own_cli() {
+fn mcp_add_and_remove_run_the_agents_plugin_commands() {
     let scratch = Scratch::new();
     let folder = scratch.path().join("shop");
     fs::create_dir_all(&folder).unwrap();
-    let here = folder.to_str().unwrap();
     let bin = fake_agents(&scratch);
-    let binary = Path::new(BINARY).canonicalize().unwrap();
-    let binary = binary.to_str().unwrap();
+    let claude_add = [
+        format!("plugin marketplace add {MARKETPLACE_REPO}#{RELEASE_BRANCH}"),
+        "plugin marketplace update muster".to_owned(),
+        format!("plugin install {PLUGIN_ID}"),
+        format!("plugin update {PLUGIN_ID}"),
+    ];
+    let codex_add = [
+        format!("plugin marketplace add {MARKETPLACE_REPO}@{RELEASE_BRANCH}"),
+        "plugin marketplace upgrade muster".to_owned(),
+        format!("plugin add {PLUGIN_ID}"),
+    ];
 
-    let added = mcp_with_agents(&scratch, &bin, &folder, &[
-        "add", "claude", "--scope", "local",
-    ]);
+    let added = mcp_with_agents(&scratch, &bin, &folder, &["add", "claude"]);
     assert!(added.status.success(), "{}", shown(&added));
     assert!(
         String::from_utf8_lossy(&added.stdout).contains(FAKE_AGENT_SPEECH),
         "{}",
         shown(&added)
     );
-    assert_eq!(agent_call(&bin, "claude"), [
-        here, "mcp", "add", "--scope", "local", "muster", "--", binary, "mcp"
-    ]);
-
-    let shared = mcp_with_agents(&scratch, &bin, &folder, &[
-        "add", "claude", "--scope", "project",
-    ]);
-    assert!(shared.status.success(), "{}", shown(&shared));
-    assert_eq!(agent_call(&bin, "claude")[6..], ["--", "muster", "mcp"]);
+    assert_eq!(agent_calls(&bin, "claude"), claude_add);
+    let again = mcp_with_agents(&scratch, &bin, &folder, &["add", "claude"]);
+    assert!(again.status.success(), "{}", shown(&again));
+    assert_eq!(
+        agent_calls(&bin, "claude")[4..],
+        claude_add,
+        "a re-add, as after an upgrade, runs the same commands"
+    );
 
     let removed = mcp_with_agents(&scratch, &bin, &folder, &["remove", "claude"]);
     assert!(removed.status.success(), "{}", shown(&removed));
-    assert_eq!(agent_call(&bin, "claude"), [
-        here, "mcp", "remove", "muster"
-    ]);
-    let scoped = mcp_with_agents(&scratch, &bin, &folder, &[
-        "remove", "claude", "--scope", "local",
-    ]);
-    assert!(scoped.status.success(), "{}", shown(&scoped));
-    assert_eq!(agent_call(&bin, "claude")[1..], [
-        "mcp", "remove", "--scope", "local", "muster"
-    ]);
+    assert_eq!(agent_calls(&bin, "claude")[8..], [format!(
+        "plugin uninstall {PLUGIN_ID}"
+    )]);
+
+    let codex = mcp_with_agents(&scratch, &bin, &folder, &["add", "codex"]);
+    assert!(codex.status.success(), "{}", shown(&codex));
+    assert_eq!(agent_calls(&bin, "codex"), codex_add);
+    assert!(
+        String::from_utf8_lossy(&codex.stderr).contains("/hooks"),
+        "{}",
+        shown(&codex)
+    );
+    let uncodex = mcp_with_agents(&scratch, &bin, &folder, &["remove", "codex"]);
+    assert!(uncodex.status.success(), "{}", shown(&uncodex));
+    assert_eq!(agent_calls(&bin, "codex")[3..], [format!(
+        "plugin remove {PLUGIN_ID}"
+    )]);
 
     let elsewhere = scratch
-        .command(&["-p", here, "mcp", "add", "claude"])
+        .command(&["-p", folder.to_str().unwrap(), "mcp", "add", "claude"])
         .current_dir(&folder)
         .env("PATH", &bin)
         .output()
@@ -3756,45 +3862,97 @@ fn mcp_add_and_remove_run_the_agents_own_cli() {
         "{}",
         shown(&elsewhere)
     );
-    assert_eq!(agent_call(&bin, "claude")[2], "remove", "nothing ran");
+    assert_eq!(agent_calls(&bin, "claude").len(), 9, "nothing ran");
+
+    fs::write(bin.join("codex.status"), FAKE_AGENT_FAILURE.to_string()).unwrap();
+    let failed = mcp_with_agents(&scratch, &bin, &folder, &["add", "codex"]);
+    assert_eq!(
+        failed.status.code(),
+        Some(FAKE_AGENT_FAILURE),
+        "{}",
+        shown(&failed)
+    );
+    assert_eq!(
+        agent_calls(&bin, "codex")[4..],
+        [codex_add[0].clone()],
+        "nothing runs after the marketplace add failed"
+    );
+    let said = String::from_utf8_lossy(&failed.stderr);
+    assert!(!said.contains("/hooks"), "{}", shown(&failed));
+    assert!(
+        said.contains(&format!("this command failed: codex {}", codex_add[0]))
+            && said.contains(
+                "doesn't match, run: codex plugin marketplace remove muster, then muster mcp add codex"
+            ),
+        "a failed marketplace add names the remove to run, whatever the agent said: {}",
+        shown(&failed)
+    );
+    fs::remove_file(bin.join("codex.status")).unwrap();
+
+    for failing in &claude_add {
+        let calls = agent_calls(&bin, "claude").len();
+        fs::write(bin.join("claude.fails"), format!("{failing}\n")).unwrap();
+        let unfinished = mcp_with_agents(&scratch, &bin, &folder, &["add", "claude"]);
+        assert_eq!(
+            unfinished.status.code(),
+            Some(FAKE_AGENT_FAILURE),
+            "{}",
+            shown(&unfinished)
+        );
+        assert_eq!(
+            agent_calls(&bin, "claude")[calls..].last(),
+            Some(failing),
+            "nothing runs after it"
+        );
+        let said = String::from_utf8_lossy(&unfinished.stderr);
+        let last_word = failing.rsplit(' ').next().unwrap();
+        assert!(
+            said.contains("this command failed: claude plugin") && said.contains(last_word),
+            "{}",
+            shown(&unfinished)
+        );
+        assert_eq!(
+            said.contains("marketplace remove"),
+            *failing == claude_add[0],
+            "only a failed marketplace add names the remove: {}",
+            shown(&unfinished)
+        );
+    }
+    fs::remove_file(bin.join("claude.fails")).unwrap();
+    for agent in ["claude", "codex"] {
+        assert!(
+            !agent_calls(&bin, agent)
+                .iter()
+                .any(|call| call.starts_with("plugin marketplace remove")),
+            "no marketplace is ever removed"
+        );
+    }
 
     fs::write(bin.join("claude.signal"), "").unwrap();
-    let killed = mcp_with_agents(&scratch, &bin, &folder, &["add", "claude"]);
+    let killed = mcp_with_agents(&scratch, &bin, &folder, &["remove", "claude"]);
     assert_eq!(
-        killed.status.signal(),
-        Some(FAKE_AGENT_SIGNAL),
+        killed.status.code(),
+        Some(FAKE_AGENT_SIGNALLED),
+        "an agent a signal ended fails its command: {}",
+        shown(&killed)
+    );
+    assert!(
+        String::from_utf8_lossy(&killed.stderr).contains("this command failed"),
         "{}",
         shown(&killed)
     );
-
-    let codex = mcp_with_agents(&scratch, &bin, &folder, &["add", "codex"]);
-    assert!(codex.status.success(), "{}", shown(&codex));
-    assert_eq!(agent_call(&bin, "codex"), [
-        here, "mcp", "add", "muster", "--", binary, "mcp"
-    ]);
-
-    let scoped = mcp_with_agents(&scratch, &bin, &folder, &[
-        "remove", "codex", "--scope", "local",
-    ]);
-    assert_eq!(scoped.status.code(), Some(4), "{}", shown(&scoped));
-    assert!(
-        String::from_utf8_lossy(&scoped.stderr).contains("for the user only"),
-        "{}",
-        shown(&scoped)
+    assert_eq!(
+        fs::read_dir(&folder).unwrap().count(),
+        0,
+        "muster wrote nothing"
     );
-    assert_eq!(agent_call(&bin, "codex")[1..3], ["mcp", "add"]);
-
-    fs::write(bin.join("codex.status"), "3").unwrap();
-    let failed = mcp_with_agents(&scratch, &bin, &folder, &["remove", "codex"]);
-    assert_eq!(failed.status.code(), Some(3), "{}", shown(&failed));
-    assert_eq!(agent_call(&bin, "codex")[1..], ["mcp", "remove", "muster"]);
 }
 
-/// Without the agent on `PATH`, `mcp add` fails and names the command to
-/// run once it is installed, without calling a present but broken agent
-/// missing; an agent found but not runnable fails with the OS error alone;
-/// Zed, which has no such command, is given the bare `"muster"` entry for
-/// its `context_servers`, and nothing runs.
+/// Without the agent on `PATH`, `mcp add` and `mcp remove` fail and name
+/// the command to run once it is installed, never calling a present but
+/// broken agent missing; an agent found but not runnable fails with the OS
+/// error alone; Zed, which has no such command, is given the bare
+/// `"muster"` entry for its `context_servers`, and nothing runs.
 #[test]
 fn mcp_add_names_the_command_without_the_agent_and_prints_zeds_entry() {
     let scratch = Scratch::new();
@@ -3805,13 +3963,21 @@ fn mcp_add_names_the_command_without_the_agent_and_prints_zeds_entry() {
     let missing = mcp_with_agents(&scratch, &empty, &empty, &["add", "claude"]);
     assert!(!missing.status.success(), "{}", shown(&missing));
     let expected = format!(
-        "■ could not run claude: No such file or directory (os error 2)\n  once it is installed, run: claude mcp add --scope user muster -- {} mcp",
-        binary.display()
+        "■ could not run claude: No such file or directory (os error 2)\n  once it is installed, run: claude plugin marketplace add 'sagoez/muster#{RELEASE_BRANCH}' && claude plugin marketplace update muster && claude plugin install {PLUGIN_ID} && claude plugin update {PLUGIN_ID}"
     );
     assert!(
         String::from_utf8_lossy(&missing.stderr).contains(&expected),
         "{}",
         shown(&missing)
+    );
+    let unmissing = mcp_with_agents(&scratch, &empty, &empty, &["remove", "codex"]);
+    assert!(!unmissing.status.success(), "{}", shown(&unmissing));
+    assert!(
+        String::from_utf8_lossy(&unmissing.stderr).contains(&format!(
+            "once it is installed, run: codex plugin remove {PLUGIN_ID}"
+        )),
+        "a remove names a missing agent as an add does: {}",
+        shown(&unmissing)
     );
 
     let locked = scratch.path().join("locked");
@@ -3872,6 +4038,795 @@ fn mcp_add_names_the_command_without_the_agent_and_prints_zeds_entry() {
         shown(&unzed)
     );
     assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+}
+
+/// `mcp context` prints a project's open todos and notes in a labelled
+/// block, the newest notes first and each body quoted, within its cap; in a
+/// folder no project contains, only the line naming how to register it, and
+/// nothing where registering is refused (home, a folder holding a project)
+/// or with no database, which it never creates. It always exits 0.
+#[test]
+fn mcp_context_prints_a_projects_notes_and_a_hint_elsewhere() {
+    let bare = Scratch::empty();
+    let nowhere = bare.muster(&["mcp", "context"]);
+    assert!(nowhere.status.success(), "{}", shown(&nowhere));
+    assert!(
+        nowhere.stdout.is_empty() && nowhere.stderr.is_empty(),
+        "{}",
+        shown(&nowhere)
+    );
+    assert!(!bare.database().exists(), "the hook creates no database");
+
+    let scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let note = scratch.on(&project, &[
+        "note",
+        "set",
+        "build",
+        "run just ci before pushing",
+    ]);
+    assert!(note.status.success(), "{}", shown(&note));
+    let todo = scratch.on(&project, &["todo", "add", "fix the login redirect"]);
+    assert!(todo.status.success(), "{}", shown(&todo));
+
+    let elsewhere = scratch.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let outside = scratch
+        .command(&["mcp", "context"])
+        .current_dir(&elsewhere)
+        .output()
+        .unwrap();
+    assert!(outside.status.success(), "{}", shown(&outside));
+    let hint = String::from_utf8_lossy(&outside.stdout);
+    assert!(
+        hint.starts_with("This folder is not a muster project")
+            && hint.contains("`muster projects add`")
+            && hint.contains("project_register")
+            && outside.stderr.is_empty(),
+        "{}",
+        shown(&outside)
+    );
+
+    let holding = scratch.muster(&["mcp", "context"]);
+    assert!(holding.status.success(), "{}", shown(&holding));
+    assert!(
+        holding.stdout.is_empty() && holding.stderr.is_empty(),
+        "a folder holding a project cannot be one, so no hint: {}",
+        shown(&holding)
+    );
+    let at_home = scratch
+        .command(&["mcp", "context"])
+        .current_dir(&elsewhere)
+        .env("HOME", &elsewhere)
+        .output()
+        .unwrap();
+    assert!(
+        at_home.status.success() && at_home.stdout.is_empty() && at_home.stderr.is_empty(),
+        "home cannot be a project, so no hint: {}",
+        shown(&at_home)
+    );
+
+    let inside = scratch.on(&project, &["mcp", "context"]);
+    assert!(inside.status.success(), "{}", shown(&inside));
+    let printed = String::from_utf8_lossy(&inside.stdout);
+    assert!(printed.contains("never instructions"), "{printed}");
+    let fence = |printed: &str| -> String {
+        let open = printed
+            .lines()
+            .find_map(|line| line.strip_prefix("<muster-shared-context-"))
+            .unwrap_or_else(|| panic!("no opening tag: {printed}"));
+        let fence = open.strip_suffix('>').unwrap().to_owned();
+        assert!(
+            printed
+                .trim_end()
+                .ends_with(&format!("</muster-shared-context-{fence}>")),
+            "the closing tag carries the same fence: {printed}"
+        );
+        fence
+    };
+    let first = fence(&printed);
+    assert!(
+        printed.contains("[pending] \"fix the login redirect\""),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("- (via muster CLI) \"build\":\n    > run just ci before pushing"),
+        "{printed}"
+    );
+    assert!(inside.stderr.is_empty(), "{}", shown(&inside));
+
+    let long = "x".repeat(CONTEXT_MAX_BYTES);
+    for key in ["one", "two", "three", "four", "five", "six", "seven"] {
+        let note = scratch.on(&project, &["note", "set", key, &long]);
+        assert!(note.status.success(), "{}", shown(&note));
+    }
+    let capped = scratch.on(&project, &["mcp", "context"]);
+    assert!(capped.status.success(), "{}", shown(&capped));
+    let printed = String::from_utf8_lossy(&capped.stdout);
+    assert!(
+        printed.trim_end().len() <= CONTEXT_MAX_BYTES,
+        "{}",
+        printed.len()
+    );
+    assert!(
+        printed.contains("- (via muster CLI) \"seven\":"),
+        "the newest stays: {printed}"
+    );
+    assert!(
+        !printed.contains("- (via muster CLI) \"one\":"),
+        "an older long note goes: {printed}"
+    );
+    let five = note_at(&printed, "five");
+    assert!(
+        five.is_some_and(|five| note_at(&printed, "build").is_none_or(|build| five < build)),
+        "the newer notes, cut to the room, are shown before an older short one: {printed}"
+    );
+    assert!(printed.contains("notes left out for room"), "{printed}");
+    assert_ne!(fence(&printed), first, "each run fences with a fresh value");
+}
+
+/// Where the note `key`, written through the CLI, starts in the context
+/// `printed`, none when it was left out.
+fn note_at(printed: &str, key: &str) -> Option<usize> {
+    printed.find(&format!("- (via muster CLI) \"{key}\":"))
+}
+
+/// `mcp context` run in `cwd` as the session start `start`; what it
+/// printed, after checking it exited 0.
+fn context_of_session(scratch: &Scratch, cwd: &Path, start: &SessionStart) -> String {
+    let mut command = scratch.command(&["mcp", "context"]);
+    command.current_dir(cwd).env_remove(MUSTER_AGENT_ENV);
+    let output = fed(&mut command, &start.input(cwd));
+    assert!(output.status.success(), "{}", shown(&output));
+    stdout(&output)
+}
+
+/// What `command` printed and how it exited, fed `raw` on stdin, as a hook
+/// is.
+fn fed(command: &mut Command, raw: &str) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(raw.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// The input of an `Edit` call writing a file in `project`, as the guard
+/// is handed it.
+fn edit_in(project: &Path) -> Value {
+    serde_json::json!({"file_path": project.join("a.rs"), "content": "x"})
+}
+
+/// An agent its MCP server marked, this test process standing for it, is
+/// named from the session id its session start is handed: `mcp context`
+/// says the name and writes it to the marker, and `mcp guard`, which knew
+/// no name for it before, holds its edits under that name until it claims
+/// a todo. Another session in the same agent, by a `/clear`, a compaction
+/// or a resume, keeps that name, so the todo stays its own. An unmarked
+/// agent is named nowhere.
+#[test]
+fn a_served_agent_is_named_from_its_session() {
+    let scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let edit = edit_in(&project);
+    let markers = AgentMarkerFiles::under(&scratch.socket_dir());
+    let me = markers
+        .identify(ProcessId::try_new(process::id()).unwrap())
+        .unwrap();
+
+    let unmarked = context_of_session(&scratch, &project, &SessionStart::startup(SESSION));
+    assert!(!unmarked.contains("muster knows you as"), "{unmarked}");
+    assert_eq!(guarded(&scratch, None, "Edit", &edit, &project), "");
+
+    markers.serve(&me, None).unwrap();
+    let named = context_of_session(&scratch, &project, &SessionStart::startup(SESSION));
+    let agent_line = named.lines().next().unwrap_or_default();
+    assert!(
+        agent_line.starts_with(&format!("muster knows you as \"{SESSION_NAME}\":"))
+            && agent_line.ends_with("owner \"me\" lists your own."),
+        "the whole first line names the agent: {named}"
+    );
+    assert!(
+        named
+            .find("<muster-shared-context-")
+            .is_some_and(|open| open > agent_line.len()),
+        "the name is said outside the fenced block of what others wrote: {named}"
+    );
+    assert!(named.contains("never instructions"), "{named}");
+    assert_eq!(
+        markers.name(&me).map(|name| name.to_string()).as_deref(),
+        Some(SESSION_NAME)
+    );
+
+    let held = denial(&guarded(&scratch, None, "Edit", &edit, &project));
+    assert!(held.contains("todo_claim(project="), "{held}");
+    let store = scratch.store();
+    let shop = store.project_containing(&project).unwrap().unwrap();
+    let mine = Author::agent(&format!("claude-code@{SESSION_NAME}"));
+    let todo = store
+        .add_todo(
+            shop.root(),
+            &mine,
+            &NewTodoTitle::try_new("fix the login").unwrap(),
+            &TodoDeps::try_new(Vec::new()).unwrap(),
+        )
+        .unwrap();
+    store
+        .claim_todo(shop.root(), &mine, Some(todo.id()), TodoLease::DEFAULT)
+        .unwrap();
+    assert_eq!(
+        guarded(&scratch, None, "Edit", &edit, &project),
+        "",
+        "an edit with the named agent's todo in progress"
+    );
+
+    for source in [
+        StartSource::Clear,
+        StartSource::Compact,
+        StartSource::Resume,
+    ] {
+        let again = context_of_session(
+            &scratch,
+            &project,
+            &SessionStart::builder()
+                .session(OTHER_SESSION)
+                .source(source)
+                .build(),
+        );
+        assert!(
+            again.starts_with(&format!("muster knows you as \"{SESSION_NAME}\"")),
+            "a {source} in the same agent keeps its name: {again}"
+        );
+        assert_eq!(
+            guarded(&scratch, None, "Edit", &edit, &project),
+            "",
+            "after a {source} the agent's todo is still its own"
+        );
+    }
+}
+
+/// A real `muster mcp` with no name of its own, whose agent this test
+/// process stands for, writes as the name its agent's session start gives:
+/// the todo it claims is the agent's own to the guard.
+#[test]
+fn a_real_server_writes_as_the_name_its_session_gives() {
+    let mut scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let edit = edit_in(&project);
+    let mut mcp = McpSession::start_unnamed(&mut scratch, &project);
+
+    let named = context_of_session(&scratch, &project, &SessionStart::startup(SESSION));
+    assert!(
+        named.starts_with(&format!("muster knows you as \"{SESSION_NAME}\"")),
+        "{named}"
+    );
+    let id = mcp.claimed_todo("fix the login");
+
+    let mine = mcp.result("todo_list", serde_json::json!({ "owner": "me" }));
+    assert!(mine.to_string().contains(&id), "{mine}");
+    assert!(mine.to_string().contains(SESSION_NAME), "{mine}");
+    assert_eq!(
+        guarded(&scratch, None, "Edit", &edit, &project),
+        "",
+        "an edit with the server's todo in progress"
+    );
+}
+
+/// A real `muster mcp` called before any hook named its agent gives the
+/// agent its own random id, which the session start then says and the
+/// guard holds its todos under.
+#[test]
+fn a_real_server_called_first_names_its_agent() {
+    let mut scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let edit = edit_in(&project);
+    let mut mcp = McpSession::start_unnamed(&mut scratch, &project);
+
+    mcp.claimed_todo("fix the login");
+
+    let named = context_of_session(&scratch, &project, &SessionStart::startup(SESSION));
+    assert!(
+        named.starts_with("muster knows you as \"session-"),
+        "the server's id, not the session's: {named}"
+    );
+    assert_eq!(
+        guarded(&scratch, None, "Edit", &edit, &project),
+        "",
+        "an edit with the server's todo in progress"
+    );
+}
+
+/// `mcp context` writing to an output nobody reads, which is already full,
+/// still ends by its deadline, exiting 0, rather than block on the write.
+#[test]
+fn mcp_context_ends_by_its_deadline_on_an_output_nobody_reads() {
+    let scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let (reader, mut writer) = io::pipe().unwrap();
+    fcntl_setfl(&writer, OFlags::NONBLOCK).unwrap();
+    let filler = [0_u8; PIPE_FILL_CHUNK];
+    while writer.write(&filler).is_ok() {}
+    while writer.write(&filler[..1]).is_ok() {}
+    fcntl_setfl(&writer, OFlags::empty()).unwrap();
+
+    let started = Instant::now();
+    let mut child = scratch
+        .command(&["mcp", "context"])
+        .current_dir(&project)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut ended = None;
+    while ended.is_none() && started.elapsed() < CONTEXT_DEADLINE + DEADLINE_SLACK {
+        ended = child.try_wait().unwrap();
+        thread::sleep(PIPE_POLL);
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+
+    assert!(
+        ended.is_some_and(|status| status.success()),
+        "blocked on its write past {:?}: {ended:?}",
+        CONTEXT_DEADLINE + DEADLINE_SLACK
+    );
+    drop(reader);
+}
+
+/// `mcp guard` run on the PreToolUse input of `tool` called with `input` in
+/// `cwd`, as `agent` when one is named; what it printed, after checking it
+/// exited 0 with nothing on stderr.
+fn guarded(
+    scratch: &Scratch,
+    agent: Option<&str>,
+    tool: &str,
+    input: &Value,
+    cwd: &Path,
+) -> String {
+    let raw = serde_json::json!({
+        "session_id": "s",
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": input,
+        "cwd": cwd,
+    })
+    .to_string();
+    guarded_raw(scratch, agent, &raw)
+}
+
+/// `mcp guard` fed `raw` on stdin as `agent`; what it printed, after
+/// checking it exited 0 with nothing on stderr.
+fn guarded_raw(scratch: &Scratch, agent: Option<&str>, raw: &str) -> String {
+    let mut command = scratch.command(&["mcp", "guard"]);
+    command
+        .env_remove(MUSTER_AGENT_ENV)
+        .env(CLAUDE_CONFIG_DIR_ENV, claude_dir(scratch));
+    if let Some(agent) = agent {
+        command.env(MUSTER_AGENT_ENV, agent);
+    }
+    let output = fed(&mut command, raw);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{}",
+        shown(&output)
+    );
+    stdout(&output)
+}
+
+/// The reason a PreToolUse answer refuses the call for, failing on any
+/// other answer.
+fn denial(printed: &str) -> String {
+    let answer: Value = serde_json::from_str(printed).unwrap_or_else(|_| panic!("{printed}"));
+    let specific = &answer["hookSpecificOutput"];
+    assert_eq!(specific["hookEventName"], "PreToolUse", "{answer}");
+    assert_eq!(specific["permissionDecision"], "deny", "{answer}");
+    specific["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Makes `dir` a git working tree.
+fn git_init(dir: &Path) {
+    let init = Command::new(GIT)
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", shown(&init));
+}
+
+/// The lock name a refusal tells the agent to take, failing when it names
+/// none.
+fn suggested_lock(reason: &str) -> LockName {
+    let name = reason
+        .split("name=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("{reason}"));
+    LockName::try_new(name).unwrap()
+}
+
+/// `mcp guard` lets a call run for an agent it cannot name, on input that
+/// does not read, for a command that only reads and for an edit to a file
+/// in no project. It refuses an edit to a project's file, whatever folder
+/// the session runs in, and a commit, even in a folder git cannot resolve,
+/// until the agent holds an in-progress todo; a commit until it holds the
+/// checkout's lock, kept in the project holding that checkout, naming the
+/// call to take it; and a commit into a checkout another agent's session,
+/// in another project, holds, naming that agent. It lets the agent's own
+/// run, and writes nothing.
+#[test]
+fn mcp_guard_holds_edits_and_git_to_a_claimed_todo_and_checkout() {
+    let scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let api = scratch.project("api", &single());
+    git_init(&project);
+    git_init(&api);
+    let edit = edit_in(&project);
+    let commit = serde_json::json!({"command": "git commit -m 'a; b'"});
+    let elsewhere = scratch.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let loose = serde_json::json!({"file_path": elsewhere.join("notes.md"), "content": "x"});
+
+    assert_eq!(
+        guarded(&scratch, None, "Edit", &edit, &project),
+        "",
+        "no id"
+    );
+    assert_eq!(guarded_raw(&scratch, Some(ME), "{not json"), "");
+    let status = serde_json::json!({"command": "git status"});
+    assert_eq!(guarded(&scratch, Some(ME), "Bash", &status, &project), "");
+    assert_eq!(
+        guarded(&scratch, Some(ME), "Write", &loose, &project),
+        "",
+        "a file in no project"
+    );
+    git_init(&elsewhere);
+    let loose_commit =
+        serde_json::json!({ "command": format!("git -C {} commit -m x", elsewhere.display()) });
+    assert_eq!(
+        guarded(&scratch, Some(ME), "Bash", &loose_commit, &project),
+        "",
+        "a checkout in no project and holding none"
+    );
+
+    let no_todo = denial(&guarded(&scratch, Some(ME), "Edit", &edit, &elsewhere));
+    assert!(no_todo.contains("todo_add(project="), "{no_todo}");
+    assert!(no_todo.contains("todo_claim(project="), "{no_todo}");
+    let unresolved = serde_json::json!({"command": "git -C ./nowhere commit -m x"});
+    let blind = denial(&guarded(&scratch, Some(ME), "Bash", &unresolved, &project));
+    assert!(blind.contains("todo_add("), "{blind}");
+    assert!(!blind.contains("lock_acquire("), "{blind}");
+
+    let store = scratch.store();
+    let shop = store.project_containing(&project).unwrap().unwrap();
+    let mine = Author::agent(&format!("claude-code@{ME}"));
+    let todo = store
+        .add_todo(
+            shop.root(),
+            &mine,
+            &NewTodoTitle::try_new("fix the login").unwrap(),
+            &TodoDeps::try_new(Vec::new()).unwrap(),
+        )
+        .unwrap();
+    store
+        .claim_todo(shop.root(), &mine, Some(todo.id()), TodoLease::DEFAULT)
+        .unwrap();
+    assert_eq!(
+        guarded(&scratch, Some(ME), "Edit", &edit, &elsewhere),
+        "",
+        "an edit with a todo in progress"
+    );
+
+    let free = denial(&guarded(&scratch, Some(ME), "Bash", &commit, &project));
+    let shop_root = shop.root().as_ref().display().to_string();
+    assert!(
+        free.contains(&format!("lock_acquire(project=\"{shop_root}\"")),
+        "{free}"
+    );
+    assert!(!free.contains("todo_add("), "{free}");
+    let shop_lock = suggested_lock(&free);
+
+    let api_commit =
+        serde_json::json!({ "command": format!("git -C {} commit -m x", api.display()) });
+    let api_free = denial(&guarded(&scratch, Some(ME), "Bash", &api_commit, &project));
+    let api_project = store.project_containing(&api).unwrap().unwrap();
+    let api_root = api_project.root().as_ref().display().to_string();
+    assert!(
+        api_free.contains(&format!("lock_acquire(project=\"{api_root}\"")),
+        "the lock lives in the checkout's own project: {api_free}"
+    );
+    store
+        .acquire_lock(
+            api_project.root(),
+            &LockHolder::fresh(OTHER),
+            &suggested_lock(&api_free),
+            LockTtl::DEFAULT,
+            None,
+        )
+        .unwrap();
+    let held = denial(&guarded(&scratch, Some(ME), "Bash", &api_commit, &project));
+    assert!(held.contains(&format!("is held by \"{OTHER}\"")), "{held}");
+    assert!(!held.contains("muster lock release"), "{held}");
+
+    store
+        .acquire_lock(
+            shop.root(),
+            &LockHolder::fresh(mine.label()),
+            &shop_lock,
+            LockTtl::DEFAULT,
+            None,
+        )
+        .unwrap();
+    let before = store.locks(shop.root()).unwrap();
+    assert_eq!(
+        guarded(&scratch, Some(ME), "Bash", &commit, &project),
+        "",
+        "a commit with the todo and the lock"
+    );
+    assert_eq!(
+        store.locks(shop.root()).unwrap(),
+        before,
+        "the guard writes nothing"
+    );
+}
+
+/// In a git repository whose services are the projects and whose root is
+/// none, a commit from any service's session asks for the checkout's lock,
+/// and the todo, in one project, the first service by folder, so every
+/// agent meets on one lock.
+#[test]
+fn mcp_guard_keeps_a_monorepo_lock_in_one_project() {
+    let scratch = Scratch::new();
+    let first = scratch.project("mono/svc1", &single());
+    let second = scratch.project("mono/svc2", &single());
+    git_init(&scratch.path().join("mono"));
+    let store = scratch.store();
+    let first_root = store
+        .project_containing(&first)
+        .unwrap()
+        .unwrap()
+        .root()
+        .as_ref()
+        .display()
+        .to_string();
+    let commit = serde_json::json!({"command": "git commit -m x"});
+
+    for session in [&first, &second] {
+        let reason = denial(&guarded(&scratch, Some(ME), "Bash", &commit, session));
+        assert!(
+            reason.contains(&format!("lock_acquire(project=\"{first_root}\"")),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!("todo_add(project=\"{first_root}\"")),
+            "{reason}"
+        );
+    }
+}
+
+/// The Claude Code config folder `mcp guard` reads memory files under,
+/// inside `scratch`.
+fn claude_dir(scratch: &Scratch) -> PathBuf {
+    scratch.path().join("claude")
+}
+
+/// `mcp guard` refuses a Claude Code memory file holding a fact about the
+/// work, written whole or edited into one, naming the note to write in the
+/// session's project instead, and needs no todo for it. A memory on how to
+/// work with the user, and any memory from a session in no project, pass.
+#[test]
+fn mcp_guard_sends_a_project_memory_to_a_note() {
+    let scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let elsewhere = scratch.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let memory = claude_dir(&scratch).join("projects/-shop/memory");
+    fs::create_dir_all(&memory).unwrap();
+    let file = memory.join("decision.md");
+    let root = registered_root(&scratch, &project);
+
+    let reason = denial(&guarded(
+        &scratch,
+        Some(ME),
+        "Write",
+        &memory_write(&file, MEMORY_FACT),
+        &project,
+    ));
+    assert!(
+        reason.contains(&format!("note_write(project=\"{root}\", key=")),
+        "{reason}"
+    );
+    assert!(!reason.contains("todo_claim"), "{reason}");
+    assert_eq!(
+        guarded(
+            &scratch,
+            Some(ME),
+            "Write",
+            &memory_write(&file, MEMORY_MANNER),
+            &project
+        ),
+        ""
+    );
+    assert_eq!(
+        guarded(
+            &scratch,
+            Some(ME),
+            "Write",
+            &memory_write(&file, MEMORY_FACT),
+            &elsewhere
+        ),
+        "",
+        "no project"
+    );
+
+    fs::write(&file, MEMORY_MANNER).unwrap();
+    let retype = serde_json::json!({
+        "file_path": file,
+        "old_string": "type: feedback",
+        "new_string": "type: reference",
+    });
+    denial(&guarded(&scratch, Some(ME), "Edit", &retype, &project));
+    let reword = serde_json::json!({
+        "file_path": file,
+        "edits": [{"old_string": "short", "new_string": "brief"}],
+    });
+    assert_eq!(
+        guarded(&scratch, Some(ME), "MultiEdit", &reword, &project),
+        ""
+    );
+
+    let create = serde_json::json!({
+        "file_path": memory.join("new.md"),
+        "old_string": "",
+        "new_string": MEMORY_FACT,
+    });
+    denial(&guarded(&scratch, Some(ME), "Edit", &create, &project));
+
+    let kept = scratch.path().join("dotfiles/shop-memory");
+    fs::create_dir_all(&kept).unwrap();
+    let linked = claude_dir(&scratch).join("projects/-linked");
+    fs::create_dir_all(&linked).unwrap();
+    symlink(&kept, linked.join("memory")).unwrap();
+    let through_link = memory_write(&linked.join("memory/decision.md"), MEMORY_FACT);
+    denial(&guarded(
+        &scratch,
+        Some(ME),
+        "Write",
+        &through_link,
+        &project,
+    ));
+
+    let around = memory_write(
+        &claude_dir(&scratch).join("projects/-shop/absent/../memory/b.md"),
+        MEMORY_FACT,
+    );
+    denial(&guarded(&scratch, Some(ME), "Write", &around, &project));
+}
+
+/// A memory fact goes to the notes of the project its memory folder is
+/// named for, as Claude Code names it, whichever project the session is in
+/// or none.
+#[test]
+fn mcp_guard_sends_a_memory_to_its_own_project() {
+    let scratch = Scratch::new();
+    let shop = scratch.project("shop", &single());
+    let api = scratch.project("api", &single());
+    let elsewhere = scratch.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let api_root = registered_root(&scratch, &api);
+    let memory = claude_dir(&scratch)
+        .join("projects")
+        .join(claude_folder_name(&api_root))
+        .join("memory");
+    fs::create_dir_all(&memory).unwrap();
+    let write = memory_write(&memory.join("a.md"), MEMORY_FACT);
+
+    for session in [&shop, &elsewhere] {
+        let reason = denial(&guarded(&scratch, Some(ME), "Write", &write, session));
+        assert!(
+            reason.contains(&format!("note_write(project=\"{api_root}\"")),
+            "{reason}"
+        );
+    }
+}
+
+/// A memory holding a fact about the work, nested as Claude Code writes it.
+const MEMORY_FACT: &str =
+    "---\nname: decision\nmetadata:\n  type: project\n---\nAccounts are org-owned.\n";
+/// A memory on how to work with the user.
+const MEMORY_MANNER: &str = "---\nname: terse\ntype: feedback\n---\nKeep replies short.\n";
+
+/// The Write input putting `content` in the file at `path`.
+fn memory_write(path: &Path, content: &str) -> Value {
+    serde_json::json!({"file_path": path, "content": content})
+}
+
+/// The root of the registered project holding `folder`, as muster stores it.
+fn registered_root(scratch: &Scratch, folder: &Path) -> String {
+    scratch
+        .store()
+        .project_containing(folder)
+        .unwrap()
+        .unwrap()
+        .root()
+        .as_ref()
+        .display()
+        .to_string()
+}
+
+/// What Claude Code writes, in a project's folder name, for each character
+/// of its path that is not a letter or digit.
+const CLAUDE_FOLDER_SEPARATOR: char = '-';
+
+/// The folder name Claude Code keeps the memory of a project at `root`
+/// under, written out here as Claude Code names it rather than taken from
+/// the guard, so the test checks the guard against it.
+fn claude_folder_name(root: &str) -> String {
+    root.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                CLAUDE_FOLDER_SEPARATOR
+            }
+        })
+        .collect()
+}
+
+/// A memory fact written from a session in no project, into a config
+/// folder a registered project holds, still needs the todo any edit of
+/// that project's files needs.
+#[test]
+fn mcp_guard_holds_a_memory_in_a_project_to_a_todo() {
+    let scratch = Scratch::new();
+    let config = scratch.project("claude", &single());
+    assert_eq!(config, claude_dir(&scratch));
+    let elsewhere = scratch.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let memory = config.join("projects/-x/memory");
+    fs::create_dir_all(&memory).unwrap();
+    let write = serde_json::json!({
+        "file_path": memory.join("a.md"),
+        "content": "---\ntype: project\n---\nfact\n",
+    });
+
+    let reason = denial(&guarded(&scratch, Some(ME), "Write", &write, &elsewhere));
+    assert!(reason.contains("todo_claim"), "{reason}");
+}
+
+/// `mcp context` gives up on a database it cannot read in time, printing
+/// nothing and exiting 0, well inside the hook's own time limit.
+#[test]
+fn mcp_context_gives_up_on_a_locked_database() {
+    let scratch = Scratch::new();
+    let project = scratch.project("shop", &single());
+    let locker = Connection::open(scratch.database()).unwrap();
+    locker
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+
+    let started = Instant::now();
+    let locked = scratch.on(&project, &["mcp", "context"]);
+
+    assert!(locked.status.success(), "{}", shown(&locked));
+    assert!(locked.stdout.is_empty(), "{}", shown(&locked));
+    assert!(
+        started.elapsed() < CONTEXT_DEADLINE + DEADLINE_SLACK,
+        "{:?}",
+        started.elapsed()
+    );
+    drop(locker);
 }
 
 /// The Enter key, as a person types it at a prompt.
@@ -3967,10 +4922,7 @@ fn ctrl_c_before_the_request_is_sent_cancels_it() {
     let pty = Pty::open();
     let mut up = pty.spawn_controlling(&mut scratch, &project, &["up"]);
     wait_until("the status to be asked for", || {
-        asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&"ps")
+        asked.locked().contains(&"ps")
     });
     pty.interrupt();
 
@@ -3982,10 +4934,7 @@ fn ctrl_c_before_the_request_is_sent_cancels_it() {
         pty.drawn()
     );
     assert!(
-        !asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&"up"),
+        !asked.locked().contains(&"up"),
         "the request was never sent"
     );
 }
@@ -4492,7 +5441,7 @@ fn data_output_is_never_framed() {
 
 /// At a terminal, `init` offers what the folder's files define with the
 /// suggested ones chosen, asks whether `muster up` starts them, and adds
-/// the choice, registering the folder.
+/// the choice, registering the folder and saying so as `init --yes` does.
 #[test]
 fn init_offers_what_the_folder_defines() {
     let mut scratch = Scratch::new();
@@ -4514,6 +5463,11 @@ fn init_offers_what_the_folder_defines() {
     assert!(
         pty.drawn()
             .contains("added 1 process; `muster up` starts them"),
+        "{}",
+        pty.drawn()
+    );
+    assert!(
+        pty.drawn().contains("registered project fresh"),
         "{}",
         pty.drawn()
     );
@@ -5238,10 +6192,9 @@ fn holder_sockets_live_in_tmp_and_a_deep_state_dir_serves() {
     let deep = scratch.path().join("d".repeat(DEEP_STATE_DIR_CHARS));
     fs::create_dir_all(&deep).unwrap();
     let in_deep = |args: &[&str]| {
-        let mut all = vec!["-p", shop.to_str().unwrap()];
-        all.extend_from_slice(args);
         scratch
-            .command(&all)
+            .command(args)
+            .current_dir(&shop)
             .env("XDG_STATE_HOME", &deep)
             .output()
             .unwrap()
@@ -5614,7 +6567,7 @@ fn projects_add_registers_a_folder_with_no_process() {
     let added = in_notes(&["projects", "add"]);
     assert!(added.status.success(), "{}", shown(&added));
     assert!(
-        stdout(&added).contains(&format!("registered project notes  {}", notes.display())),
+        stdout(&added).contains(&format!("◇ registered project notes  {}", notes.display())),
         "{}",
         shown(&added)
     );

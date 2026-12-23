@@ -1,10 +1,10 @@
 use crate::{
     config::ConfigError,
     coordination::{
-        Author, Claim, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock, LockAttempt,
-        LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody, NoteHeader,
-        Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoDeps, TodoId, TodoLease,
-        TodoUpdate,
+        AgentId, Author, Claim, EntryPage, EntryPosition, KeyValue, KvKey, KvValue, Lock,
+        LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody,
+        NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange, TodoDeps,
+        TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
     },
     value::ProjectRoot,
 };
@@ -34,6 +34,20 @@ pub trait CoordinationStore {
         after: Option<EntryPosition>,
         limit: usize,
     ) -> Result<EntryPage<NoteHeader>, ConfigError>;
+
+    /// At most `limit` of `project`'s notes, the most recently written
+    /// first, each with the first `body_chars` characters of its body and
+    /// the whole body's length. A row that does not read as a note stands as
+    /// its own error.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read.
+    fn recent_notes(
+        &self,
+        project: &ProjectRoot,
+        limit: usize,
+        body_chars: usize,
+    ) -> Result<Vec<Result<NotePreview, ConfigError>>, ConfigError>;
 
     /// The key of every scratchpad under `project`, in the order each was
     /// first written.
@@ -82,6 +96,28 @@ pub trait CoordinationStore {
     /// Returns a [`ConfigError`] if the store cannot be read or parsed.
     fn todos(&self, project: &ProjectRoot) -> Result<Vec<Todo>, ConfigError>;
 
+    /// The todo `id` of `project`, none when it has no such todo. A row that
+    /// does not read as a todo stands as its own error.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read.
+    fn todo(
+        &self,
+        project: &ProjectRoot,
+        id: &TodoId,
+    ) -> Result<Option<Result<Todo, ConfigError>>, ConfigError>;
+
+    /// At most `limit` of `project`'s todos not done, in creation order. A
+    /// row that does not read as a todo stands as its own error.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read.
+    fn open_todos(
+        &self,
+        project: &ProjectRoot,
+        limit: usize,
+    ) -> Result<Vec<Result<Todo, ConfigError>>, ConfigError>;
+
     /// Every todo under `project` with its position, in creation order, so a
     /// listing resumes after a position even once that todo is deleted.
     ///
@@ -108,7 +144,10 @@ pub trait CoordinationStore {
     ) -> Result<Todo, ConfigError>;
 
     /// Applies `change` by `me` to the todo identified by `id` under `project`,
-    /// as [`Todo::changed`] rules, in one transaction.
+    /// as [`Todo::changed`] rules, in one transaction, which also stores a
+    /// notice, sent by `me`, for each agent waiting on a todo the change
+    /// made claimable or finished. A notice that cannot be stored never
+    /// fails the change; its wait stands for a later write.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.
@@ -118,7 +157,7 @@ pub trait CoordinationStore {
         me: &Author,
         id: &TodoId,
         change: &TodoChange,
-    ) -> Result<TodoUpdate, ConfigError>;
+    ) -> Result<Written<TodoUpdate>, ConfigError>;
 
     /// Atomically claims a todo under `project` for `me` for `lease`: the one
     /// `id` names when it is pending, its lease ran out, or `me` holds it
@@ -135,12 +174,35 @@ pub trait CoordinationStore {
         lease: TodoLease,
     ) -> Result<Claim, ConfigError>;
 
-    /// Removes the todo identified by `id` under `project`. Returns whether one
-    /// was removed.
+    /// Removes the todo identified by `id` under `project` for `me`.
+    /// Answers whether one was removed, with the notices stored, as
+    /// [`Self::update_todo`] stores them, for its waiters and for those of
+    /// todos its removal made claimable.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.
-    fn delete_todo(&self, project: &ProjectRoot, id: &TodoId) -> Result<bool, ConfigError>;
+    fn delete_todo(
+        &self,
+        project: &ProjectRoot,
+        me: &Author,
+        id: &TodoId,
+    ) -> Result<Written<bool>, ConfigError>;
+
+    /// Has `agent` wait on, or stop waiting on, the todo `id` under
+    /// `project`, as `action` says. Registering runs in one transaction with
+    /// todo writes, so a todo claimable as it asks is answered ready and
+    /// nothing is stored, and one that is not is told by the write that
+    /// makes it so.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read or written.
+    fn wait_for_todo(
+        &self,
+        project: &ProjectRoot,
+        agent: &AgentId,
+        id: &TodoId,
+        action: WaitAction,
+    ) -> Result<TodoWait, ConfigError>;
 
     /// Every key-value entry under `project`, in the order each was first
     /// written.

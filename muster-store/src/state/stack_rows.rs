@@ -6,7 +6,7 @@ use std::{
 use muster_domain::{
     config::{
         AppliedChange, ConfigError, DeclaredPorts, Environment, ImportMode, ImportPlan,
-        ProcessChange, ProcessSpec, Registration, Stack, StackEdit,
+        ProcessChange, ProcessSpec, Registration, Stack, StackEdit, StartAfter, StartOrderError,
     },
     coordination::Author,
     port::{StackReader, StackStore},
@@ -17,393 +17,569 @@ use muster_domain::{
         StackRevision,
     },
 };
-use rusqlite::{
-    Connection, Error as SqliteError, OptionalExtension, Row, ffi, params, params_from_iter,
-    types::Value,
-};
+use rusqlite::{Connection, Error as SqliteError, OptionalExtension, Row, ffi, params};
 
 use crate::{
-    history::edit_log_rows::record_edit,
-    sqlite_store::{
-        SqliteStore, corrupt, db_error, duration_millis, grace_from_millis, positive_from_millis,
-        refused,
-    },
-    state::project_rows::{
-        ProjectRow, find_project, register, require_project, root_text, store_idle_stop,
+    history::edit_log_rows::EditLogRows,
+    sql::{ColumnForm, Field, RowValues, SqlList},
+    sqlite_store::SqliteStore,
+    state::{
+        idle_stop_kind::IdleStopKind, process_column::ProcessColumn, process_row::ProcessRow,
+        project_rows::ProjectRows,
     },
     store_error::StoreError,
 };
 
-/// Selects the definition columns [`process_from_row`] reads by name.
-const SELECT_PROCESS: &str = "SELECT id, name, command, working_dir, description, autostart, \
-                              restart, stop_signal, stop_grace_ms, ready_kind, ready_target, \
-                              ready_timeout_ms, icon FROM processes";
+/// The table a project's processes are stored in.
+const PROCESSES: &str = "processes";
 /// A process's stop grace, as its errors name it.
 const STOP_GRACE: &str = "stop grace";
 /// A process's readiness timeout, as its errors name it.
 const READY_TIMEOUT: &str = "readiness timeout";
 /// A port a process declares, as its errors name it.
 const DECLARED_PORT: &str = "declared port";
+/// A process another starts after, as its errors name it.
+const AFTER_TARGET: &str = "after target";
 
-/// The text a path column holds.
-///
-/// # Errors
-/// Returns a storage failure for a path that is not UTF-8.
-fn path_text(path: &Path) -> Result<&str, ConfigError> {
-    path.to_str()
-        .ok_or_else(|| StoreError::NotUtf8(path.to_path_buf()).into())
+/// What a project's processes hold in tables of their own, by process row id.
+struct ProcessParts {
+    /// Each one's variables.
+    environments: HashMap<i64, Environment>,
+    /// Each one's declared ports.
+    ports: HashMap<i64, DeclaredPorts>,
+    /// Each one's start order.
+    after: HashMap<i64, StartAfter>,
 }
 
-/// Reads a [`SELECT_PROCESS`] row, taking its variables from `environments`
-/// and its ports from `ports`. A working directory that leaves the root, or a
-/// name, variables or ports past a cap, read as stored, so the process can be
-/// changed, removed or exported; [`ProcessSpec::stored_problem`] keeps it
-/// from starting.
-fn process_from_row(
-    row: &Row,
-    environments: &mut HashMap<i64, Environment>,
-    ports: &mut HashMap<i64, DeclaredPorts>,
-) -> Result<ProcessSpec, ConfigError> {
-    let id: i64 = row.get("id").map_err(db_error)?;
-    let name: String = row.get("name").map_err(db_error)?;
-    let command: String = row.get("command").map_err(db_error)?;
-    let working_dir: Option<String> = row.get("working_dir").map_err(db_error)?;
-    let description: Option<String> = row.get("description").map_err(db_error)?;
-    let icon: Option<String> = row.get("icon").map_err(db_error)?;
-    let autostart: bool = row.get("autostart").map_err(db_error)?;
-    let restart: String = row.get("restart").map_err(db_error)?;
-    let stop_signal: String = row.get("stop_signal").map_err(db_error)?;
-    let stop_grace_ms: i64 = row.get("stop_grace_ms").map_err(db_error)?;
-    let ready_kind: Option<String> = row.get("ready_kind").map_err(db_error)?;
-    let ready_target: Option<String> = row.get("ready_target").map_err(db_error)?;
-    let ready_timeout_ms: Option<i64> = row.get("ready_timeout_ms").map_err(db_error)?;
-    let ready = match (ready_kind, ready_target, ready_timeout_ms) {
-        (Some(kind), Some(target), Some(timeout_ms)) => Some(
-            ReadyCheck::builder()
-                .probe(
-                    ReadyProbe::from_stored(&kind, &target)
-                        .map_err(|error| corrupt("readiness check", error))?,
-                )
-                .timeout(positive_from_millis(READY_TIMEOUT, timeout_ms)?)
-                .build(),
-        ),
-        _ => None,
-    };
-    let name = ProcessName::try_new(name).map_err(|error| refused("process name", &error))?;
-    Ok(ProcessSpec::builder()
-        .name(name)
-        .command(CommandLine::try_new(command).map_err(|error| refused("command", &error))?)
-        .working_dir(working_dir.map(PathBuf::from))
-        .description(
-            description
-                .map(Description::try_new)
-                .transpose()
-                .map_err(|error| refused("description", &error))?,
-        )
-        .icon(
-            icon.map(|name| name.parse())
-                .transpose()
-                .map_err(|error| refused("icon", &error))?,
-        )
-        .environment(environments.remove(&id).unwrap_or_else(Environment::empty))
-        .autostart(autostart)
-        .restart(
-            restart
-                .parse()
-                .map_err(|error| refused("restart policy", &error))?,
-        )
-        .stop(
-            StopPolicy::builder()
-                .signal(
-                    stop_signal
-                        .parse()
-                        .map_err(|error| refused("stop signal", &error))?,
-                )
-                .grace_period(grace_from_millis(STOP_GRACE, stop_grace_ms)?)
-                .build(),
-        )
-        .ready(ready)
-        .ports(ports.remove(&id).unwrap_or_default())
-        .build())
+impl ProcessParts {
+    /// Reads a [`StackRows::select_process`] row, taking its variables, its
+    /// ports and its start order from these. A working directory that leaves
+    /// the root, or a name, variables or ports past a cap, read as stored, so
+    /// the process can be changed, removed or exported;
+    /// [`ProcessSpec::stored_problem`] keeps it from starting.
+    fn process(&mut self, row: &Row) -> Result<ProcessSpec, ConfigError> {
+        let id: i64 = row
+            .get(ProcessColumn::Id.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let name: String = row
+            .get(ProcessColumn::Name.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let command: String = row
+            .get(ProcessColumn::Command.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let working_dir: Option<String> = row
+            .get(ProcessColumn::WorkingDir.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let description: Option<String> = row
+            .get(ProcessColumn::Description.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let icon: Option<String> = row
+            .get(ProcessColumn::Icon.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let autostart: bool = row
+            .get(ProcessColumn::Autostart.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let restart: String = row
+            .get(ProcessColumn::Restart.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let stop_signal: String = row
+            .get(ProcessColumn::StopSignal.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let stop_grace_ms: i64 = row
+            .get(ProcessColumn::StopGraceMs.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let ready_kind: Option<String> = row
+            .get(ProcessColumn::ReadyKind.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let ready_target: Option<String> = row
+            .get(ProcessColumn::ReadyTarget.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let ready_timeout_ms: Option<i64> = row
+            .get(ProcessColumn::ReadyTimeoutMs.as_ref())
+            .map_err(StoreError::sqlite)?;
+        let ready = match (ready_kind, ready_target, ready_timeout_ms) {
+            (Some(kind), Some(target), Some(timeout_ms)) => Some(
+                ReadyCheck::builder()
+                    .probe(
+                        ReadyProbe::from_stored(&kind, &target)
+                            .map_err(|error| Field("readiness check").corrupt(error))?,
+                    )
+                    .timeout(Field(READY_TIMEOUT).positive(timeout_ms)?)
+                    .build(),
+            ),
+            _ => None,
+        };
+        let name =
+            ProcessName::try_new(name).map_err(|error| Field("process name").refused(&error))?;
+        Ok(ProcessSpec::builder()
+            .name(name)
+            .command(
+                CommandLine::try_new(command).map_err(|error| Field("command").refused(&error))?,
+            )
+            .working_dir(working_dir.map(PathBuf::from))
+            .description(
+                description
+                    .map(Description::try_new)
+                    .transpose()
+                    .map_err(|error| Field("description").refused(&error))?,
+            )
+            .icon(
+                icon.map(|name| name.parse())
+                    .transpose()
+                    .map_err(|error| Field("icon").refused(&error))?,
+            )
+            .environment(
+                self.environments
+                    .remove(&id)
+                    .unwrap_or_else(Environment::empty),
+            )
+            .autostart(autostart)
+            .restart(
+                restart
+                    .parse()
+                    .map_err(|error| Field("restart policy").refused(&error))?,
+            )
+            .stop(
+                StopPolicy::builder()
+                    .signal(
+                        stop_signal
+                            .parse()
+                            .map_err(|error| Field("stop signal").refused(&error))?,
+                    )
+                    .grace_period(Field(STOP_GRACE).grace(stop_grace_ms)?)
+                    .build(),
+            )
+            .ready(ready)
+            .ports(self.ports.remove(&id).unwrap_or_default())
+            .after(self.after.remove(&id).unwrap_or_default())
+            .build())
+    }
 }
 
-/// Every declared port of the project's processes, by process row id, read in
-/// one query; a process holding more than it may declare reads as stored.
-fn ports_of(
-    conn: &Connection,
+/// One project's processes, reached inside one transaction.
+#[derive(Clone, Copy)]
+pub(super) struct StackRows<'a> {
+    /// The transaction every statement runs in.
+    conn: &'a Connection,
+    /// The row id of the project.
     project_id: i64,
-) -> Result<HashMap<i64, DeclaredPorts>, ConfigError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT pp.process_id, pp.port FROM process_ports pp \
-             JOIN processes p ON p.id = pp.process_id WHERE p.project_id = ?1",
-        )
-        .map_err(db_error)?;
-    let mut rows = statement.query(params![project_id]).map_err(db_error)?;
-    let mut ports: HashMap<i64, BTreeSet<LocalPort>> = HashMap::new();
-    while let Some(row) = rows.next().map_err(db_error)? {
-        let process_id: i64 = row.get("process_id").map_err(db_error)?;
-        let port: i64 = row.get("port").map_err(db_error)?;
-        let port = u16::try_from(port)
-            .map_err(|error| refused(DECLARED_PORT, &error))
-            .and_then(|port| {
-                LocalPort::try_new(port).map_err(|error| refused(DECLARED_PORT, &error))
-            })?;
-        ports.entry(process_id).or_default().insert(port);
+}
+
+impl<'a> StackRows<'a> {
+    /// The rows reached through `conn` of the project.
+    pub(super) fn new(conn: &'a Connection, project_id: i64) -> Self {
+        Self { conn, project_id }
     }
-    Ok(ports
-        .into_iter()
-        .map(|(process_id, ports)| (process_id, DeclaredPorts::stored(ports)))
-        .collect())
-}
 
-/// Writes `spec`'s declared ports for the process row `process_id`.
-fn insert_ports(conn: &Connection, process_id: i64, spec: &ProcessSpec) -> Result<(), ConfigError> {
-    let mut statement = conn
-        .prepare("INSERT INTO process_ports (process_id, port) VALUES (?1, ?2)")
-        .map_err(db_error)?;
-    for port in spec.ports() {
-        statement
-            .execute(params![process_id, port.into_inner()])
-            .map_err(db_error)?;
+    /// Every start order of the project's processes, by process row id, each in
+    /// the order it was listed, read in one query.
+    ///
+    /// # Errors
+    /// Returns a database failure, or the refusal of a stored target that is
+    /// not a usable name.
+    fn after_of(&self) -> Result<HashMap<i64, StartAfter>, ConfigError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT pa.process_id, pa.target FROM process_after pa \
+                 JOIN processes p ON p.id = pa.process_id WHERE p.project_id = ?1 \
+                 ORDER BY pa.process_id, pa.position",
+            )
+            .map_err(StoreError::sqlite)?;
+        let mut rows = statement
+            .query(params![self.project_id])
+            .map_err(StoreError::sqlite)?;
+        let mut targets: HashMap<i64, Vec<ProcessName>> = HashMap::new();
+        while let Some(row) = rows.next().map_err(StoreError::sqlite)? {
+            let process_id: i64 = row.get("process_id").map_err(StoreError::sqlite)?;
+            let target: String = row.get("target").map_err(StoreError::sqlite)?;
+            let target = ProcessName::try_new(target)
+                .map_err(|error| Field(AFTER_TARGET).refused(&error))?;
+            targets.entry(process_id).or_default().push(target);
+        }
+        Ok(targets
+            .into_iter()
+            .map(|(process_id, names)| (process_id, StartAfter::stored(names)))
+            .collect())
     }
-    Ok(())
-}
 
-/// Every variable of the project's processes, by process row id, read in one
-/// query.
-fn environments_of(
-    conn: &Connection,
-    project_id: i64,
-) -> Result<HashMap<i64, Environment>, ConfigError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT e.process_id, e.name, e.value FROM process_env e \
-             JOIN processes p ON p.id = e.process_id WHERE p.project_id = ?1",
-        )
-        .map_err(db_error)?;
-    let mut rows = statement.query(params![project_id]).map_err(db_error)?;
-    let mut environments: HashMap<i64, Environment> = HashMap::new();
-    while let Some(row) = rows.next().map_err(db_error)? {
-        let process_id: i64 = row.get("process_id").map_err(db_error)?;
-        let name: String = row.get("name").map_err(db_error)?;
-        let value: String = row.get("value").map_err(db_error)?;
-        let name = EnvName::try_new(name).map_err(|error| refused("variable name", &error))?;
-        let value = EnvValue::try_new(value).map_err(|error| refused("variable value", &error))?;
-        let environment = environments
-            .remove(&process_id)
-            .unwrap_or_else(Environment::empty)
-            .with_var(name, value);
-        environments.insert(process_id, environment);
+    /// Every declared port of the project's processes, by process row id, read in
+    /// one query; a process holding more than it may declare reads as stored.
+    fn ports_of(&self) -> Result<HashMap<i64, DeclaredPorts>, ConfigError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT pp.process_id, pp.port FROM process_ports pp \
+                 JOIN processes p ON p.id = pp.process_id WHERE p.project_id = ?1",
+            )
+            .map_err(StoreError::sqlite)?;
+        let mut rows = statement
+            .query(params![self.project_id])
+            .map_err(StoreError::sqlite)?;
+        let mut ports: HashMap<i64, BTreeSet<LocalPort>> = HashMap::new();
+        while let Some(row) = rows.next().map_err(StoreError::sqlite)? {
+            let process_id: i64 = row.get("process_id").map_err(StoreError::sqlite)?;
+            let port: i64 = row.get("port").map_err(StoreError::sqlite)?;
+            let port = u16::try_from(port)
+                .map_err(|error| Field(DECLARED_PORT).refused(&error))
+                .and_then(|port| {
+                    LocalPort::try_new(port).map_err(|error| Field(DECLARED_PORT).refused(&error))
+                })?;
+            ports.entry(process_id).or_default().insert(port);
+        }
+        Ok(ports
+            .into_iter()
+            .map(|(process_id, ports)| (process_id, DeclaredPorts::stored(ports)))
+            .collect())
     }
-    Ok(environments)
-}
 
-/// The stack of the project `(project_id, project)`, in insertion order.
-fn stack_of(conn: &Connection, (project_id, project): ProjectRow) -> Result<Stack, ConfigError> {
-    let mut environments = environments_of(conn, project_id)?;
-    let mut ports = ports_of(conn, project_id)?;
-    let mut statement = conn
-        .prepare(&format!(
-            "{SELECT_PROCESS} WHERE project_id = ?1 ORDER BY id"
-        ))
-        .map_err(db_error)?;
-    let mut rows = statement.query(params![project_id]).map_err(db_error)?;
-    let mut processes = Vec::new();
-    while let Some(row) = rows.next().map_err(db_error)? {
-        processes.push(process_from_row(row, &mut environments, &mut ports)?);
+    /// Every variable of the project's processes, by process row id, read in one
+    /// query.
+    fn environments_of(&self) -> Result<HashMap<i64, Environment>, ConfigError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT e.process_id, e.name, e.value FROM process_env e \
+                 JOIN processes p ON p.id = e.process_id WHERE p.project_id = ?1",
+            )
+            .map_err(StoreError::sqlite)?;
+        let mut rows = statement
+            .query(params![self.project_id])
+            .map_err(StoreError::sqlite)?;
+        let mut environments: HashMap<i64, Environment> = HashMap::new();
+        while let Some(row) = rows.next().map_err(StoreError::sqlite)? {
+            let process_id: i64 = row.get("process_id").map_err(StoreError::sqlite)?;
+            let name: String = row.get("name").map_err(StoreError::sqlite)?;
+            let value: String = row.get("value").map_err(StoreError::sqlite)?;
+            let name =
+                EnvName::try_new(name).map_err(|error| Field("variable name").refused(&error))?;
+            let value = EnvValue::try_new(value)
+                .map_err(|error| Field("variable value").refused(&error))?;
+            let environment = environments
+                .remove(&process_id)
+                .unwrap_or_else(Environment::empty)
+                .with_var(name, value);
+            environments.insert(process_id, environment);
+        }
+        Ok(environments)
     }
-    Ok(Stack::builder()
-        .project(project)
-        .processes(processes)
-        .build())
-}
 
-/// How many processes the project `project_id` holds, readable or not.
-fn process_count(conn: &Connection, project_id: i64) -> Result<usize, ConfigError> {
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM processes WHERE project_id = ?1",
-            params![project_id],
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    usize::try_from(count).map_err(|error| refused("process count", &error))
-}
-
-/// Writes `spec`'s variables for the process row `process_id`.
-fn insert_environment(
-    conn: &Connection,
-    process_id: i64,
-    spec: &ProcessSpec,
-) -> Result<(), ConfigError> {
-    let mut statement = conn
-        .prepare("INSERT INTO process_env (process_id, name, value) VALUES (?1, ?2, ?3)")
-        .map_err(db_error)?;
-    for (name, value) in spec.environment().vars() {
-        statement
-            .execute(params![process_id, name.as_ref(), value.as_ref()])
-            .map_err(db_error)?;
+    /// How many processes the project holds, readable or not.
+    fn process_count(&self) -> Result<usize, ConfigError> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {PROCESSES} WHERE {} = ?1",
+                    ProcessColumn::ProjectId.as_ref()
+                ),
+                params![self.project_id],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::sqlite)?;
+        usize::try_from(count).map_err(|error| Field("process count").refused(&error))
     }
-    Ok(())
-}
 
-/// Whether `error` is a `UNIQUE` constraint failure.
-fn is_unique_violation(error: &SqliteError) -> bool {
-    error.sqlite_extended_error_code() == Some(ffi::SQLITE_CONSTRAINT_UNIQUE)
-}
-
-/// What the insert and update statements bind: the project id as `?1`, the
-/// name key as `?2`, then the definition columns `?3` to `?13`.
-///
-/// # Errors
-/// Returns a storage failure for a working directory that is not UTF-8.
-fn process_params(project_id: i64, spec: &ProcessSpec) -> Result<Vec<Value>, ConfigError> {
-    let working_dir = spec
-        .working_dir()
-        .as_deref()
-        .map(path_text)
-        .transpose()?
-        .map(str::to_owned);
-    let ready = spec
-        .ready()
-        .as_ref()
-        .map(|check| {
-            let (kind, target) = check.probe().stored();
-            duration_millis(READY_TIMEOUT, check.timeout().into_inner())
-                .map(|timeout| (kind.to_string(), target, timeout))
-        })
-        .transpose()?;
-    let (ready_kind, ready_target, ready_timeout_ms) = match ready {
-        Some((kind, target, timeout)) => (Some(kind), Some(target), Some(timeout)),
-        None => (None, None, None),
-    };
-    Ok(vec![
-        project_id.into(),
-        spec.name().key().into(),
-        spec.name().to_string().into(),
-        spec.command().clone().into_inner().into(),
-        working_dir.into(),
-        spec.description()
-            .clone()
-            .map(Description::into_inner)
-            .into(),
-        (*spec.autostart()).into(),
-        spec.restart().to_string().into(),
-        spec.stop().signal().to_string().into(),
-        duration_millis(STOP_GRACE, spec.stop().grace_period().into_inner())?.into(),
-        ready_kind.into(),
-        ready_target.into(),
-        ready_timeout_ms.into(),
-        spec.icon().map(|icon| icon.to_string()).into(),
-    ])
-}
-
-/// Inserts `spec` into the project `project_id`.
-///
-/// # Errors
-/// Returns [`ConfigError::DuplicateProcessName`] when its name's key is taken.
-fn insert_process(
-    conn: &Connection,
-    project_id: i64,
-    spec: &ProcessSpec,
-) -> Result<(), ConfigError> {
-    let process_id: i64 = conn
-        .query_row(
-            "INSERT INTO processes (project_id, name_key, name, command, working_dir, description, \
-             autostart, restart, stop_signal, stop_grace_ms, ready_kind, ready_target, \
-             ready_timeout_ms, icon) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) RETURNING id",
-            params_from_iter(process_params(project_id, spec)?),
-            |row| row.get(0),
-        )
-        .map_err(|error| {
-            if is_unique_violation(&error) {
-                ConfigError::DuplicateProcessName {
-                    name: spec.name().clone(),
+    /// Inserts `spec` into the project.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::DuplicateProcessName`] when its name's key is taken.
+    fn insert_process(&self, spec: &ProcessSpec) -> Result<(), ConfigError> {
+        let written = ProcessColumn::written();
+        let process_id: i64 = self
+            .conn
+            .query_row(
+                &format!(
+                    "INSERT INTO {PROCESSES} ({}) VALUES ({}) RETURNING {}",
+                    written.written(ColumnForm::Name, SqlList::Commas),
+                    written.written(ColumnForm::Param, SqlList::Commas),
+                    ProcessColumn::Id.as_ref()
+                ),
+                self.process_values(spec)?.params().as_slice(),
+                |row| row.get(0),
+            )
+            .map_err(|error| {
+                if Self::is_unique_violation(&error) {
+                    ConfigError::DuplicateProcessName {
+                        name: spec.name().clone(),
+                    }
+                } else {
+                    StoreError::sqlite(error)
                 }
-            } else {
-                db_error(error)
-            }
-        })?;
-    insert_environment(conn, process_id, spec)?;
-    insert_ports(conn, process_id, spec)
-}
+            })?;
+        self.insert_environment(process_id, spec)?;
+        self.insert_ports(process_id, spec)?;
+        self.insert_after(process_id, spec)
+    }
 
-/// Overwrites the definition of the process whose name shares `spec`'s key,
-/// keeping its row id, so its place in the stack stays.
-fn update_process(
-    conn: &Connection,
-    project_id: i64,
-    spec: &ProcessSpec,
-) -> Result<(), ConfigError> {
-    let process_id: i64 = conn
-        .query_row(
-            "UPDATE processes SET name = ?3, command = ?4, working_dir = ?5, description = ?6, \
-             autostart = ?7, restart = ?8, stop_signal = ?9, stop_grace_ms = ?10, \
-             ready_kind = ?11, ready_target = ?12, ready_timeout_ms = ?13, icon = ?14 \
-             WHERE project_id = ?1 AND name_key = ?2 RETURNING id",
-            params_from_iter(process_params(project_id, spec)?),
-            |row| row.get(0),
+    /// Overwrites the definition of the process whose name shares `spec`'s key,
+    /// keeping its row id, so its place in the stack stays.
+    fn update_process(&self, spec: &ProcessSpec) -> Result<(), ConfigError> {
+        let process_id: i64 = self
+            .conn
+            .query_row(
+                &format!(
+                    "UPDATE {PROCESSES} SET {} WHERE {} RETURNING {}",
+                    ProcessColumn::definition().written(ColumnForm::Equals, SqlList::Commas),
+                    ProcessColumn::row_key().written(ColumnForm::Equals, SqlList::And),
+                    ProcessColumn::Id.as_ref()
+                ),
+                self.process_values(spec)?.params().as_slice(),
+                |row| row.get(0),
+            )
+            .map_err(StoreError::sqlite)?;
+        self.conn
+            .execute("DELETE FROM process_env WHERE process_id = ?1", params![
+                process_id
+            ])
+            .map_err(StoreError::sqlite)?;
+        self.conn
+            .execute("DELETE FROM process_ports WHERE process_id = ?1", params![
+                process_id
+            ])
+            .map_err(StoreError::sqlite)?;
+        self.conn
+            .execute("DELETE FROM process_after WHERE process_id = ?1", params![
+                process_id
+            ])
+            .map_err(StoreError::sqlite)?;
+        self.insert_environment(process_id, spec)?;
+        self.insert_ports(process_id, spec)?;
+        self.insert_after(process_id, spec)
+    }
+
+    /// Deletes the process whose name shares `name`'s key; its variables cascade.
+    fn delete_process(&self, name: &ProcessName) -> Result<(), ConfigError> {
+        self.conn
+            .execute(
+                &format!(
+                    "DELETE FROM {PROCESSES} WHERE {} = ?1 AND {} = ?2",
+                    ProcessColumn::ProjectId.as_ref(),
+                    ProcessColumn::NameKey.as_ref()
+                ),
+                params![self.project_id, name.key()],
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
+    /// Moves the stack of the project to the store's next revision,
+    /// inside the caller's write transaction.
+    ///
+    /// # Errors
+    /// Returns a storage failure when the revision cannot be written.
+    fn bump_revision(&self) -> Result<(), ConfigError> {
+        self.conn
+            .execute(
+                "UPDATE stack_revision_counter SET value = value + 1 WHERE id = 1",
+                [],
+            )
+            .map_err(StoreError::sqlite)?;
+        self.conn
+            .execute(
+                "UPDATE projects SET stack_revision = \
+             (SELECT value FROM stack_revision_counter WHERE id = 1) WHERE id = ?1",
+                params![self.project_id],
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
+    /// Whether `error` is a `UNIQUE` constraint failure.
+    fn is_unique_violation(error: &SqliteError) -> bool {
+        error.sqlite_extended_error_code() == Some(ffi::SQLITE_CONSTRAINT_UNIQUE)
+    }
+
+    /// The spec in `processes` whose name shares `name`'s key.
+    fn named<'s>(processes: &'s [ProcessSpec], name: &ProcessName) -> Option<&'s ProcessSpec> {
+        let key = name.key();
+        processes.iter().find(|spec| spec.name().key() == key)
+    }
+
+    /// The text a path column holds.
+    ///
+    /// # Errors
+    /// Returns a storage failure for a path that is not UTF-8.
+    fn path_text(path: &Path) -> Result<&str, ConfigError> {
+        path.to_str()
+            .ok_or_else(|| StoreError::NotUtf8(path.to_path_buf()).into())
+    }
+
+    /// Selects the columns [`ProcessParts::process`] reads by name.
+    fn select_process() -> String {
+        format!(
+            "SELECT {} FROM {PROCESSES}",
+            ProcessColumn::read().written(ColumnForm::Name, SqlList::Commas)
         )
-        .map_err(db_error)?;
-    conn.execute("DELETE FROM process_env WHERE process_id = ?1", params![
-        process_id
-    ])
-    .map_err(db_error)?;
-    conn.execute("DELETE FROM process_ports WHERE process_id = ?1", params![
-        process_id
-    ])
-    .map_err(db_error)?;
-    insert_environment(conn, process_id, spec)?;
-    insert_ports(conn, process_id, spec)
-}
+    }
 
-/// Deletes the process whose name shares `name`'s key; its variables cascade.
-fn delete_process(
-    conn: &Connection,
-    project_id: i64,
-    name: &ProcessName,
-) -> Result<(), ConfigError> {
-    conn.execute(
-        "DELETE FROM processes WHERE project_id = ?1 AND name_key = ?2",
-        params![project_id, name.key()],
-    )
-    .map_err(db_error)?;
-    Ok(())
-}
+    /// Writes `spec`'s start order for the process row `process_id`.
+    ///
+    /// # Errors
+    /// Returns a database failure.
+    fn insert_after(&self, process_id: i64, spec: &ProcessSpec) -> Result<(), ConfigError> {
+        let mut statement = self
+            .conn
+            .prepare("INSERT INTO process_after (process_id, position, target) VALUES (?1, ?2, ?3)")
+            .map_err(StoreError::sqlite)?;
+        for (position, target) in spec.after().iter().enumerate() {
+            let position =
+                i64::try_from(position).map_err(|error| Field(AFTER_TARGET).refused(&error))?;
+            statement
+                .execute(params![process_id, position, target.as_ref()])
+                .map_err(StoreError::sqlite)?;
+        }
+        Ok(())
+    }
 
-/// Moves the stack of the project `project_id` to the store's next revision,
-/// inside the caller's write transaction.
-///
-/// # Errors
-/// Returns a storage failure when the revision cannot be written.
-fn bump_revision(conn: &Connection, project_id: i64) -> Result<(), ConfigError> {
-    conn.execute(
-        "UPDATE stack_revision_counter SET value = value + 1 WHERE id = 1",
-        [],
-    )
-    .map_err(db_error)?;
-    conn.execute(
-        "UPDATE projects SET stack_revision = \
-         (SELECT value FROM stack_revision_counter WHERE id = 1) WHERE id = ?1",
-        params![project_id],
-    )
-    .map_err(db_error)?;
-    Ok(())
-}
+    /// Writes `spec`'s declared ports for the process row `process_id`.
+    fn insert_ports(&self, process_id: i64, spec: &ProcessSpec) -> Result<(), ConfigError> {
+        let mut statement = self
+            .conn
+            .prepare("INSERT INTO process_ports (process_id, port) VALUES (?1, ?2)")
+            .map_err(StoreError::sqlite)?;
+        for port in spec.ports() {
+            statement
+                .execute(params![process_id, port.into_inner()])
+                .map_err(StoreError::sqlite)?;
+        }
+        Ok(())
+    }
 
-/// The spec in `processes` whose name shares `name`'s key.
-fn named<'a>(processes: &'a [ProcessSpec], name: &ProcessName) -> Option<&'a ProcessSpec> {
-    let key = name.key();
-    processes.iter().find(|spec| spec.name().key() == key)
+    /// Writes `spec`'s variables for the process row `process_id`.
+    fn insert_environment(&self, process_id: i64, spec: &ProcessSpec) -> Result<(), ConfigError> {
+        let mut statement = self
+            .conn
+            .prepare("INSERT INTO process_env (process_id, name, value) VALUES (?1, ?2, ?3)")
+            .map_err(StoreError::sqlite)?;
+        for (name, value) in spec.environment().vars() {
+            statement
+                .execute(params![process_id, name.as_ref(), value.as_ref()])
+                .map_err(StoreError::sqlite)?;
+        }
+        Ok(())
+    }
+
+    /// The row `spec` is stored as in the project.
+    ///
+    /// # Errors
+    /// Returns a storage failure for a working directory that is not UTF-8, or
+    /// [`ConfigError::TooLarge`] for a duration too long to store.
+    fn process_row(&self, spec: &ProcessSpec) -> Result<ProcessRow, ConfigError> {
+        let working_dir = spec
+            .working_dir()
+            .as_deref()
+            .map(Self::path_text)
+            .transpose()?
+            .map(str::to_owned);
+        let ready = spec
+            .ready()
+            .as_ref()
+            .map(|check| {
+                let (kind, target) = check.probe().stored();
+                Field(READY_TIMEOUT)
+                    .millis(check.timeout().into_inner())
+                    .map(|timeout| (kind.to_string(), target, timeout))
+            })
+            .transpose()?;
+        let (ready_kind, ready_target, ready_timeout_ms) = match ready {
+            Some((kind, target, timeout)) => (Some(kind), Some(target), Some(timeout)),
+            None => (None, None, None),
+        };
+        Ok(ProcessRow::builder()
+            .project_id(self.project_id)
+            .name_key(spec.name().key())
+            .name(spec.name().to_string())
+            .command(spec.command().clone().into_inner())
+            .working_dir(working_dir)
+            .description(spec.description().clone().map(Description::into_inner))
+            .autostart(*spec.autostart())
+            .restart(spec.restart().to_string())
+            .stop_signal(spec.stop().signal().to_string())
+            .stop_grace_ms(Field(STOP_GRACE).millis(spec.stop().grace_period().into_inner())?)
+            .ready_kind(ready_kind)
+            .ready_target(ready_target)
+            .ready_timeout_ms(ready_timeout_ms)
+            .icon(spec.icon().map(|icon| icon.to_string()))
+            .build())
+    }
+
+    /// What an insert or update of `spec` binds: a value for every column it
+    /// writes, the row key and the definition.
+    ///
+    /// # Errors
+    /// Returns what [`Self::process_row`] does.
+    fn process_values(&self, spec: &ProcessSpec) -> Result<RowValues, ConfigError> {
+        Ok(RowValues::of(
+            &ProcessColumn::written(),
+            &self.process_row(spec)?,
+        ))
+    }
+
+    /// Writes `idle_stop` as the project's own, or clears it.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::TooLarge`] for a duration too long to store, or a
+    /// storage failure.
+    fn store_idle_stop(&self, idle_stop: Option<&IdleStop>) -> Result<(), ConfigError> {
+        let (kind, millis) = match idle_stop.map(IdleStopKind::columns).transpose()? {
+            Some((kind, millis)) => (Some(kind.to_string()), millis),
+            None => (None, None),
+        };
+        self.conn
+            .execute(
+                "UPDATE projects SET idle_stop_kind = ?1, idle_stop_ms = ?2 WHERE id = ?3",
+                params![kind, millis, self.project_id],
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
+    /// The stack of these processes, in `project`, in insertion order.
+    fn stack_of(&self, project: Project) -> Result<Stack, ConfigError> {
+        let mut parts = ProcessParts {
+            environments: self.environments_of()?,
+            ports: self.ports_of()?,
+            after: self.after_of()?,
+        };
+        let mut statement = self
+            .conn
+            .prepare(&format!(
+                "{} WHERE {} = ?1 ORDER BY {}",
+                Self::select_process(),
+                ProcessColumn::ProjectId.as_ref(),
+                ProcessColumn::Id.as_ref()
+            ))
+            .map_err(StoreError::sqlite)?;
+        let mut rows = statement
+            .query(params![self.project_id])
+            .map_err(StoreError::sqlite)?;
+        let mut processes = Vec::new();
+        while let Some(row) = rows.next().map_err(StoreError::sqlite)? {
+            processes.push(parts.process(row)?);
+        }
+        Ok(Stack::builder()
+            .project(project)
+            .processes(processes)
+            .build())
+    }
+
+    /// Refuses a write that leaves `project`'s start order broken, read back
+    /// inside the caller's transaction, which a refusal rolls back.
+    ///
+    /// # Errors
+    /// Returns the [`StartOrderError`] the stack's order breaks with.
+    fn check_order(&self, project: Project) -> Result<(), ConfigError> {
+        Ok(self.stack_of(project)?.check_order()?)
+    }
 }
 
 impl StackReader for SqliteStore {
     fn stack(&self, root: &ProjectRoot) -> Result<Option<Stack>, ConfigError> {
         self.read(|conn| {
-            find_project(conn, root)?
-                .map(|project| stack_of(conn, project))
+            ProjectRows::new(conn)
+                .find(root)?
+                .map(|(project_id, project)| StackRows::new(conn, project_id).stack_of(project))
                 .transpose()
         })
     }
@@ -412,12 +588,12 @@ impl StackReader for SqliteStore {
         self.read(|conn| {
             conn.query_row(
                 "SELECT stack_revision FROM projects WHERE root = ?1",
-                params![root_text(root)?],
+                params![ProjectRows::root_text(root)?],
                 |row| row.get(0),
             )
             .optional()
             .map(|revision| revision.map(StackRevision::new))
-            .map_err(db_error)
+            .map_err(StoreError::sqlite)
         })
     }
 }
@@ -427,13 +603,14 @@ impl StackStore for SqliteStore {
     /// again never comes back at a revision it had.
     fn register(&self, root: &ProjectRoot, author: &Author) -> Result<Registration, ConfigError> {
         self.write(|conn| {
-            let (project_id, registration) = register(conn, root, true)?;
+            let (project_id, registration) = ProjectRows::new(conn).register(root, true)?;
+            let rows = StackRows::new(conn, project_id);
             if !*registration.newly_registered() {
                 return Ok(registration);
             }
-            bump_revision(conn, project_id)?;
+            rows.bump_revision()?;
             let project = registration.project();
-            record_edit(conn, project_id, &StackEdit::Registered {
+            EditLogRows::new(conn).record_edit(project_id, &StackEdit::Registered {
                 author: author.clone(),
                 name: project.name().clone(),
                 root: project.root().clone(),
@@ -450,11 +627,13 @@ impl StackStore for SqliteStore {
     ) -> Result<Registration, ConfigError> {
         self.write(|conn| {
             spec.check_caps()?;
-            let (project_id, registration) = register(conn, root, false)?;
-            Stack::check_count(process_count(conn, project_id)? + 1)?;
-            insert_process(conn, project_id, spec)?;
-            bump_revision(conn, project_id)?;
-            record_edit(conn, project_id, &StackEdit::Added {
+            let (project_id, registration) = ProjectRows::new(conn).register(root, false)?;
+            let rows = StackRows::new(conn, project_id);
+            Stack::check_count(rows.process_count()? + 1)?;
+            rows.insert_process(spec)?;
+            rows.check_order(registration.project().clone())?;
+            rows.bump_revision()?;
+            EditLogRows::new(conn).record_edit(project_id, &StackEdit::Added {
                 author: author.clone(),
                 spec: spec.clone(),
             })?;
@@ -470,9 +649,9 @@ impl StackStore for SqliteStore {
         author: &Author,
     ) -> Result<AppliedChange, ConfigError> {
         self.write(|conn| {
-            let project = require_project(conn, root)?;
-            let project_id = project.0;
-            let before = stack_of(conn, project)?.require(name)?.clone();
+            let (project_id, project) = ProjectRows::new(conn).require(root)?;
+            let rows = StackRows::new(conn, project_id);
+            let before = rows.stack_of(project.clone())?.require(name)?.clone();
             let changed = before.clone().with_change(change)?;
             let fields = before.differing_fields(&changed);
             if fields.is_empty() {
@@ -481,9 +660,10 @@ impl StackStore for SqliteStore {
                     .changed(false)
                     .build());
             }
-            update_process(conn, project_id, &changed)?;
-            bump_revision(conn, project_id)?;
-            record_edit(conn, project_id, &StackEdit::Changed {
+            rows.update_process(&changed)?;
+            rows.check_order(project)?;
+            rows.bump_revision()?;
+            EditLogRows::new(conn).record_edit(project_id, &StackEdit::Changed {
                 author: author.clone(),
                 fields,
                 spec: changed.clone(),
@@ -499,12 +679,21 @@ impl StackStore for SqliteStore {
         author: &Author,
     ) -> Result<ProcessSpec, ConfigError> {
         self.write(|conn| {
-            let project = require_project(conn, root)?;
-            let project_id = project.0;
-            let removed = stack_of(conn, project)?.require(name)?.clone();
-            delete_process(conn, project_id, name)?;
-            bump_revision(conn, project_id)?;
-            record_edit(conn, project_id, &StackEdit::Removed {
+            let (project_id, project) = ProjectRows::new(conn).require(root)?;
+            let rows = StackRows::new(conn, project_id);
+            let stack = rows.stack_of(project)?;
+            let removed = stack.require(name)?.clone();
+            let dependents = stack.dependents_of(name);
+            if !dependents.is_empty() {
+                return Err(StartOrderError::Needed {
+                    name: removed.name().clone(),
+                    dependents,
+                }
+                .into());
+            }
+            rows.delete_process(name)?;
+            rows.bump_revision()?;
+            EditLogRows::new(conn).record_edit(project_id, &StackEdit::Removed {
                 author: author.clone(),
                 name: removed.name().clone(),
             })?;
@@ -519,23 +708,27 @@ impl StackStore for SqliteStore {
         mode: ImportMode,
     ) -> Result<(Registration, ImportPlan), ConfigError> {
         self.write(|conn| {
-            let (project_id, registration) = register(conn, root, false)?;
+            let (project_id, registration) = ProjectRows::new(conn).register(root, false)?;
+            let rows = StackRows::new(conn, project_id);
             let project: Project = registration.project().clone();
-            let plan = stack_of(conn, (project_id, project))?.plan_import(processes, mode)?;
+            let plan = rows
+                .stack_of(project.clone())?
+                .plan_import(processes, mode)?;
             for name in plan.removed() {
-                delete_process(conn, project_id, name)?;
+                rows.delete_process(name)?;
             }
             for name in plan.updated() {
-                if let Some(spec) = named(processes, name) {
-                    update_process(conn, project_id, spec)?;
+                if let Some(spec) = StackRows::named(processes, name) {
+                    rows.update_process(spec)?;
                 }
             }
             for name in plan.added() {
-                if let Some(spec) = named(processes, name) {
-                    insert_process(conn, project_id, spec)?;
+                if let Some(spec) = StackRows::named(processes, name) {
+                    rows.insert_process(spec)?;
                 }
             }
-            bump_revision(conn, project_id)?;
+            rows.check_order(project)?;
+            rows.bump_revision()?;
             Ok((registration, plan))
         })
     }
@@ -546,10 +739,11 @@ impl StackStore for SqliteStore {
         idle_stop: Option<IdleStop>,
     ) -> Result<Project, ConfigError> {
         self.write(|conn| {
-            let (project_id, _) = require_project(conn, root)?;
-            store_idle_stop(conn, project_id, idle_stop.as_ref())?;
-            bump_revision(conn, project_id)?;
-            Ok(require_project(conn, root)?.1)
+            let (project_id, _) = ProjectRows::new(conn).require(root)?;
+            let rows = StackRows::new(conn, project_id);
+            rows.store_idle_stop(idle_stop.as_ref())?;
+            rows.bump_revision()?;
+            Ok(ProjectRows::new(conn).require(root)?.1)
         })
     }
 }
@@ -617,7 +811,7 @@ mod tests {
     fn port_check() -> ReadyCheck {
         ReadyCheck::builder()
             .probe(ReadyProbe::from_stored("port", "3000").unwrap())
-            .timeout(positive_from_millis(READY_TIMEOUT, 30_000).unwrap())
+            .timeout(Field(READY_TIMEOUT).positive(30_000).unwrap())
             .build()
     }
 
@@ -630,7 +824,7 @@ mod tests {
                     params![process],
                     |row| row.get(0),
                 )
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap()
     }
@@ -678,7 +872,7 @@ mod tests {
                         "UPDATE processes SET working_dir = ?1 WHERE name = 'web'",
                         params![dir],
                     )
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
                 })
                 .unwrap();
             store.stack(&root).unwrap().unwrap()
@@ -740,14 +934,14 @@ mod tests {
                         params![process],
                         |row| row.get(0),
                     )
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
                 };
                 let insert = |id: i64, var: &str, value: &str| {
                     conn.execute(
                         "INSERT INTO process_env (process_id, name, value) VALUES (?1, ?2, ?3)",
                         params![id, var, value],
                     )
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
                 };
                 insert(id_of("web")?, "CERT", &"v".repeat(ENV_VALUE_MAX_CHARS + 1))?;
                 let crowded = id_of("crowded")?;
@@ -758,7 +952,7 @@ mod tests {
                     "UPDATE processes SET name = ?1, name_key = ?1 WHERE name = 'api'",
                     params![overlong],
                 )
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -844,7 +1038,7 @@ mod tests {
             .unwrap();
         let read_after = |sql: &str| {
             store
-                .write(|conn| conn.execute_batch(sql).map_err(db_error))
+                .write(|conn| conn.execute_batch(sql).map_err(StoreError::sqlite))
                 .unwrap();
             store.stack(&root).unwrap_err().to_string()
         };
@@ -880,7 +1074,7 @@ mod tests {
                          UPDATE process_ports SET port = {port};
                          PRAGMA ignore_check_constraints = OFF;"
                     ))
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
                 })
                 .unwrap();
 
@@ -911,7 +1105,7 @@ mod tests {
                      SELECT (SELECT id FROM processes WHERE name = 'web'), port FROM n",
                     params![i64::try_from(added).unwrap()],
                 )
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -1003,7 +1197,7 @@ mod tests {
         let check = |kind: &str, target: &str| {
             ReadyCheck::builder()
                 .probe(ReadyProbe::from_stored(kind, target).unwrap())
-                .timeout(positive_from_millis(READY_TIMEOUT, 60_000).unwrap())
+                .timeout(Field(READY_TIMEOUT).positive(60_000).unwrap())
                 .build()
         };
         let regex = check("regex", r"ready in \d+ms");
@@ -1083,7 +1277,7 @@ mod tests {
         store
             .write(|conn| {
                 conn.execute("UPDATE processes SET icon = 'cobol'", [])
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -1463,7 +1657,7 @@ mod tests {
         store
             .read(|conn| {
                 conn.query_row("SELECT count(*) FROM process_ports", [], |row| row.get(0))
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
             })
             .unwrap()
     }
@@ -1516,6 +1710,160 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(store.project_at(&root).unwrap(), None);
+    }
+
+    /// The start order naming `raw`, in that order.
+    fn after(raw: &[&str]) -> StartAfter {
+        StartAfter::listed(raw.iter().map(|target| name(target))).unwrap()
+    }
+
+    /// The `process_after` rows left in the database.
+    fn after_rows(store: &SqliteStore) -> i64 {
+        store
+            .read(|conn| {
+                conn.query_row("SELECT count(*) FROM process_after", [], |row| row.get(0))
+                    .map_err(StoreError::sqlite)
+            })
+            .unwrap()
+    }
+
+    /// The start order of the process `process` in the project at `root`.
+    fn after_of_process(store: &SqliteStore, root: &ProjectRoot, process: &str) -> StartAfter {
+        store
+            .stack(root)
+            .unwrap()
+            .unwrap()
+            .require(&name(process))
+            .unwrap()
+            .after()
+            .clone()
+    }
+
+    /// A start order reads back in the order it was listed; a change
+    /// replaces it, an empty one clears it, and its rows go with the process.
+    #[test]
+    fn a_start_order_round_trips_in_its_order_and_goes_with_its_process() {
+        let (store, scratch) = fresh_store();
+        let root = root(&scratch);
+        for (process, waits_on) in [("db", &[][..]), ("cache", &[]), ("api", &["db", "cache"])] {
+            store
+                .add_process(
+                    &root,
+                    &spec(process, "true").with_after(after(waits_on)),
+                    &Author::human(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            after_of_process(&store, &root, "api"),
+            after(&["db", "cache"])
+        );
+        assert_eq!(after_rows(&store), 2);
+
+        let reorder = ProcessChange::builder()
+            .after(Some(after(&["cache", "db"])))
+            .build();
+        store
+            .change_process(&root, &name("api"), &reorder, &Author::human())
+            .unwrap();
+        assert_eq!(
+            after_of_process(&store, &root, "api"),
+            after(&["cache", "db"])
+        );
+
+        let clear = ProcessChange::builder()
+            .after(Some(StartAfter::default()))
+            .build();
+        assert!(
+            store
+                .change_process(&root, &name("api"), &clear, &Author::human())
+                .unwrap()
+                .changed()
+        );
+        assert!(after_of_process(&store, &root, "api").is_empty());
+        assert_eq!(after_rows(&store), 0);
+
+        store
+            .change_process(&root, &name("api"), &reorder, &Author::human())
+            .unwrap();
+        assert!(store.remove_project(&root).unwrap());
+        assert_eq!(after_rows(&store), 0);
+    }
+
+    /// A write naming a process the project lacks, or closing a loop, is
+    /// refused and leaves the stack as it was; a process others start after
+    /// is not removed while they name it, nor dropped by an import.
+    #[test]
+    fn a_write_breaking_the_start_order_is_refused_and_rolled_back() {
+        let (store, scratch) = fresh_store();
+        let root = root(&scratch);
+        store
+            .add_process(&root, &spec("db", "true"), &Author::human())
+            .unwrap();
+        store
+            .add_process(
+                &root,
+                &spec("api", "true").with_after(after(&["db"])),
+                &Author::human(),
+            )
+            .unwrap();
+
+        let unknown = store
+            .add_process(
+                &root,
+                &spec("web", "true").with_after(after(&["dbb"])),
+                &Author::human(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                unknown,
+                ConfigError::StartOrder(StartOrderError::Unknown { .. })
+            ),
+            "{unknown:?}"
+        );
+        assert_eq!(store.stack(&root).unwrap().unwrap().names(), [
+            name("db"),
+            name("api")
+        ]);
+
+        let looped = ProcessChange::builder()
+            .after(Some(after(&["api"])))
+            .build();
+        let refused = store
+            .change_process(&root, &name("db"), &looped, &Author::human())
+            .unwrap_err();
+        assert!(
+            matches!(&refused, ConfigError::StartOrder(StartOrderError::Cycle { names }) if names == &[name("db"), name("api")]),
+            "{refused:?}"
+        );
+        assert!(after_of_process(&store, &root, "db").is_empty());
+
+        let needed = store
+            .remove_process(&root, &name("db"), &Author::human())
+            .unwrap_err();
+        assert_eq!(
+            needed.to_string(),
+            "'db' is in the after of 'api'; take it out of there before removing it"
+        );
+        let dropped = store
+            .import(
+                &root,
+                &[spec("api", "true").with_after(after(&["db"]))],
+                ImportMode::Replace,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                dropped,
+                ConfigError::StartOrder(StartOrderError::Unknown { .. })
+            ),
+            "{dropped:?}"
+        );
+        assert_eq!(store.stack(&root).unwrap().unwrap().names(), [
+            name("db"),
+            name("api")
+        ]);
     }
 
     /// Declared ports read back ascending whatever order they were given in,

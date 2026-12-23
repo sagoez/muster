@@ -1,10 +1,4 @@
-use std::path::Path;
-
-use super::{
-    candidate::Candidate,
-    detect_source::DetectSource,
-    source_file::{any_exists, candidate},
-};
+use super::{candidate::Candidate, detect_source::DetectSource, source_folder::SourceFolder};
 
 /// The Compose file names `docker compose` looks for.
 const COMPOSE_FILES: &[&str] = &[
@@ -18,13 +12,15 @@ const COMPOSE_NAME: &str = "compose";
 /// The command that brings the Compose stack up in the foreground.
 const COMPOSE_UP: &str = "docker compose up";
 
-/// One suggested candidate running the Compose stack, when a Compose file
-/// is present.
-pub fn detect(root: &Path) -> Vec<Candidate> {
-    if !any_exists(root, COMPOSE_FILES) {
-        return Vec::new();
+impl SourceFolder<'_> {
+    /// One suggested candidate running the Compose stack, when a Compose file
+    /// is present.
+    pub fn compose_stack(self) -> Vec<Candidate> {
+        if !self.any_exists(COMPOSE_FILES) {
+            return Vec::new();
+        }
+        Candidate::offered(DetectSource::Compose, COMPOSE_NAME, COMPOSE_UP)
+            .into_iter()
+            .collect()
     }
-    candidate(COMPOSE_NAME, COMPOSE_UP, DetectSource::Compose, true)
-        .into_iter()
-        .collect()
 }

@@ -18,8 +18,7 @@ use muster_domain::{
     value::{OutputCursor, Pid},
 };
 use muster_protocol::holder::{
-    ClientMessage, ClientRole, HolderControl, HolderError, ServedScreen, client::greet, log_end,
-    read_log_range,
+    ClientMessage, ClientRole, HolderControl, HolderError, ProcessLog, ServedScreen, client::greet,
 };
 
 use crate::holder_client::{
@@ -219,7 +218,8 @@ impl HolderHandle {
             self.log_end.offset().saturating_sub(BACKLOG_MAX_BYTES),
         ));
         if from < self.log_end {
-            self.backlog = read_log_range(&log, from, self.log_end, BACKLOG_MAX_BYTES)
+            self.backlog = ProcessLog::at(&log)
+                .range(from, self.log_end, BACKLOG_MAX_BYTES)
                 .ok()
                 .filter(|(_, bytes)| !bytes.is_empty());
         }
@@ -283,7 +283,9 @@ impl ProcessHandle for HolderHandle {
     /// Reads the end of the holder's log, which the holder writes before it
     /// forwards the same output.
     fn output_end(&self) -> Option<OutputCursor> {
-        self.log.as_deref().and_then(|log| log_end(log).ok())
+        self.log
+            .as_deref()
+            .and_then(|log| ProcessLog::at(log).end().ok())
     }
 
     /// The backlog a fresh launch read as it connected; an adopting handle
@@ -389,9 +391,6 @@ mod tests {
     const SCREEN: &[u8] = b"screen";
     /// How long a reader that should report nothing is watched.
     const QUIET: Duration = Duration::from_millis(300);
-    /// How long a dying holder's listener outlives its supervisor connection,
-    /// well within [`SERVING_PROBE`].
-    const LISTENER_LINGER: Duration = Duration::from_millis(100);
     /// Input sent at once to a holder that never reads, far past what the
     /// socket buffers.
     const FLOOD_BYTES: usize = 4 * 1024 * 1024;
@@ -611,35 +610,6 @@ mod tests {
         .unwrap();
 
         holder.shutdown(Shutdown::Both).unwrap();
-
-        assert!(matches!(
-            outputs.recv_timeout(WAIT),
-            Ok(ProcessOutput::Unreadable(reason)) if reason == HOLDER_LOST
-        ));
-    }
-
-    /// A holder killed mid-exit, whose connection closed before its listener,
-    /// is still reported lost once the exit closes the listener too, though a
-    /// connect probe reached the listener first.
-    #[test]
-    fn a_holder_whose_listener_outlives_the_connection_briefly_is_lost() {
-        let scratch = short_scratch(SCRATCH_PREFIX);
-        let socket = scratch.path().join("holder.sock");
-        let dying = UnixListener::bind(&socket).unwrap();
-        let (service, holder) = greeted_pair();
-        let (sender, outputs) = unbounded();
-        let _handle = HolderHandle::supervise(
-            service,
-            &socket,
-            None,
-            Box::new(ChannelSink::new(sender)),
-            WAIT,
-        )
-        .unwrap();
-
-        holder.shutdown(Shutdown::Both).unwrap();
-        thread::sleep(LISTENER_LINGER);
-        drop(dying);
 
         assert!(matches!(
             outputs.recv_timeout(WAIT),

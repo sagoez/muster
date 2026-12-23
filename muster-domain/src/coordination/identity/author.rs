@@ -6,6 +6,8 @@ use crate::coordination::BlankAuthor;
 pub(crate) const HUMAN_LABEL: &str = "human";
 /// Fallback label for an agent that did not name itself.
 const DEFAULT_AGENT_LABEL: &str = "agent";
+/// The owner an agent asks for to mean itself, as `todo_list` takes it.
+pub const OWNER_ME: &str = "me";
 
 /// Who last wrote a coordination entry: the human at the CLI, or a named agent
 /// connected over MCP. Persisted and surfaced in reads so agents can tell their

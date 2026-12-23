@@ -1,6 +1,5 @@
 use std::{
     cmp::Ordering,
-    fmt::Display,
     fs::{OpenOptions, Permissions},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
@@ -9,20 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use muster_domain::{
-    config::ConfigError,
-    value::{EpochNanos, EpochSeconds, PositiveDuration, StopGrace},
-};
+use muster_domain::config::ConfigError;
 use muster_os::private_dir::{prepare_state_dir, state_dir};
-use rusqlite::{
-    Connection, Error as SqliteError, ErrorCode, OpenFlags, Result as SqliteResult,
-    TransactionBehavior,
-};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Result as SqliteResult, TransactionBehavior};
 
-use super::{StoreError, existing_database::ExistingDatabase, state::refusal::Refusal};
+use super::{StoreError, existing_database::ExistingDatabase, sql::Field};
 
-/// Nanoseconds in a millisecond, for rounding a stored duration up.
-const NANOS_PER_MILLI: u128 = 1_000_000;
 /// The database file under muster's state directory.
 pub const DATABASE_FILE: &str = "muster.db";
 /// How long a connection waits for another process's write lock before
@@ -57,7 +48,15 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0010_pending_idle_stops.sql"),
     include_str!("migrations/0011_registered_ns.sql"),
     include_str!("migrations/0012_process_icon.sql"),
-    include_str!("migrations/0013_process_settles.sql"),
+    include_str!("migrations/0013_process_after.sql"),
+    include_str!("migrations/0014_mailbox.sql"),
+    include_str!("migrations/0015_mail_wake.sql"),
+    include_str!("migrations/0016_todo_waiters.sql"),
+    include_str!("migrations/0017_ledger.sql"),
+    include_str!("migrations/0018_wake_log.sql"),
+    include_str!("migrations/0019_message_audience.sql"),
+    include_str!("migrations/0020_ledger_sync.sql"),
+    include_str!("migrations/0021_jira_site.sql"),
 ];
 
 /// The one SQLite database holding projects, processes, settings and
@@ -107,15 +106,17 @@ impl SqliteStore {
                 path: path.to_path_buf(),
                 source,
             })?;
-        let mut conn = Connection::open(path).map_err(db_error)?;
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(db_error)?;
-        switch_to_wal(&conn).map_err(db_error)?;
-        migrate(&mut conn)?;
+        let mut conn = Connection::open(path).map_err(StoreError::sqlite)?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(StoreError::sqlite)?;
+        Self::switch_to_wal(&conn).map_err(StoreError::sqlite)?;
+        Self::migrate(&mut conn)?;
         Ok(Self::over(conn))
     }
 
     /// What the database at `path` holds, opened read-only when it is at the
-    /// current schema, creating and migrating nothing.
+    /// current schema, creating no database and migrating nothing; SQLite may
+    /// still leave its `-wal` and `-shm` files beside a WAL database.
     ///
     /// # Errors
     /// Returns [`ConfigError::UnsupportedSchema`] for a database a newer
@@ -128,12 +129,89 @@ impl SqliteStore {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(db_error)?;
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(db_error)?;
-        if pending_from(&conn)?.is_some() {
+        .map_err(StoreError::sqlite)?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(StoreError::sqlite)?;
+        if Self::pending_from(&conn)?.is_some() {
             return Ok(ExistingDatabase::Older);
         }
         Ok(ExistingDatabase::Current(Self::over(conn)))
+    }
+
+    /// Applies every pending migration in one immediate transaction, so two
+    /// processes opening a fresh database serialize and the second sees the
+    /// version the first wrote. A current database is only read, so an open never
+    /// waits on another process's write.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::UnsupportedSchema`] when the database is newer than
+    /// [`MIGRATIONS`], or a storage failure when a migration fails.
+    fn migrate(conn: &mut Connection) -> Result<(), ConfigError> {
+        if Self::pending_from(conn)?.is_none() {
+            return Ok(());
+        }
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::sqlite)?;
+        let Some(applied) = Self::pending_from(&transaction)? else {
+            return Ok(());
+        };
+        for (index, migration) in MIGRATIONS.iter().enumerate().skip(applied) {
+            transaction
+                .execute_batch(migration)
+                .map_err(StoreError::sqlite)?;
+            transaction
+                .pragma_update(None, USER_VERSION, Field(USER_VERSION).integer(index + 1)?)
+                .map_err(StoreError::sqlite)?;
+        }
+        transaction.commit().map_err(StoreError::sqlite)
+    }
+
+    /// How many migrations `conn`'s database has applied when some are pending,
+    /// or `None` when it is current.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::UnsupportedSchema`] when the database is newer than
+    /// [`MIGRATIONS`], or a storage failure when the version cannot be
+    /// read.
+    fn pending_from(conn: &Connection) -> Result<Option<usize>, ConfigError> {
+        let latest = MIGRATIONS.len();
+        let found: u32 = conn
+            .pragma_query_value(None, USER_VERSION, |row| row.get(0))
+            .map_err(StoreError::sqlite)?;
+        let applied =
+            usize::try_from(found).map_err(|error| Field(USER_VERSION).refused(&error))?;
+        match applied.cmp(&latest) {
+            Ordering::Less => Ok(Some(applied)),
+            Ordering::Equal => Ok(None),
+            Ordering::Greater => Err(ConfigError::UnsupportedSchema {
+                found,
+                supported: u32::try_from(latest)
+                    .map_err(|error| Field(USER_VERSION).refused(&error))?,
+            }),
+        }
+    }
+
+    /// Runs [`CONNECTION_PRAGMAS`], retrying while another opener holds the lock
+    /// for at most [`BUSY_TIMEOUT`]. Two connections switching one fresh file to
+    /// WAL at once deadlock on its lock, so SQLite fails one of them busy at once
+    /// rather than calling the busy handler.
+    ///
+    /// # Errors
+    /// Returns the driver's error, or the busy error once the time is up.
+    fn switch_to_wal(conn: &Connection) -> SqliteResult<()> {
+        let deadline = Instant::now() + BUSY_TIMEOUT;
+        loop {
+            match conn.execute_batch(CONNECTION_PRAGMAS) {
+                Err(error)
+                    if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(BUSY_RETRY);
+                },
+                outcome => return outcome,
+            }
+        }
     }
 
     /// The store sharing `conn`.
@@ -153,7 +231,7 @@ impl SqliteStore {
         work: impl FnOnce(&Connection) -> Result<T, ConfigError>,
     ) -> Result<T, ConfigError> {
         let mut conn = self.lock()?;
-        let transaction = conn.transaction().map_err(db_error)?;
+        let transaction = conn.transaction().map_err(StoreError::sqlite)?;
         work(&transaction)
     }
 
@@ -170,9 +248,9 @@ impl SqliteStore {
         let mut conn = self.lock()?;
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
+            .map_err(StoreError::sqlite)?;
         let value = work(&transaction)?;
-        transaction.commit().map_err(db_error)?;
+        transaction.commit().map_err(StoreError::sqlite)?;
         Ok(value)
     }
 
@@ -186,193 +264,30 @@ impl SqliteStore {
     }
 }
 
-/// Applies every pending migration in one immediate transaction, so two
-/// processes opening a fresh database serialize and the second sees the
-/// version the first wrote. A current database is only read, so an open never
-/// waits on another process's write.
-///
-/// # Errors
-/// Returns [`ConfigError::UnsupportedSchema`] when the database is newer than
-/// [`MIGRATIONS`], or a storage failure when a migration fails.
-fn migrate(conn: &mut Connection) -> Result<(), ConfigError> {
-    if pending_from(conn)?.is_none() {
-        return Ok(());
-    }
-    let transaction = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db_error)?;
-    let Some(applied) = pending_from(&transaction)? else {
-        return Ok(());
-    };
-    for (index, migration) in MIGRATIONS.iter().enumerate().skip(applied) {
-        transaction.execute_batch(migration).map_err(db_error)?;
-        transaction
-            .pragma_update(None, USER_VERSION, column_integer(USER_VERSION, index + 1)?)
-            .map_err(db_error)?;
-    }
-    transaction.commit().map_err(db_error)
-}
-
-/// How many migrations `conn`'s database has applied when some are pending,
-/// or `None` when it is current.
-///
-/// # Errors
-/// Returns [`ConfigError::UnsupportedSchema`] when the database is newer than
-/// [`MIGRATIONS`], or a storage failure when the version cannot be
-/// read.
-fn pending_from(conn: &Connection) -> Result<Option<usize>, ConfigError> {
-    let latest = MIGRATIONS.len();
-    let found: u32 = conn
-        .pragma_query_value(None, USER_VERSION, |row| row.get(0))
-        .map_err(db_error)?;
-    let applied = usize::try_from(found).map_err(|error| refused(USER_VERSION, &error))?;
-    match applied.cmp(&latest) {
-        Ordering::Less => Ok(Some(applied)),
-        Ordering::Equal => Ok(None),
-        Ordering::Greater => Err(ConfigError::UnsupportedSchema {
-            found,
-            supported: u32::try_from(latest).map_err(|error| refused(USER_VERSION, &error))?,
-        }),
-    }
-}
-
-/// Runs [`CONNECTION_PRAGMAS`], retrying while another opener holds the lock
-/// for at most [`BUSY_TIMEOUT`]. Two connections switching one fresh file to
-/// WAL at once deadlock on its lock, so SQLite fails one of them busy at once
-/// rather than calling the busy handler.
-///
-/// # Errors
-/// Returns the driver's error, or the busy error once the time is up.
-fn switch_to_wal(conn: &Connection) -> SqliteResult<()> {
-    let deadline = Instant::now() + BUSY_TIMEOUT;
-    loop {
-        match conn.execute_batch(CONNECTION_PRAGMAS) {
-            Err(error)
-                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
-                    && Instant::now() < deadline =>
-            {
-                thread::sleep(BUSY_RETRY);
-            },
-            outcome => return outcome,
-        }
-    }
-}
-
-/// Maps a driver error to the domain error, keeping `rusqlite` out of the
-/// domain.
-pub(super) fn db_error(error: SqliteError) -> ConfigError {
-    StoreError::Sqlite(error).into()
-}
-
-/// The error for a stored value the domain refuses, saying why in words: the
-/// row was edited by hand or written by a different muster.
-pub(super) fn corrupt(what: &str, reason: impl Display) -> ConfigError {
-    ConfigError::CorruptRow {
-        what: what.to_string(),
-        reason: reason.to_string(),
-    }
-}
-
-/// As [`corrupt`], for a validator's `error`, whose own text names a Rust
-/// type: the reason is the plain sentence its [`Refusal`] reads as.
-pub(super) fn refused(what: &str, error: &impl Refusal) -> ConfigError {
-    corrupt(what, error.reason())
-}
-
-/// `value` as the integer SQLite stores.
-///
-/// # Errors
-/// Returns [`ConfigError::TooLarge`] naming `what` when it does not fit.
-pub(super) fn column_integer(what: &str, value: impl TryInto<i64>) -> Result<i64, ConfigError> {
-    value.try_into().map_err(|_| ConfigError::TooLarge {
-        what: what.to_string(),
-    })
-}
-
-/// `duration` as whole milliseconds, rounded up so a positive duration never
-/// stores as zero.
-///
-/// # Errors
-/// Returns [`ConfigError::TooLarge`] naming `what` when it does not fit.
-pub(super) fn duration_millis(what: &str, duration: Duration) -> Result<i64, ConfigError> {
-    column_integer(what, duration.as_nanos().div_ceil(NANOS_PER_MILLI))
-}
-
-/// The duration a millisecond column holds.
-///
-/// # Errors
-/// Returns [`ConfigError::CorruptRow`] naming `what` when it is negative.
-pub(super) fn duration_from_millis(what: &str, millis: i64) -> Result<Duration, ConfigError> {
-    u64::try_from(millis)
-        .map_err(|error| refused(what, &error))
-        .map(Duration::from_millis)
-}
-
-/// The positive duration a millisecond column holds.
-///
-/// # Errors
-/// Returns [`ConfigError::CorruptRow`] naming `what` when it is not positive.
-pub(super) fn positive_from_millis(
-    what: &str,
-    millis: i64,
-) -> Result<PositiveDuration, ConfigError> {
-    PositiveDuration::try_new(duration_from_millis(what, millis)?)
-        .map_err(|error| refused(what, &error))
-}
-
-/// The stop grace a millisecond column holds.
-///
-/// # Errors
-/// Returns [`ConfigError::CorruptRow`] naming `what` when it is not a grace
-/// muster accepts.
-pub(super) fn grace_from_millis(what: &str, millis: i64) -> Result<StopGrace, ConfigError> {
-    StopGrace::try_new(duration_from_millis(what, millis)?).map_err(|error| refused(what, &error))
-}
-
-/// `at` as a seconds column holds it, held at the latest second SQLite can
-/// store.
-pub(super) fn epoch_param(at: EpochSeconds) -> i64 {
-    i64::try_from(at.into_inner()).unwrap_or(i64::MAX)
-}
-
-/// The moment a seconds column holds.
-///
-/// # Errors
-/// Returns [`ConfigError::CorruptRow`] naming `what` when it is negative.
-pub(super) fn epoch_from_secs(what: &str, secs: i64) -> Result<EpochSeconds, ConfigError> {
-    u64::try_from(secs)
-        .map(EpochSeconds::new)
-        .map_err(|error| refused(what, &error))
-}
-
-/// `at` as a nanoseconds column holds it, held at the latest nanosecond
-/// SQLite can store.
-pub(super) fn nanos_param(at: EpochNanos) -> i64 {
-    i64::try_from(at.into_inner()).unwrap_or(i64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use std::{fs, thread};
 
     use muster_domain::{
         config::SettingChange,
-        coordination::Author,
+        coordination::{Author, MessageKind},
         port::{
-            CoordinationStore, ProjectStore, RaisedEdits, RunHistory, SettingsReader,
+            CoordinationStore, Mailbox, ProjectStore, RaisedEdits, RunHistory, SettingsReader,
             SettingsStore, StackEditLog, StackReader, StackStore,
         },
-        process::StopSignal,
-        value::{COMMAND_MAX_CHARS, CommandLine, EnvName, ProcessName, ProjectRoot, StackRevision},
+        value::{EpochNanos, ProjectRoot, StackRevision},
     };
+    use muster_os::clock::epoch_now;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::test_support::spec;
+    use crate::{sql::BindInteger, test_support::spec};
 
     /// The schema version the stack edit log shipped at, the last before the
     /// setting edits, lock sessions and service records.
     const EDIT_LOG_SCHEMA: usize = 4;
+    /// The schema version mail wakes shipped at, the last before todo waits.
+    const MAIL_WAKE_SCHEMA: usize = 15;
     /// The schema version the ended sessions shipped at, the last before idle
     /// stop and declared ports.
     const ENDED_SESSIONS_SCHEMA: usize = 8;
@@ -499,6 +414,36 @@ mod tests {
             Some(StackRevision::new(1))
         );
         assert!(current(&path).is_some());
+    }
+
+    /// A database at the mail wake schema migrates to todo waits, its mail
+    /// read back as mail.
+    #[test]
+    fn a_mail_wake_schema_database_migrates_its_messages_as_mail() {
+        let scratch = TempDir::new().unwrap();
+        let path = scratch.path().join(DATABASE_FILE);
+        let before = Connection::open(&path).unwrap();
+        for migration in &MIGRATIONS[..MAIL_WAKE_SCHEMA] {
+            before.execute_batch(migration).unwrap();
+        }
+        before
+            .pragma_update(None, USER_VERSION, MAIL_WAKE_SCHEMA as u32)
+            .unwrap();
+        before
+            .execute(
+                "INSERT INTO messages (sender, recipient, body, sent_at) \
+                 VALUES ('human', 'waiter', 'hi', ?1)",
+                [epoch_now().bound()],
+            )
+            .unwrap();
+        drop(before);
+
+        let store = SqliteStore::open(&path).unwrap();
+
+        assert_eq!(user_version(&path), MIGRATIONS.len() as u32);
+        let kept = store.messages(None, None, 10).unwrap();
+        assert_eq!(kept.entries().len(), 1);
+        assert_eq!(*kept.entries()[0].kind(), MessageKind::Mail);
     }
 
     /// A database at the schema the stack edit log shipped with migrates
@@ -684,104 +629,6 @@ mod tests {
                 if found == newer && supported == MIGRATIONS.len() as u32
         ));
         assert_eq!(user_version(&path), newer);
-    }
-
-    /// A sub-millisecond duration, such as a write time, is stored rounded
-    /// up, never as zero, and a non-positive stored grace is refused.
-    #[test]
-    fn a_grace_rounds_up_to_whole_milliseconds() {
-        let millis = |nanos| duration_millis("grace", Duration::from_nanos(nanos)).unwrap();
-
-        assert_eq!(millis(1_500_000), 2);
-        assert_eq!(millis(1), 1);
-        assert_eq!(
-            grace_from_millis("grace", 5000).unwrap().into_inner(),
-            Duration::from_secs(5)
-        );
-        assert!(grace_from_millis("grace", 0).is_err());
-        assert!(grace_from_millis("grace", -1).is_err());
-        assert!(matches!(
-            grace_from_millis("grace", 3_600_001),
-            Err(ConfigError::CorruptRow { .. })
-        ));
-        assert!(positive_from_millis("timeout", 0).is_err());
-    }
-
-    /// A stored value a validator refuses reads as a sentence naming the
-    /// field, never the validator's type or test.
-    #[test]
-    fn a_refused_value_reads_as_a_sentence_naming_the_field() {
-        let reason = |error: ConfigError| error.to_string();
-
-        assert_eq!(
-            reason(refused(
-                "process name",
-                &ProcessName::try_new("  ").unwrap_err()
-            )),
-            "stored process name is invalid: it is empty"
-        );
-        let unsafe_name = reason(refused(
-            "process name",
-            &ProcessName::try_new("a\u{7}").unwrap_err(),
-        ));
-        assert_eq!(
-            unsafe_name,
-            "stored process name is invalid: it holds a control or format character"
-        );
-        assert_eq!(
-            reason(refused(
-                "variable name",
-                &EnvName::try_new("MUSTER_PORT").unwrap_err()
-            )),
-            "stored variable name is invalid: it is empty, holds '=' or NUL, or starts with MUSTER_"
-        );
-        assert_eq!(
-            reason(refused(
-                "default stop grace",
-                &StopGrace::try_new(Duration::from_micros(1500)).unwrap_err()
-            )),
-            "stored default stop grace is invalid: it is not a positive whole number of \
-             milliseconds up to the longest grace"
-        );
-        assert_eq!(
-            reason(refused(
-                "command",
-                &CommandLine::try_new("x".repeat(COMMAND_MAX_CHARS + 1)).unwrap_err()
-            )),
-            "stored command is invalid: it is longer than muster allows"
-        );
-        assert_eq!(
-            reason(refused("lock count", &usize::try_from(-1_i64).unwrap_err())),
-            "stored lock count is invalid: it is out of range"
-        );
-        let signal = reason(refused(
-            "stop signal",
-            &"nope".parse::<StopSignal>().unwrap_err(),
-        ));
-        assert_eq!(
-            signal,
-            "stored stop signal is invalid: it is not one muster knows"
-        );
-        for text in [&unsafe_name, &signal] {
-            assert!(
-                !text.contains("predicate") && !text.contains("Matching"),
-                "{text}"
-            );
-        }
-    }
-
-    /// A duration too long for a millisecond column is refused, never
-    /// wrapped.
-    #[test]
-    fn a_duration_too_large_to_store_is_refused() {
-        assert!(matches!(
-            duration_millis("timeout", Duration::MAX),
-            Err(ConfigError::TooLarge { .. })
-        ));
-        assert!(matches!(
-            column_integer("size", u64::MAX),
-            Err(ConfigError::TooLarge { .. })
-        ));
     }
 
     /// Opening a current database and reading it never wait on another

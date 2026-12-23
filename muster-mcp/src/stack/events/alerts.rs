@@ -2,9 +2,10 @@
 //! process call, without polling: per connection, the last event seen in
 //! each project, and which later events are worth an alert.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
-use muster_domain::value::ProjectRoot;
+use muster_client::ServiceClient;
+use muster_domain::{project::Project, value::ProjectRoot};
 use muster_protocol::service::{EventKind, EventPage, EventSeq};
 
 use super::{alerts_view::AlertsView, event_view::EventView};
@@ -26,6 +27,19 @@ pub struct Alerts {
 }
 
 impl Alerts {
+    /// The alerts of `project` this connection has not heard, reading events
+    /// without waiting. A failed read leaves them for the next call.
+    pub fn unheard(&self, client: &ServiceClient, project: &Project) -> AlertsView {
+        let since = self.since(project.root());
+        match client
+            .for_project(project)
+            .events(since, &ALERT_KINDS, Duration::ZERO)
+        {
+            Ok(page) => self.take(project.root(), since, &page),
+            Err(_) => AlertsView::default(),
+        }
+    }
+
     /// The newest event already reported in `project`, or none before the
     /// first call there.
     pub fn since(&self, project: &ProjectRoot) -> Option<EventSeq> {

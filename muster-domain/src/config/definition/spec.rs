@@ -6,7 +6,7 @@ use typed_builder::TypedBuilder;
 
 use crate::{
     config::{
-        ConfigError, DeclaredPorts, Environment, OverCap, ProcessChange, ProcessField,
+        ConfigError, DeclaredPorts, Environment, OverCap, ProcessChange, ProcessField, StartAfter,
         StoredProblem, UnconfinedDir, stays_under_root,
     },
     process::{Process, ProcessIcon, ReadyCheck, RestartPolicy, StopPolicy},
@@ -63,6 +63,10 @@ pub struct ProcessSpec {
     #[getset(get = "pub", set_with = "pub")]
     #[builder(default)]
     ports: DeclaredPorts,
+    /// The processes that must be up before it starts.
+    #[getset(get = "pub", set_with = "pub")]
+    #[builder(default)]
+    after: StartAfter,
 }
 
 impl ProcessSpec {
@@ -112,6 +116,7 @@ impl ProcessSpec {
             stop,
             ready: change.ready().clone().apply(self.ready),
             ports: change.ports().clone().unwrap_or(self.ports),
+            after: change.after().clone().unwrap_or(self.after),
         })
     }
 
@@ -130,6 +135,7 @@ impl ProcessSpec {
                 ProcessField::StopGrace => self.stop.grace_period() != after.stop.grace_period(),
                 ProcessField::Ready => self.ready != after.ready,
                 ProcessField::Ports => self.ports != after.ports,
+                ProcessField::After => self.after != after.after,
             })
             .collect()
     }
@@ -213,6 +219,7 @@ impl ProcessSpec {
             .autostart(self.autostart)
             .ready(self.ready.clone())
             .ports(self.ports.clone())
+            .after(self.after.clone())
             .build()
     }
 }

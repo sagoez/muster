@@ -1,58 +1,20 @@
-use std::{
-    error::Error,
-    io::{self, Write},
-};
+use std::io::{self, Write};
 
 #[cfg(test)]
 use anstream::adapter::strip_str;
 use getset::{CopyGetters, Getters};
-use muster_domain::{coordination::Author, value::printable};
-use muster_os::sanitize::printable_lines;
+use muster_domain::value::printable;
 use typed_builder::TypedBuilder;
-use unicode_width::UnicodeWidthStr;
 
-use super::{
-    columns::Columns,
-    row::Row,
-    row_kind::{RowKind, dimmed},
-};
-
-/// Columns before an author attribution suffix on a listed line.
-const ATTRIBUTION_GAP: &str = "  ";
-
-/// A trailing `(by <name>)` attribution for a coordination entry, or an empty
-/// string when the human wrote it - so a human's own lists stay uncluttered and
-/// an agent's contributions stand out.
-pub(crate) fn attribution(author: &Author) -> String {
-    if author.is_human() {
-        String::new()
-    } else {
-        format!("{ATTRIBUTION_GAP}(by {author})")
-    }
-}
+use super::{columns::Columns, noun::Noun, row::Row, row_kind::RowKind};
 
 /// Separator between the parts of a summary line, and between the facts on
 /// a line.
 pub(crate) const SUMMARY_SEPARATOR: &str = " · ";
-/// Between a mark and its line.
-const MARK_GAP: &str = " ";
-/// Between a padded label and its detail.
-pub(crate) const LABEL_GAP: &str = "  ";
-/// Indent of a dimmed detail line under its mark.
-pub(crate) const NOTE_INDENT: &str = "  ";
 /// Summary word for passing rows.
 const SUMMARY_OK: &str = "ok";
-/// Summary words for advisory rows.
-const SUMMARY_HINT: &str = "hint";
-const SUMMARY_HINTS: &str = "hints";
 /// Summary word for failing rows, the word `ps` counts failed processes by.
 const SUMMARY_FAILED: &str = "failed";
-/// Between a problem's head and its hint on one line of an error message,
-/// and between a held port and the hint that frees it.
-pub(crate) const HINT_SEPARATOR: &str = "; ";
-/// The quotes a name in an error message is wrapped in, inside which a
-/// [`HINT_SEPARATOR`] belongs to the name.
-const QUOTES: [char; 2] = ['\'', '"'];
 
 /// A command's full output: a titled set of rows, an optional summary the
 /// interactive layout closes with, what to run next, and whether the
@@ -95,9 +57,10 @@ impl Report {
         self
     }
 
-    /// Attaches the [`tally`] of its rows as the summary, when there is one.
+    /// Attaches the [`Self::tally`] of its rows as the summary, when there is
+    /// one.
     pub fn with_tally(mut self) -> Self {
-        self.summary = tally(&self.rows).or(self.summary);
+        self.summary = Self::tally(&self.rows).or(self.summary);
         self
     }
 
@@ -113,199 +76,104 @@ impl Report {
         self.failed = failed;
         self
     }
-}
 
-/// A summary counting the labeled `rows` by kind, failed first and zero
-/// counts left out, such as `1 failed · 2 ok`, or `None` when no row is
-/// labeled.
-pub fn tally(rows: &[Row]) -> Option<String> {
-    let count = |kind: RowKind| {
-        rows.iter()
+    /// A summary counting the labeled `rows` by kind, failed first and zero
+    /// counts left out, such as `1 failed · 2 ok`, or `None` when no row is
+    /// labeled.
+    pub fn tally(rows: &[Row]) -> Option<String> {
+        let parts: Vec<String> = [RowKind::Fail, RowKind::Ok, RowKind::Hint]
+            .into_iter()
+            .filter_map(|kind| Self::counted(rows, kind))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(SUMMARY_SEPARATOR))
+    }
+
+    /// How many of `rows` are labeled and of `kind`, in the summary's words,
+    /// or `None` when there are none or the summary leaves the kind out.
+    fn counted(rows: &[Row], kind: RowKind) -> Option<String> {
+        let count = rows
+            .iter()
             .filter(|row| row.label().is_some() && row.kind() == kind)
-            .count()
-    };
-    let hints = count(RowKind::Hint);
-    let parts: Vec<String> = [
-        (count(RowKind::Fail), SUMMARY_FAILED),
-        (count(RowKind::Ok), SUMMARY_OK),
-        (hints, plural(hints, SUMMARY_HINT, SUMMARY_HINTS)),
-    ]
-    .into_iter()
-    .filter(|(count, _)| *count > 0)
-    .map(|(count, word)| format!("{count} {word}"))
-    .collect();
-    (!parts.is_empty()).then(|| parts.join(SUMMARY_SEPARATOR))
-}
-
-/// The singular or plural word for a count.
-pub(crate) fn plural<'a>(count: usize, singular: &'a str, many: &'a str) -> &'a str {
-    if count == 1 { singular } else { many }
-}
-
-/// A problem's message split into its head and the hint lines under it:
-/// the first line up to its first `; ` outside quotes, then the rest of that
-/// line and every later line.
-pub fn problem_lines(message: &str) -> (String, Vec<String>) {
-    let mut lines = message.lines();
-    let first = lines.next().unwrap_or_default();
-    let (head, hint) = split_hint(first);
-    let details = hint
-        .into_iter()
-        .chain(lines.map(str::to_string))
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    (head, details)
-}
-
-/// `line` split at its first [`HINT_SEPARATOR`] outside a quoted name, so a
-/// name holding one stays whole. A quote opens a name only at the start of
-/// a word and closes it only at the end of one, so an apostrophe inside a
-/// word, as in `muster's`, opens nothing.
-fn split_hint(line: &str) -> (String, Option<String>) {
-    let mut open: Option<char> = None;
-    let mut previous: Option<char> = None;
-    let mut characters = line.char_indices().peekable();
-    while let Some((at, character)) = characters.next() {
-        let next = characters.peek().map(|(_, next)| *next);
-        match open {
-            Some(quote) if character == quote && next.is_none_or(ends_word) => open = None,
-            Some(_) => {},
-            None if QUOTES.contains(&character) && previous.is_none_or(char::is_whitespace) => {
-                open = Some(character);
-            },
-            None if line[at..].starts_with(HINT_SEPARATOR) => {
-                return (
-                    line[..at].to_string(),
-                    Some(line[at + HINT_SEPARATOR.len()..].to_string()),
-                );
-            },
-            None => {},
+            .count();
+        if count == 0 {
+            return None;
         }
-        previous = Some(character);
+        match kind {
+            RowKind::Fail => Some(format!("{count} {SUMMARY_FAILED}")),
+            RowKind::Ok => Some(format!("{count} {SUMMARY_OK}")),
+            RowKind::Hint => Some(Noun::Hint.counted(count)),
+            RowKind::Idle | RowKind::Plain | RowKind::Dim => None,
+        }
     }
-    (line.to_string(), None)
-}
 
-/// Whether `character` ends a quoted word: a space or punctuation after it.
-fn ends_word(character: char) -> bool {
-    character.is_whitespace() || character.is_ascii_punctuation()
-}
-
-/// Prints a problem to stderr: a red `■`, its head, and its hint dimmed
-/// under it, made printable line by line. anstream strips styling where
-/// stderr cannot show it; a stderr that cannot be written leaves the exit
-/// code to tell.
-pub fn print_error(error: &dyn Error) {
-    let (head, details) = problem_lines(&printable_lines(&error.to_string()));
-    let row = details
-        .into_iter()
-        .fold(Row::unlabeled(RowKind::Fail, head), Row::with_note);
-    let _ = writeln!(
-        anstream::stderr(),
-        "{}",
-        plain_line(&row, Columns::default())
-    );
-}
-
-/// Prints a warning to stderr, made printable, so a command whose output is
-/// data still says something the person should know.
-pub fn print_note(note: &str) {
-    let row = Row::unlabeled(RowKind::Hint, note);
-    let _ = writeln!(
-        anstream::stderr(),
-        "{}",
-        plain_line(&row, Columns::default())
-    );
-}
-
-/// `row`'s label and word padded to `columns`, then its detail; just the
-/// detail without a label.
-pub(crate) fn labeled_text(row: &Row, columns: Columns) -> String {
-    let Some(label) = row.label() else {
-        return row.detail().clone();
-    };
-    let mut text = format!("{label}{}", pad(label, columns.label()));
-    if let Some(word) = row.word() {
-        text.push_str(&format!("{LABEL_GAP}{word}{}", pad(word, columns.word())));
+    /// Writes its rows as styled plain lines, warnings and problems to `err`
+    /// and everything else to `out`, then what to run next to `out`.
+    ///
+    /// # Errors
+    /// Returns the [`io::Error`] of a failed write.
+    pub fn write_split(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        let columns = Columns::of(&self.rows);
+        for row in &self.rows {
+            let stream: &mut dyn Write = if row.kind().on_stderr() {
+                &mut *err
+            } else {
+                &mut *out
+            };
+            Self::write_row(stream, row, columns)?;
+        }
+        self.write_next_step(out)
     }
-    format!("{text}{LABEL_GAP}{}", row.detail())
-        .trim_end()
-        .to_string()
-}
 
-/// The spaces that pad `text` to `width` display columns.
-fn pad(text: &str, width: usize) -> String {
-    " ".repeat(width.saturating_sub(UnicodeWidthStr::width(text)))
-}
-
-/// `row` as styled plain lines: its coloured mark, its label and word padded
-/// to `columns` and its detail, then each note dimmed and indented under
-/// it. An unmarked dim row is dimmed whole.
-pub fn plain_line(row: &Row, columns: Columns) -> String {
-    let text = labeled_text(row, columns);
-    let mut line = match (row.kind().styled_mark(), row.kind()) {
-        (Some(mark), _) => format!("{mark}{MARK_GAP}{text}"),
-        (None, RowKind::Dim) => dimmed(&text),
-        (None, _) => text,
-    };
-    for note in row.notes() {
-        line.push_str(&format!("\n{NOTE_INDENT}{}", dimmed(note)));
+    /// Writes its rows as styled plain lines, then what to run next, all of it
+    /// to `out`, as data a command answers with is.
+    ///
+    /// # Errors
+    /// Returns the [`io::Error`] of a failed write.
+    pub fn write_whole(&self, out: &mut dyn Write) -> io::Result<()> {
+        let columns = Columns::of(&self.rows);
+        for row in &self.rows {
+            Self::write_row(out, row, columns)?;
+        }
+        self.write_next_step(out)
     }
-    line
-}
 
-/// Writes `report`'s rows as styled plain lines, then what to run next: with
-/// `split`, warnings and problems to `err` and everything else to `out`;
-/// otherwise all of it to `out`, as data a command answers with is.
-///
-/// # Errors
-/// Returns the [`io::Error`] of a failed write.
-pub fn write_plain(
-    report: &Report,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    split: bool,
-) -> io::Result<()> {
-    let columns = Columns::of(report.rows());
-    for row in report.rows() {
-        let stream: &mut dyn Write = if split && row.kind().on_stderr() {
-            &mut *err
-        } else {
-            &mut *out
-        };
-        writeln!(stream, "{}", plain_line(row, columns))?;
-        stream.flush()?;
+    /// Writes `row`, padded to `columns`, to `stream` at once.
+    ///
+    /// # Errors
+    /// Returns the [`io::Error`] of a failed write.
+    fn write_row(stream: &mut dyn Write, row: &Row, columns: Columns) -> io::Result<()> {
+        writeln!(stream, "{}", row.plain_line(columns))?;
+        stream.flush()
     }
-    if let Some(step) = report.next_step() {
-        writeln!(out, "{step}")?;
-    }
-    out.flush()
-}
 
-/// The plain layout as one unstyled text, every line in order, as a pipe
-/// joining both streams shows it; what the tests compare.
-#[cfg(test)]
-pub fn plain(report: &Report) -> String {
-    let mut text = Vec::new();
-    let mut sink = io::sink();
-    // Writing to memory cannot fail.
-    let _ = write_plain(report, &mut text, &mut sink, false);
-    strip_str(&String::from_utf8_lossy(&text))
-        .to_string()
-        .trim_end()
-        .to_string()
+    /// Writes what to run next, if anything, to `out`.
+    ///
+    /// # Errors
+    /// Returns the [`io::Error`] of a failed write.
+    fn write_next_step(&self, out: &mut dyn Write) -> io::Result<()> {
+        if let Some(step) = &self.next_step {
+            writeln!(out, "{step}")?;
+        }
+        out.flush()
+    }
+
+    /// The plain layout as one unstyled text, every line in order, as a pipe
+    /// joining both streams shows it; what the tests compare.
+    #[cfg(test)]
+    pub fn plain(&self) -> String {
+        let mut text = Vec::new();
+        // Writing to memory cannot fail.
+        let _ = self.write_whole(&mut text);
+        strip_str(&String::from_utf8_lossy(&text))
+            .to_string()
+            .trim_end()
+            .to_string()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The human writer gets no attribution; an agent gets a `(by name)` suffix.
-    #[test]
-    fn attribution_marks_only_agents() {
-        assert_eq!(attribution(&Author::human()), "");
-        assert_eq!(attribution(&Author::agent("claude")), "  (by claude)");
-    }
 
     /// A report with a row of every kind.
     fn sample() -> Report {
@@ -321,7 +189,7 @@ mod tests {
     /// not.
     fn streams(report: &Report, colour: bool) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        write_plain(report, &mut out, &mut err, true).unwrap();
+        report.write_split(&mut out, &mut err).unwrap();
         let shown = |bytes: Vec<u8>| {
             let text = String::from_utf8(bytes).unwrap();
             if colour {
@@ -338,7 +206,7 @@ mod tests {
     #[test]
     fn plain_layout_is_one_line_per_fact() {
         assert_eq!(
-            plain(&sample()),
+            sample().plain(),
             "◇ config       muster.yml is valid\n▲ completions  not registered\n  muster \
              completions bash\nRun muster doctor again."
         );
@@ -347,7 +215,7 @@ mod tests {
             Row::unlabeled(RowKind::Dim, "run `muster` here to start"),
         ]);
         assert_eq!(
-            plain(&bare),
+            bare.plain(),
             "◇ created muster.yml\nrun `muster` here to start"
         );
     }
@@ -411,41 +279,6 @@ mod tests {
         assert_eq!(unlabeled.with_tally().summary(), &None);
     }
 
-    /// A problem's hint goes under its head, and a quoted name holding the
-    /// separator stays whole.
-    #[test]
-    fn a_problem_heads_and_its_hint_goes_under() {
-        assert_eq!(
-            problem_lines("no registered project is named 'x'; `muster projects` lists them"),
-            ("no registered project is named 'x'".to_string(), vec![
-                "`muster projects` lists them".to_string()
-            ])
-        );
-        assert_eq!(
-            problem_lines("no process 'a; b' in shop; valid names: 'c'"),
-            ("no process 'a; b' in shop".to_string(), vec![
-                "valid names: 'c'".to_string()
-            ])
-        );
-        assert_eq!(
-            problem_lines("could not read /p"),
-            ("could not read /p".to_string(), Vec::new())
-        );
-        assert_eq!(
-            problem_lines("cannot find muster's state directory; set HOME"),
-            ("cannot find muster's state directory".to_string(), vec![
-                "set HOME".to_string()
-            ]),
-            "an apostrophe inside a word opens no quote"
-        );
-        assert_eq!(
-            problem_lines("no project is named 'bob's'; `muster projects` lists them"),
-            ("no project is named 'bob's'".to_string(), vec![
-                "`muster projects` lists them".to_string()
-            ])
-        );
-    }
-
     /// A row or title carrying a process's escape sequence shows it as
     /// text, in either layout.
     #[test]
@@ -457,7 +290,8 @@ mod tests {
 
         assert!(!report.title().chars().any(char::is_control));
         assert!(
-            !plain(&report)
+            !report
+                .plain()
                 .replace('\n', "")
                 .chars()
                 .any(char::is_control)

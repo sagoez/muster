@@ -11,5 +11,5 @@ pub(crate) mod signal_source;
 
 pub use ending_signal::*;
 pub use host_signals::*;
-pub use session_alarm::{SessionAlarm, hold_helper_panic};
+pub use session_alarm::SessionAlarm;
 pub use signal_source::*;

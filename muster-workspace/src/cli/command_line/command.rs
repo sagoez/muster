@@ -8,6 +8,7 @@ use muster_domain::{
 };
 use muster_holder::HOLDER_SUBCOMMAND;
 use muster_protocol::service::endpoint::SERVICE_SUBCOMMAND;
+use strum::{AsRefStr, Display, EnumDiscriminants, EnumIter};
 
 use crate::{
     cli::{
@@ -18,8 +19,8 @@ use crate::{
         config::config_subcommand::ConfigCommand,
         control::{process_args::ProcessArgs, start_args::StartArgs, wait_args::WaitArgs},
         coordination::{
-            kv_command::KvCommand, lock_command::LockCommand, note_command::NoteCommand,
-            todo_command::TodoCommand,
+            kv_command::KvCommand, lock_command::LockCommand, message::MessageCommand,
+            note_command::NoteCommand, todo_command::TodoCommand,
         },
         hook::shell_init::SHELL_INIT_SUBCOMMAND,
         logs::log_filter_args::LogFilterArgs,
@@ -28,13 +29,21 @@ use crate::{
         project::projects_command::ProjectsCommand,
         service::service_command::ServiceCommand,
         stack::{add_args::AddArgs, run_args::RunArgs, set_args::SetArgs},
+        tracker::tracker_command::TrackerCommand,
         transfer::coordination_command::CoordinationCommand,
     },
     shell::{HookShell, SHELL_REPORT_SUBCOMMAND},
 };
 
-/// Subcommands. Absent, muster prints `ps`.
-#[derive(Subcommand)]
+/// Subcommands. Absent, muster prints `ps`. Each one's name is a
+/// [`CommandName`], spelled as clap spells it.
+#[derive(Subcommand, EnumDiscriminants)]
+#[strum_discriminants(
+    name(CommandName),
+    vis(pub),
+    derive(Display, AsRefStr, EnumIter),
+    strum(serialize_all = "kebab-case")
+)]
 pub enum Command {
     /// List this project's processes.
     ///
@@ -314,6 +323,87 @@ pub enum Command {
         #[arg(long, global = true)]
         json: bool,
     },
+    /// List the messages agents sent each other, or send one.
+    #[command(long_about = MessageCommand::long_help())]
+    Message {
+        #[command(subcommand)]
+        command: Option<MessageCommand>,
+        /// List only the messages sent to this agent.
+        #[arg(long)]
+        to: Option<String>,
+        /// Messages one page lists, a default page when not given.
+        #[arg(long)]
+        limit: Option<PageSize>,
+        /// List from after this cursor, the one an earlier page printed.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Show what agents recorded about their work.
+    ///
+    /// Lists the current project's ledger, oldest first: the intent, status,
+    /// decisions and handovers agents wrote, so work can be taken up where
+    /// another left it.
+    Ledger {
+        /// List only the entries of this todo, its thread.
+        #[arg(long)]
+        todo: Option<String>,
+        /// List only the entries this agent wrote.
+        #[arg(long)]
+        agent: Option<String>,
+        /// List only entries of this kind: intent, status, decision or handover.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Entries one page lists.
+        #[arg(long, default_value_t)]
+        limit: PageSize,
+        /// List from after this cursor, the one an earlier page printed.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Show or change where the ledger is sent.
+    ///
+    /// Shows the issue tracker this project's ledger is sent to, and each
+    /// todo linked to an issue with how many of its entries were sent. The
+    /// service sends them in the background while it runs.
+    Tracker {
+        #[command(subcommand)]
+        command: Option<TrackerCommand>,
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Show how recent wakes of agents' mail went.
+    ///
+    /// Lists the newest wakes, each with how far it got: the agent
+    /// prompted, mid-turn, or the user told, and why. The log is the whole
+    /// machine's, so it takes no --project.
+    Wakes {
+        /// Wakes one listing shows, newest first.
+        #[arg(long, default_value_t)]
+        limit: PageSize,
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List git worktrees and whether each can be removed.
+    ///
+    /// Marks every worktree of the project's repository: its own checkout,
+    /// safe (clean, every commit on a remote), dirty, unpushed or in use (a process runs inside), so a
+    /// worktree an agent left behind is removed only when it loses nothing.
+    Worktrees {
+        /// Also remove every worktree judged safe.
+        #[arg(long)]
+        remove: bool,
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Export or restore the shared coordination state.
     ///
     /// Moves this project's notes, todos and key-value entries as portable
@@ -325,13 +415,14 @@ pub enum Command {
         #[arg(long, global = true)]
         json: bool,
     },
-    /// Serve muster to agents over MCP, or register it with one.
+    /// Serve muster to agents over MCP, or set it up with one.
     ///
     /// Runs an MCP server over stdio, spawned as a child process by a
     /// connecting agent. Each call acts on the project containing this
     /// folder, or the one --project or $MUSTER_PROJECT names, unless it names
-    /// another. `muster mcp add` registers the server with Claude Code, Codex
-    /// or Zed.
+    /// another. `muster mcp add` installs muster's plugin, the server with a
+    /// session-start hook running `muster mcp context`, through Claude Code's
+    /// or Codex's own plugin commands, or prints Zed's server entry.
     #[command(args_conflicts_with_subcommands = true)]
     Mcp {
         #[command(subcommand)]
@@ -341,7 +432,8 @@ pub enum Command {
         #[arg(long)]
         print_config: bool,
         /// The agent's id on coordination writes and locks; defaults to
-        /// MUSTER_AGENT, then herdr's pane, then a random session id.
+        /// MUSTER_AGENT, then herdr's pane, then the name its hooks give it from
+        /// the agent's session, then a random session id.
         #[arg(long = "as", value_name = "NAME")]
         agent: Option<String>,
     },
@@ -375,6 +467,7 @@ pub enum Command {
     },
     /// Internal: what the shell hook runs at each prompt to report its shell.
     #[command(name = SHELL_REPORT_SUBCOMMAND, hide = true)]
+    #[strum_discriminants(strum(serialize = "__shell-report"))]
     ShellReport {
         /// The shell's pid.
         #[arg(long, value_parser = pid)]
@@ -397,6 +490,7 @@ pub enum Command {
     },
     /// Internal: runs one process holder from the spec file it is handed.
     #[command(name = HOLDER_SUBCOMMAND, hide = true)]
+    #[strum_discriminants(strum(serialize = "__holder"))]
     Holder {
         /// The holder's spec, written by the launcher and deleted once read.
         #[arg(long, value_name = "PATH")]
@@ -405,5 +499,6 @@ pub enum Command {
     /// Internal: runs this user's service in the current process, unless one
     /// already runs.
     #[command(name = SERVICE_SUBCOMMAND, hide = true)]
+    #[strum_discriminants(strum(serialize = "__service"))]
     RunService,
 }

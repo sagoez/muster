@@ -1,6 +1,5 @@
 ---
 source: muster-workspace/src/cli/command_line/args.rs
-assertion_line: 358
 expression: "helps.join(\"\\n\\n\").replace(env!(\"CARGO_PKG_VERSION\"), VERSION_MARK)"
 ---
 $ muster -h
@@ -35,11 +34,16 @@ Stack:
   projects      List and manage registered projects
 
 Agents and coordination:
-  mcp           Serve muster to agents over MCP, or register it with one
+  mcp           Serve muster to agents over MCP, or set it up with one
   note          Read or write shared notes
   todo          List or manage shared todos
   kv            Read or write shared key-value state
   lock          List agents' locks, or release one
+  message       List the messages agents sent each other, or send one
+  ledger        Show what agents recorded about their work
+  tracker       Show or change where the ledger is sent
+  worktrees     List git worktrees and whether each can be removed
+  wakes         Show how recent wakes of agents' mail went
   coordination  Export or restore the shared coordination state
   notices       Show agents' stack edits and recent failures
 
@@ -330,6 +334,7 @@ Options:
       --ready-http <URL>          Ready once this localhost URL answers below 500; needs --ready-timeout
       --ready-timeout <DURATION>  How long each run may take to become ready, such as `60s`
       --port <PORT>               A TCP port it listens on, checked free before each start (repeatable); on `set`, the ports given replace the stored ones
+      --after <PROCESS>           A process that must be up before it starts: ready, when it has a readiness check, else running (repeatable); starting it starts that one too. On `set`, the processes given replace the stored ones
       --json                      Print the result as JSON
   -h, --help                      Print help (see more with '--help')
 
@@ -355,6 +360,7 @@ Options:
       --unset-env <KEY>           Remove an environment variable (repeatable); one that is not set is left alone
       --no-ready                  Remove the readiness check
       --no-ports                  Remove every declared port
+      --no-after                  Start without waiting on any other process
       --env <KEY=VALUE>           Set an environment variable, `KEY=VALUE` (repeatable)
       --autostart                 Start it with `muster up`
       --no-autostart              Leave it out of `muster up`
@@ -367,6 +373,7 @@ Options:
       --ready-http <URL>          Ready once this localhost URL answers below 500; needs --ready-timeout
       --ready-timeout <DURATION>  How long each run may take to become ready, such as `60s`
       --port <PORT>               A TCP port it listens on, checked free before each start (repeatable); on `set`, the ports given replace the stored ones
+      --after <PROCESS>           A process that must be up before it starts: ready, when it has a readiness check, else running (repeatable); starting it starts that one too. On `set`, the processes given replace the stored ones
       --json                      Print the result as JSON
   -h, --help                      Print help (see more with '--help')
 
@@ -419,7 +426,7 @@ Print one setting's value
 Usage: muster config get [OPTIONS] <KEY>
 
 Arguments:
-  <KEY>  The setting [possible values: desktop-notifications, default-size, detach-key, log-max-size, scrollback, color-scheme, default-autostart, default-restart, default-stop-signal, default-stop-grace, mcp-stack-edits, idle-stop]
+  <KEY>  The setting [possible values: desktop-notifications, default-size, detach-key, log-max-size, scrollback, color-scheme, default-autostart, default-restart, default-stop-signal, default-stop-grace, mcp-stack-edits, idle-stop, mail-trust]
 
 Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
@@ -433,7 +440,7 @@ Change one setting
 Usage: muster config set [OPTIONS] <KEY> <VALUE>
 
 Arguments:
-  <KEY>    The setting [possible values: desktop-notifications, default-size, detach-key, log-max-size, scrollback, color-scheme, default-autostart, default-restart, default-stop-signal, default-stop-grace, mcp-stack-edits, idle-stop]
+  <KEY>    The setting [possible values: desktop-notifications, default-size, detach-key, log-max-size, scrollback, color-scheme, default-autostart, default-restart, default-stop-signal, default-stop-grace, mcp-stack-edits, idle-stop, mail-trust]
   <VALUE>  Its new value, in the form `muster config get` prints
 
 Options:
@@ -645,6 +652,8 @@ Usage: muster todo [OPTIONS] [COMMAND]
 Commands:
   add     Add a new pending todo
   status  Set a todo's status: pending, in-progress, or done
+  link    Link a todo to an issue, whose comments its ledger entries become
+  unlink  Unlink a todo from its issue; comments already sent stay
   rm      Delete a todo by id
   help    Print this message or the help of the given subcommand(s)
 
@@ -682,6 +691,35 @@ Arguments:
 
 Options:
       --force              Change it even though an agent holds it
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help
+
+
+$ muster todo link -h
+Link a todo to an issue, whose comments its ledger entries become
+
+Usage: muster todo link [OPTIONS] <ID> <ISSUE>
+
+Arguments:
+  <ID>     Todo id
+  <ISSUE>  The key of an existing issue, such as ENG-123
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster todo unlink -h
+Unlink a todo from its issue; comments already sent stay
+
+Usage: muster todo unlink [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Todo id
+
+Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
       --json               Print the result as JSON
   -h, --help               Print help
@@ -792,13 +830,172 @@ Options:
   -h, --help               Print help
 
 
+$ muster message -h
+List the messages agents sent each other, or send one
+
+Usage: muster message [OPTIONS] [COMMAND]
+
+Commands:
+  send       Send an agent a message, which its hooks show it
+  broadcast  Send every agent seen lately in the project a message
+  agents     List the agents seen lately, the most recently seen first
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --to <TO>            List only the messages sent to this agent
+      --limit <LIMIT>      Messages one page lists, a default page when not given
+      --cursor <CURSOR>    List from after this cursor, the one an earlier page printed
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster message send -h
+Send an agent a message, which its hooks show it
+
+Usage: muster message send [OPTIONS] <TO> <BODY>
+
+Arguments:
+  <TO>    The agent's name, as `muster message agents` lists it
+  <BODY>  What to tell it
+
+Options:
+      --image <FILE>       An image to go with it: a PNG, JPEG, GIF or WebP file of at most 10 MiB, copied
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster message broadcast -h
+Send every agent seen lately in the project a message
+
+Usage: muster message broadcast [OPTIONS] <BODY>
+
+Arguments:
+  <BODY>  What to tell them
+
+Options:
+      --image <FILE>       An image to go with it: a PNG, JPEG, GIF or WebP file of at most 10 MiB, copied
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster message agents -h
+List the agents seen lately, the most recently seen first
+
+Usage: muster message agents [OPTIONS]
+
+Options:
+      --limit <LIMIT>      Agents listed [default: 50]
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help
+
+
+$ muster ledger -h
+Show what agents recorded about their work
+
+Usage: muster ledger [OPTIONS]
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --todo <TODO>        List only the entries of this todo, its thread
+      --agent <AGENT>      List only the entries this agent wrote
+      --kind <KIND>        List only entries of this kind: intent, status, decision or handover
+      --limit <LIMIT>      Entries one page lists [default: 50]
+      --cursor <CURSOR>    List from after this cursor, the one an earlier page printed
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster tracker -h
+Show or change where the ledger is sent
+
+Usage: muster tracker [OPTIONS] [COMMAND]
+
+Commands:
+  connect     Send this project's ledger to a tracker, for the todos linked to its issues
+  resume      Send again after a pause, once its cause is fixed
+  disconnect  Stop sending the ledger, and unlink every todo
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster tracker connect -h
+Send this project's ledger to a tracker, for the todos linked to its issues
+
+Usage: muster tracker connect [OPTIONS] --team <TEAM> --token-command <TOKEN_COMMAND> <KIND>
+
+Arguments:
+  <KIND>  The tracker [possible values: linear, jira]
+
+Options:
+  -p, --project <PROJECT>              The project to act on, by name or folder
+      --site <SITE>                    The Jira Cloud site, such as acme.atlassian.net. Only Jira takes it
+      --team <TEAM>                    The Linear team or Jira project whose issues todos may be linked to, by the key its issues start with, such as ENG
+      --token-command <TOKEN_COMMAND>  The shell command that prints the tracker's API token
+      --json                           Print the result as JSON
+  -h, --help                           Print help (see more with '--help')
+
+
+$ muster tracker resume -h
+Send again after a pause, once its cause is fixed
+
+Usage: muster tracker resume [OPTIONS]
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help
+
+
+$ muster tracker disconnect -h
+Stop sending the ledger, and unlink every todo
+
+Usage: muster tracker disconnect [OPTIONS]
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster wakes -h
+Show how recent wakes of agents' mail went
+
+Usage: muster wakes [OPTIONS]
+
+Options:
+      --limit <LIMIT>      Wakes one listing shows, newest first [default: 50]
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster worktrees -h
+List git worktrees and whether each can be removed
+
+Usage: muster worktrees [OPTIONS]
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --remove             Also remove every worktree judged safe
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
 $ muster coordination -h
 Export or restore the shared coordination state
 
 Usage: muster coordination [OPTIONS] <COMMAND>
 
 Commands:
-  export  Write this project's scratchpads, todos, and key-values to a YAML file
+  export  Write this project's notes, todos, and key-values to a YAML file
   import  Restore entries from a YAML file, preserving ids, authors, and timestamps. Entries merge; those absent from the file are left alone
   help    Print this message or the help of the given subcommand(s)
 
@@ -809,7 +1006,7 @@ Options:
 
 
 $ muster coordination export -h
-Write this project's scratchpads, todos, and key-values to a YAML file
+Write this project's notes, todos, and key-values to a YAML file
 
 Usage: muster coordination export [OPTIONS] <FILE>
 
@@ -837,25 +1034,26 @@ Options:
 
 
 $ muster mcp -h
-Serve muster to agents over MCP, or register it with one
+Serve muster to agents over MCP, or set it up with one
 
 Usage: muster mcp [OPTIONS]
        muster mcp <COMMAND>
 
 Commands:
-  add     Register muster's MCP server with an agent
-  remove  Unregister muster's MCP server from an agent
-  help    Print this message or the help of the given subcommand(s)
+  add      Set muster up with an agent, through the agent's own plugins
+  remove   Take muster's plugin out of an agent
+  context  Print this project's notes, todos and locks for an agent's session
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
       --print-config       Print the JSON config snippet to add muster to an agent's MCP servers, then exit instead of serving
-      --as <NAME>          The agent's id on coordination writes and locks; defaults to MUSTER_AGENT, then herdr's pane, then a random session id
+      --as <NAME>          The agent's id on coordination writes and locks; defaults to MUSTER_AGENT, then herdr's pane, then the name its hooks give it from the agent's session, then a random session id
   -h, --help               Print help (see more with '--help')
 
 
 $ muster mcp add -h
-Register muster's MCP server with an agent
+Set muster up with an agent, through the agent's own plugins
 
 Usage: muster mcp add [OPTIONS] <AGENT>
 
@@ -864,12 +1062,11 @@ Arguments:
 
 Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
-      --scope <SCOPE>      Claude Code's scope: user (every project, the default for add), local (this folder's project, in your own config) or project (this folder's .mcp.json); remove without it takes the server out of whichever scope holds it. Codex and Zed take servers for the user only [possible values: local, project, user]
   -h, --help               Print help (see more with '--help')
 
 
 $ muster mcp remove -h
-Unregister muster's MCP server from an agent
+Take muster's plugin out of an agent
 
 Usage: muster mcp remove [OPTIONS] <AGENT>
 
@@ -878,7 +1075,16 @@ Arguments:
 
 Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
-      --scope <SCOPE>      Claude Code's scope: user (every project, the default for add), local (this folder's project, in your own config) or project (this folder's .mcp.json); remove without it takes the server out of whichever scope holds it. Codex and Zed take servers for the user only [possible values: local, project, user]
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster mcp context -h
+Print this project's notes, todos and locks for an agent's session
+
+Usage: muster mcp context [OPTIONS]
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
   -h, --help               Print help (see more with '--help')
 
 

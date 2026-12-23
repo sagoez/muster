@@ -2,6 +2,7 @@ use std::io;
 
 use muster_domain::{config::ConfigError, pty::PtyError};
 use muster_mcp::McpError;
+use muster_os::no_state_dir::NoStateDir;
 use muster_protocol::holder::HolderError;
 use muster_service::ServiceError;
 use muster_web::WebError;
@@ -16,6 +17,9 @@ pub enum MusterError {
     /// An I/O failure while driving the terminal or a child process.
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// No state directory can be resolved.
+    #[error(transparent)]
+    NoStateDir(#[from] NoStateDir),
     /// A failure reading or writing muster's stored state.
     #[error(transparent)]
     Config(#[from] ConfigError),

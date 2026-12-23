@@ -1,9 +1,23 @@
 use nutype::nutype;
 
+use crate::text::{ListForm, Mark, ValueList};
+
 /// The longest lock name, in characters.
 pub const LOCK_NAME_MAX_CHARS: usize = 64;
 /// Punctuation a lock name may hold besides lowercase letters and digits.
 const LOCK_NAME_PUNCTUATION: &[char] = &['.', '_', '-'];
+/// The form of a lock name, around its longest length and before the
+/// punctuation it may hold.
+const FORM_HEAD: &str = "1 to ";
+const FORM_TAIL: &str = " of a-z, 0-9, ";
+/// What a lock name may hold, as a refusal states it:
+/// `1 to 64 of a-z, 0-9, '.', '_' and '-'`.
+pub fn lock_name_form() -> String {
+    let punctuation = ValueList::of_values(LOCK_NAME_PUNCTUATION)
+        .marked(Mark::Quote)
+        .written(ListForm::All);
+    format!("{FORM_HEAD}{LOCK_NAME_MAX_CHARS}{FORM_TAIL}{punctuation}")
+}
 
 /// Whether `name` holds only lowercase ASCII letters, digits and `._-`.
 fn is_lock_name(name: &str) -> bool {
@@ -37,5 +51,12 @@ mod tests {
         assert!(LockName::try_new("db reset").is_err());
         assert!(LockName::try_new("a".repeat(LOCK_NAME_MAX_CHARS)).is_ok());
         assert!(LockName::try_new("a".repeat(LOCK_NAME_MAX_CHARS + 1)).is_err());
+    }
+
+    /// The form a refusal states reads from the length and punctuation the
+    /// check enforces.
+    #[test]
+    fn the_form_states_the_length_and_punctuation() {
+        assert_eq!(lock_name_form(), "1 to 64 of a-z, 0-9, '.', '_' and '-'");
     }
 }

@@ -1,6 +1,7 @@
 //! The service's one event loop: the runtime, its events and deps, and the
 //! fixtures its tests share.
 
+mod control_order;
 pub(crate) mod event;
 mod flow;
 #[cfg(test)]

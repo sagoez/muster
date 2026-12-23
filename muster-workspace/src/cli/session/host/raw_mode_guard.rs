@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io, panic,
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
@@ -7,7 +7,7 @@ use muster_os::locked::Locked;
 
 use crate::cli::session::{
     host::{held_terminal::HeldTerminal, host_terminal::HostTerminal},
-    signals::session_alarm::on_session_helper,
+    signals::session_alarm::SessionAlarm,
 };
 
 /// Every terminal a guard holds in raw mode, for the panic hook to give back
@@ -18,7 +18,7 @@ static HELD: Mutex<Vec<Weak<Mutex<HeldTerminal>>>> = Mutex::new(Vec::new());
 /// which a panic's unwind runs too, it returns the terminal to how it found
 /// it: the alternate screen left when it is on it, charset, keyboard, mouse
 /// and other modes back to defaults, the cursor shown, the window title
-/// restored and raw mode off. [`restore_terminals`] does the same from a
+/// restored and raw mode off. [`Self::restore_all`] does the same from a
 /// panic hook, before the panic message is printed.
 pub struct RawModeGuard {
     /// The terminal, shared with the panic hook through [`HELD`].
@@ -76,35 +76,51 @@ impl RawModeGuard {
     fn held(&self) -> MutexGuard<'_, HeldTerminal> {
         self.terminal.locked()
     }
+
+    /// Gives back every terminal a [`RawModeGuard`] still holds, for a panic
+    /// hook to run before the panic is printed. A terminal locked by the
+    /// panicking code is left to its guard's drop.
+    /// A panic on a session's helper thread is left to the session, which ends
+    /// and gives the terminal back itself.
+    pub fn restore_all() {
+        if SessionAlarm::on_helper() {
+            return;
+        }
+        if let Ok(registry) = HELD.try_lock() {
+            Self::restore_each(&registry);
+        }
+    }
+
+    /// Gives back each of `held` still alive and not locked.
+    fn restore_each(held: &[Weak<Mutex<HeldTerminal>>]) {
+        for held in held.iter().filter_map(Weak::upgrade) {
+            if let Ok(mut terminal) = held.try_lock() {
+                let _ = terminal.restore();
+            }
+        }
+    }
+
+    /// Installs the top-level panic hook: a terminal `muster attach` holds in
+    /// raw mode is given back before the panic is printed, so the message is
+    /// readable and the shell usable. A panic on one of the session's helper
+    /// threads is held instead, and the session prints it once it has given the
+    /// terminal back itself.
+    pub fn restore_on_panic() {
+        let print = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if SessionAlarm::hold_helper_panic(info.to_string()) {
+                return;
+            }
+            Self::restore_all();
+            print(info);
+        }));
+    }
 }
 
 impl Drop for RawModeGuard {
     /// Restores the terminal; a terminal that has gone cannot be helped.
     fn drop(&mut self) {
         let _ = self.held().restore();
-    }
-}
-
-/// Gives back every terminal a [`RawModeGuard`] still holds, for a panic
-/// hook to run before the panic is printed. A terminal locked by the
-/// panicking code is left to its guard's drop.
-/// A panic on a session's helper thread is left to the session, which ends
-/// and gives the terminal back itself.
-pub fn restore_terminals() {
-    if on_session_helper() {
-        return;
-    }
-    if let Ok(registry) = HELD.try_lock() {
-        restore_held(&registry);
-    }
-}
-
-/// Gives back each of `held` still alive and not locked.
-fn restore_held(held: &[Weak<Mutex<HeldTerminal>>]) {
-    for held in held.iter().filter_map(Weak::upgrade) {
-        if let Ok(mut terminal) = held.try_lock() {
-            let _ = terminal.restore();
-        }
     }
 }
 
@@ -124,7 +140,7 @@ mod tests {
             },
             test_pty::{TestPty, contains, same_settings},
         },
-        signals::session_alarm::{SessionAlarm, mark_session_helper},
+        signals::session_alarm::SessionAlarm,
     };
 
     /// Rows of the test terminal.
@@ -242,8 +258,8 @@ mod tests {
         let guard = RawModeGuard::enter(&pty.terminal()).unwrap();
 
         thread::spawn(|| {
-            mark_session_helper(Arc::new(SessionAlarm::default()));
-            restore_terminals();
+            SessionAlarm::mark_helper(Arc::new(SessionAlarm::default()));
+            RawModeGuard::restore_all();
         })
         .join()
         .unwrap();
@@ -268,7 +284,7 @@ mod tests {
             "the guard is registered"
         );
 
-        restore_held(&[own]);
+        RawModeGuard::restore_each(&[own]);
 
         assert!(same_settings(&pty.settings(), &cooked), "raw mode is off");
         pty.wait_for(&restore_tail());

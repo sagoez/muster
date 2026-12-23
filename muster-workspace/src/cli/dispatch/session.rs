@@ -12,12 +12,12 @@ use muster_os::path::home_dir;
 use super::dispatcher::Dispatcher;
 use crate::cli::{
     command_line::{CommandName, cli_exit::CliExit},
-    control::process::running_named_or_chosen,
+    control::process_choice::ProcessChoice,
     failure::error::CliError,
-    pane::{open::open_here, open_args::OpenArgs, opened_line::OpenedLine},
+    pane::{open::PaneOpening, open_args::OpenArgs, opened_line::OpenedLine},
     present::{answer_form::AnswerForm, or_end::OrEnd, presenter::Presenter},
     session::{
-        attach::attach_named,
+        attachment::Attachment,
         host::host_terminal::HostTerminal,
         pump::{announce::Announce, attach_end::AttachEnd},
     },
@@ -62,17 +62,21 @@ impl Dispatcher<'_> {
             .open(Title::of_command(CommandName::Attach, project.name()))
             .or_end();
         let result = self.invocation.connect().and_then(|client| {
-            let name = running_named_or_chosen(&client, &project, name, presenter)?;
-            attach_named(
-                client,
-                &project,
-                name.clone(),
-                terminal,
-                read_only,
-                detach,
-                Self::announcer(presenter),
-            )
-            .map(|end| (name, end))
+            let name = ProcessChoice::builder()
+                .project(&project)
+                .name(name)
+                .presenter(presenter)
+                .build()
+                .running(&client)?;
+            Attachment::builder()
+                .name(name.clone())
+                .terminal(terminal)
+                .read_only(read_only)
+                .detach(detach)
+                .announce(Self::announcer(presenter))
+                .build()
+                .run(client, &project)
+                .map(|end| (name, end))
         });
         match result {
             Ok((name, end)) => Self::finish_attach(presenter, &project, &name, read_only, &end),
@@ -141,14 +145,13 @@ impl Dispatcher<'_> {
             .open(Title::of_command(CommandName::Open, project.name()))
             .or_end();
         let result = self.invocation.connect().and_then(|client| {
-            open_here(
-                &client,
-                &project,
-                args,
-                workspace.as_ref(),
-                &this_binary(),
-                presenter,
-            )
+            PaneOpening::builder()
+                .project(&project)
+                .args(args)
+                .binary(&this_binary())
+                .presenter(presenter)
+                .build()
+                .beside(&client, workspace.as_ref())
         });
         match result {
             Ok(view) => AnswerForm::of(json).print(&view, |view| {
@@ -216,15 +219,15 @@ impl Dispatcher<'_> {
             .build()
             .report();
         presenter.body(&rows).or_end();
-        match attach_named(
-            client,
-            &project,
-            name.clone(),
-            terminal,
-            false,
-            detach,
-            Self::announcer(presenter),
-        ) {
+        match Attachment::builder()
+            .name(name.clone())
+            .terminal(terminal)
+            .read_only(false)
+            .detach(detach)
+            .announce(Self::announcer(presenter))
+            .build()
+            .run(client, &project)
+        {
             Ok(end) => Self::finish_attach(presenter, &project, &name, false, &end),
             Err(CliError::Client(ClientError::NotRunning(_))) => presenter.close(&rows).or_end(),
             Err(error) => AnswerForm::of(json).fail_in(presenter, &error),

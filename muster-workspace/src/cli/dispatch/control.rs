@@ -10,10 +10,10 @@ use muster_protocol::service::{ProcessAction, WaitOutcome, WaitSpec, WaitStatus}
 use super::dispatcher::Dispatcher;
 use crate::cli::{
     control::{
-        process::named_or_chosen,
         process_args::ProcessArgs,
+        process_choice::ProcessChoice,
         start_args::StartArgs,
-        wait::{condition, wait_rows, wait_through},
+        wait::{WaitRows, Waiting},
         wait_args::WaitArgs,
     },
     failure::error::CliError,
@@ -149,8 +149,14 @@ impl Dispatcher<'_> {
             json,
             action.into(),
             |presenter, client, project, watch| {
-                let pick = named_or_chosen(project, name.as_ref(), presenter);
-                client.for_project(project).control(pick, action, watch)
+                let choice = ProcessChoice::builder()
+                    .project(project)
+                    .name(name.as_ref())
+                    .presenter(presenter)
+                    .build();
+                client
+                    .for_project(project)
+                    .control(|status| choice.among(status), action, watch)
             },
         );
     }
@@ -172,20 +178,23 @@ impl Dispatcher<'_> {
         );
         let project = self.project_or_fail(json);
         let result = self.invocation.connect().and_then(|client| {
-            let name = named_or_chosen(&project, name.as_ref(), presenter)(
-                &client.for_project(&project).status()?,
-            )?;
-            Ok(wait_through(
-                None,
-                None,
-                timeout.map(PositiveDuration::into_inner),
-                |spec| {
-                    client
-                        .for_project(&project)
-                        .control_waiting(&name, action, spec)
-                },
-                |spec| client.for_project(&project).wait(&name, spec),
-            )?)
+            let name = ProcessChoice::builder()
+                .project(&project)
+                .name(name.as_ref())
+                .presenter(presenter)
+                .build()
+                .listed_by(&client)?;
+            Ok(Waiting::builder()
+                .limit(timeout.map(PositiveDuration::into_inner))
+                .build()
+                .through(
+                    |spec| {
+                        client
+                            .for_project(&project)
+                            .control_waiting(&name, action, spec)
+                    },
+                    |spec| client.for_project(&project).wait(&name, spec),
+                )?)
         });
         Self::finish_wait(json, self.project_to_name(&project), result);
     }
@@ -200,20 +209,24 @@ impl Dispatcher<'_> {
             args.name().is_none(),
             Presenter::can_choose_process,
         );
-        let until = condition(&args).unwrap_or_else(|error| AnswerForm::of(json).fail(&error));
+        let until = args
+            .condition()
+            .unwrap_or_else(|error| AnswerForm::of(json).fail(&error));
         let project = self.project_or_fail(json);
         let result = self.invocation.connect().and_then(|client| {
-            let name = named_or_chosen(&project, args.name().as_ref(), presenter)(
-                &client.for_project(&project).status()?,
-            )?;
+            let name = ProcessChoice::builder()
+                .project(&project)
+                .name(args.name().as_ref())
+                .presenter(presenter)
+                .build()
+                .listed_by(&client)?;
             let send = |spec: &WaitSpec| client.for_project(&project).wait(&name, spec);
-            Ok(wait_through(
-                until,
-                *args.since(),
-                args.timeout().map(PositiveDuration::into_inner),
-                send,
-                send,
-            )?)
+            Ok(Waiting::builder()
+                .until(until)
+                .since(*args.since())
+                .limit(args.timeout().map(PositiveDuration::into_inner))
+                .build()
+                .through(send, send)?)
         });
         Self::finish_wait(json, self.project_to_name(&project), result);
     }
@@ -226,11 +239,12 @@ impl Dispatcher<'_> {
             Ok(outcome) => {
                 let failed = outcome.status() != WaitStatus::Matched;
                 AnswerForm::of(json).finish(failed, &WaitView::from(&outcome), |_| {
-                    let rows = wait_rows(
-                        &outcome,
-                        NextSteps::new(project, home_dir().as_deref()),
-                        Presenter::Plain.reason_fit(),
-                    );
+                    let rows = WaitRows::builder()
+                        .outcome(&outcome)
+                        .steps(NextSteps::new(project, home_dir().as_deref()))
+                        .fit(Presenter::Plain.reason_fit())
+                        .build()
+                        .report();
                     Presenter::Plain.body(&rows).or_end();
                 });
             },

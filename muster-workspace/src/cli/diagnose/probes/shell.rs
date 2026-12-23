@@ -2,15 +2,15 @@
 
 use std::{fs, path::Path};
 
-use muster_domain::value::Pid;
 use strum::{EnumMessage, IntoEnumIterator};
 
 use crate::{
     cli::{
         command_line::completions::CompletionShell,
         diagnose::{doctor_check::DoctorCheck, probe::Probe, probes::DETAIL_SEPARATOR},
-        hook::{hooked_shell::nearest_hooked_shell, shell_init::rc_line},
+        hook::hooked_shell::ExportedShell,
     },
+    process_tree::Ancestor,
     shell::HookShell,
 };
 
@@ -49,21 +49,21 @@ impl Probe {
     }
 
     /// Whether the shell the hook exported as `exported` is the shell doctor
-    /// runs in, as [`nearest_hooked_shell`] finds it among doctor's
+    /// runs in, as [`ExportedShell::nearest_in`] finds it among doctor's
     /// `ancestors`. When it is not, warns with the line that loads the hook for
     /// the shell `shell_path` names, or for every shell when it names none the
     /// hook supports.
     pub fn of_shell_hook(
         exported: Option<&str>,
-        ancestors: &[(Pid, String)],
+        ancestors: &[Ancestor],
         shell_path: Option<&str>,
     ) -> Probe {
-        if nearest_hooked_shell(exported, ancestors).is_some() {
+        if ExportedShell(exported).nearest_in(ancestors).is_some() {
             return Self::ok(DoctorCheck::ShellHook, HOOK_ACTIVE);
         }
         let lines: Vec<String> = match shell_path.and_then(HookShell::of_shell_path) {
-            Some(shell) => vec![rc_line(shell)],
-            None => HookShell::iter().map(rc_line).collect(),
+            Some(shell) => vec![shell.rc_line()],
+            None => HookShell::iter().map(HookShell::rc_line).collect(),
         };
         Self::warn(
             DoctorCheck::ShellHook,
@@ -176,13 +176,6 @@ mod tests {
         assert_eq!(probe.outcome(), ProbeOutcome::Warn);
     }
 
-    /// The ancestors `raw` names, each a pid and its process name.
-    fn pids(raw: &[(u32, &str)]) -> Vec<(Pid, String)> {
-        raw.iter()
-            .map(|(pid, name)| (Pid::try_new(*pid).unwrap(), (*name).to_string()))
-            .collect()
-    }
-
     /// The hook is found only when the shell that exported its pid is the
     /// nearest shell among doctor's ancestors, its parent or past wrappers
     /// such as `env`, `timeout` or `mise exec`; otherwise the probe warns
@@ -195,7 +188,8 @@ mod tests {
             &[(4300, "env"), (4242, "bash"), (300, "systemd")],
             &[(4301, "timeout"), (4300, "mise"), (4242, "-zsh")],
         ] {
-            let active = Probe::of_shell_hook(Some("4242"), &pids(ancestors), Some("/bin/zsh"));
+            let active =
+                Probe::of_shell_hook(Some("4242"), &Ancestor::listed(ancestors), Some("/bin/zsh"));
             assert_eq!(active.outcome(), ProbeOutcome::Ok, "{ancestors:?}");
             assert_eq!(active.detail(), HOOK_ACTIVE);
             assert_eq!(active.check(), DoctorCheck::ShellHook);
@@ -208,7 +202,8 @@ mod tests {
             (Some("4242"), &[(4242, "env")]),
             (Some("not a pid"), &[(4242, "zsh")]),
         ] {
-            let probe = Probe::of_shell_hook(exported, &pids(ancestors), Some("/usr/bin/zsh"));
+            let probe =
+                Probe::of_shell_hook(exported, &Ancestor::listed(ancestors), Some("/usr/bin/zsh"));
             assert_eq!(
                 probe.outcome(),
                 ProbeOutcome::Warn,
@@ -216,12 +211,15 @@ mod tests {
             );
             assert_eq!(
                 probe.detail(),
-                &format!("{HOOK_MISSING} {}", rc_line(HookShell::Zsh))
+                &format!("{HOOK_MISSING} {}", HookShell::Zsh.rc_line())
             );
         }
 
-        let fish =
-            Probe::of_shell_hook(None, &pids(&[(2, "fish")]), Some("/opt/homebrew/bin/fish"));
+        let fish = Probe::of_shell_hook(
+            None,
+            &Ancestor::listed(&[(2, "fish")]),
+            Some("/opt/homebrew/bin/fish"),
+        );
         assert!(
             fish.detail().ends_with("muster shell-init fish | source"),
             "{}",
@@ -229,11 +227,12 @@ mod tests {
         );
 
         for shell_path in [Some("/bin/tcsh"), None] {
-            let unknown = Probe::of_shell_hook(None, &pids(&[(4242, "tcsh")]), shell_path);
+            let unknown =
+                Probe::of_shell_hook(None, &Ancestor::listed(&[(4242, "tcsh")]), shell_path);
             assert_eq!(unknown.outcome(), ProbeOutcome::Warn);
             for shell in HookShell::iter() {
                 assert!(
-                    unknown.detail().contains(&rc_line(shell)),
+                    unknown.detail().contains(&shell.rc_line()),
                     "{}",
                     unknown.detail()
                 );
@@ -252,7 +251,11 @@ mod tests {
             &[(5001, "env"), (5000, "bash"), (4242, "zsh")],
             &[(5000, "sh"), (4999, "timeout"), (4242, "bash")],
         ] {
-            let probe = Probe::of_shell_hook(Some("4242"), &pids(ancestors), Some("/bin/bash"));
+            let probe = Probe::of_shell_hook(
+                Some("4242"),
+                &Ancestor::listed(ancestors),
+                Some("/bin/bash"),
+            );
             assert_eq!(probe.outcome(), ProbeOutcome::Warn, "{ancestors:?}");
         }
     }

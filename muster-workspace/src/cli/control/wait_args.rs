@@ -1,8 +1,17 @@
 use getset::{CopyGetters, Getters};
-use muster_domain::value::{LocalPort, LocalUrl, OutputCursor, PositiveDuration, ProcessRef};
-use muster_protocol::service::StateGoal;
+use muster_domain::{
+    process::PatternKind,
+    value::{LocalPort, LocalUrl, OutputCursor, PositiveDuration, ProcessRef},
+};
+use muster_protocol::{
+    holder::LineMatcher,
+    service::{StateGoal, WaitCondition},
+};
 
-use crate::cli::command_line::args::{positive_duration, state_goal_parser};
+use crate::cli::{
+    command_line::args::{positive_duration, state_goal_parser},
+    failure::error::CliError,
+};
 
 /// `muster wait`: a process and what to wait for.
 #[derive(clap::Args, Getters, CopyGetters)]
@@ -48,4 +57,30 @@ pub struct WaitArgs {
     #[arg(long)]
     #[getset(get_copy = "pub")]
     json: bool,
+}
+
+impl WaitArgs {
+    /// What it asks to wait for, or `None` for the process's default.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidPattern`] for a blank or overlong `--log`, or
+    /// a `--regex` that does not compile.
+    pub fn condition(&self) -> Result<Option<WaitCondition>, CliError> {
+        if let Some(log) = self.log() {
+            return Ok(Some(WaitCondition::Log(LineMatcher::checked(
+                log,
+                PatternKind::of_regex(self.regex()),
+            )?)));
+        }
+        Ok(self
+            .port()
+            .map(WaitCondition::Port)
+            .or_else(|| {
+                self.http().clone().map(|url| WaitCondition::Http {
+                    url,
+                    status: *self.status(),
+                })
+            })
+            .or_else(|| self.state().map(WaitCondition::State)))
+    }
 }

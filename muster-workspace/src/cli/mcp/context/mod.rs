@@ -11,4 +11,5 @@ mod page;
 pub(crate) mod printed_lines;
 pub(crate) mod rendering;
 pub(crate) mod session_context;
+mod shared_char;
 pub(crate) mod shown_as;

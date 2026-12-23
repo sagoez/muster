@@ -48,25 +48,6 @@ pub const RUN_NAME_HINT: &str = "; pass --name to choose another";
 const OWN_FOLDER_HINT: &str = "`muster projects add` takes a project's own folder, inside \
                                your home folder and holding no other project";
 
-/// Why `projects add` does not register `dir`: a folder inside a project is
-/// covered by it already, and any other refused folder cannot be one.
-fn refused_registration(dir: &Path, why: &RefusedFolder) -> String {
-    match why {
-        RefusedFolder::InsideProject(project) => ConfigError::InsideProject {
-            dir: dir.to_path_buf(),
-            project: project.clone(),
-        }
-        .to_string(),
-        RefusedFolder::FilesystemRoot
-        | RefusedFolder::Home
-        | RefusedFolder::AboveHome
-        | RefusedFolder::HoldsProject(_) => format!(
-            "{} is {why}, which cannot be a muster project; {OWN_FOLDER_HINT}",
-            dir.display()
-        ),
-    }
-}
-
 /// A failure while executing a CLI command.
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -103,7 +84,7 @@ pub enum CliError {
         why: RefusedFolder,
     },
     /// `projects add` was given a folder it does not register.
-    #[error("{}", refused_registration(dir, why))]
+    #[error("{}", Self::refused_registration(dir, why))]
     RefusedRegistration {
         /// The folder.
         dir: PathBuf,
@@ -221,7 +202,7 @@ pub enum CliError {
     #[error(transparent)]
     Config(#[from] ConfigError),
     /// Talking to the service failed.
-    #[error("{}", client_message(.0))]
+    #[error("{}", Self::client_message(.0))]
     Client(#[from] ClientError),
     /// A project's git worktrees could not be read.
     #[error(transparent)]
@@ -589,49 +570,68 @@ impl CliError {
             (other, _) => Self::Config(other),
         }
     }
-}
 
-/// `error` worded for a person at a terminal: what to run about it, where
-/// the client's own message leaves that out.
-fn client_message(error: &ClientError) -> String {
-    match error {
-        ClientError::NotRunning(name) => {
-            format!("{error}; `muster start {}` starts it", name.shell_quoted())
-        },
-        ClientError::UnexpectedAnswer(_) | ClientError::VersionMismatch { .. } => {
-            format!("{error}; {STOP_SERVICE_HINT}")
-        },
-        ClientError::ServiceNewer { .. } => format!("{error}; {NEWER_SERVICE_HINT}"),
-        ClientError::Refused { kind, .. } => format!("{error}{}", refusal_hint(*kind)),
-        ClientError::Interrupted => format!("{error}, {INTERRUPTED_HINT}"),
-        ClientError::CursorAhead { .. } => format!("{error}; {CURSOR_HINT}"),
-        ClientError::NoStateDir(_)
-        | ClientError::SocketPathTooLong { .. }
-        | ClientError::ServiceUnavailable { .. }
-        | ClientError::ServiceIo { .. }
-        | ClientError::ServiceOlder { .. }
-        | ClientError::UnknownProcess { .. }
-        | ClientError::AmbiguousProcess { .. }
-        | ClientError::Config(_)
-        | ClientError::Log { .. }
-        | ClientError::InterruptedUnsent
-        | ClientError::NoWorkspace
-        | ClientError::Workspace(_)
-        | ClientError::BinaryGone(_) => error.to_string(),
+    /// Why `projects add` does not register `dir`: a folder inside a project is
+    /// covered by it already, and any other refused folder cannot be one.
+    fn refused_registration(dir: &Path, why: &RefusedFolder) -> String {
+        match why {
+            RefusedFolder::InsideProject(project) => ConfigError::InsideProject {
+                dir: dir.to_path_buf(),
+                project: project.clone(),
+            }
+            .to_string(),
+            RefusedFolder::FilesystemRoot
+            | RefusedFolder::Home
+            | RefusedFolder::AboveHome
+            | RefusedFolder::HoldsProject(_) => format!(
+                "{} is {why}, which cannot be a muster project; {OWN_FOLDER_HINT}",
+                dir.display()
+            ),
+        }
     }
-}
 
-/// What to try after a refusal of `kind`, or nothing when its message says
-/// enough.
-fn refusal_hint(kind: ServiceErrorKind) -> String {
-    match kind {
-        ServiceErrorKind::Busy => format!("; {BUSY_HINT}"),
-        ServiceErrorKind::InvalidRequest => format!("; {INVALID_REQUEST_HINT}"),
-        ServiceErrorKind::UnknownProcess
-        | ServiceErrorKind::UnknownProject
-        | ServiceErrorKind::NotRunning
-        | ServiceErrorKind::InvalidInput
-        | ServiceErrorKind::Internal => String::new(),
+    /// `error` worded for a person at a terminal: what to run about it, where
+    /// the client's own message leaves that out.
+    fn client_message(error: &ClientError) -> String {
+        match error {
+            ClientError::NotRunning(name) => {
+                format!("{error}; `muster start {}` starts it", name.shell_quoted())
+            },
+            ClientError::UnexpectedAnswer(_) | ClientError::VersionMismatch { .. } => {
+                format!("{error}; {STOP_SERVICE_HINT}")
+            },
+            ClientError::ServiceNewer { .. } => format!("{error}; {NEWER_SERVICE_HINT}"),
+            ClientError::Refused { kind, .. } => format!("{error}{}", Self::refusal_hint(*kind)),
+            ClientError::Interrupted => format!("{error}, {INTERRUPTED_HINT}"),
+            ClientError::CursorAhead { .. } => format!("{error}; {CURSOR_HINT}"),
+            ClientError::NoStateDir(_)
+            | ClientError::SocketPathTooLong { .. }
+            | ClientError::ServiceUnavailable { .. }
+            | ClientError::ServiceIo { .. }
+            | ClientError::ServiceOlder { .. }
+            | ClientError::UnknownProcess { .. }
+            | ClientError::AmbiguousProcess { .. }
+            | ClientError::Config(_)
+            | ClientError::Log { .. }
+            | ClientError::InterruptedUnsent
+            | ClientError::NoWorkspace
+            | ClientError::Workspace(_)
+            | ClientError::BinaryGone(_) => error.to_string(),
+        }
+    }
+
+    /// What to try after a refusal of `kind`, or nothing when its message says
+    /// enough.
+    fn refusal_hint(kind: ServiceErrorKind) -> String {
+        match kind {
+            ServiceErrorKind::Busy => format!("; {BUSY_HINT}"),
+            ServiceErrorKind::InvalidRequest => format!("; {INVALID_REQUEST_HINT}"),
+            ServiceErrorKind::UnknownProcess
+            | ServiceErrorKind::UnknownProject
+            | ServiceErrorKind::NotRunning
+            | ServiceErrorKind::InvalidInput
+            | ServiceErrorKind::Internal => String::new(),
+        }
     }
 }
 

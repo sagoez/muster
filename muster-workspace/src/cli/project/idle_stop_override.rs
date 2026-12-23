@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use muster_domain::value::IdleStop;
 
 /// The word that clears a project's idle stop, so it follows the setting.
@@ -22,18 +24,19 @@ impl IdleStopOverride {
     }
 }
 
-/// Parses `--idle-stop`: [`INHERIT_WORD`], or an idle stop such as `30m` or
-/// `never`.
-///
-/// # Errors
-/// Returns the form expected for anything else.
-pub fn idle_stop_override(raw: &str) -> Result<IdleStopOverride, String> {
-    if raw.trim() == INHERIT_WORD {
-        return Ok(IdleStopOverride::Setting);
+impl FromStr for IdleStopOverride {
+    type Err = String;
+
+    /// Reads `--idle-stop`: [`INHERIT_WORD`], or an idle stop such as `30m`
+    /// or `never`; its error is the form expected.
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.trim() == INHERIT_WORD {
+            return Ok(Self::Setting);
+        }
+        raw.parse()
+            .map(Self::Own)
+            .map_err(|error| format!("{error}; or {INHERIT_WORD} to follow the setting"))
     }
-    raw.parse()
-        .map(IdleStopOverride::Own)
-        .map_err(|error| format!("{error}; or {INHERIT_WORD} to follow the setting"))
 }
 
 #[cfg(test)]
@@ -45,19 +48,19 @@ mod tests {
     #[test]
     fn an_override_reads_a_duration_never_or_default() {
         assert_eq!(
-            idle_stop_override("10m"),
+            "10m".parse::<IdleStopOverride>(),
             Ok(IdleStopOverride::Own("10m".parse().unwrap()))
         );
         assert_eq!(
-            idle_stop_override("never"),
+            "never".parse::<IdleStopOverride>(),
             Ok(IdleStopOverride::Own(IdleStop::Never))
         );
         assert_eq!(
-            idle_stop_override(" default "),
+            " default ".parse::<IdleStopOverride>(),
             Ok(IdleStopOverride::Setting)
         );
         assert_eq!(
-            idle_stop_override("soon").unwrap_err(),
+            "soon".parse::<IdleStopOverride>().unwrap_err(),
             "expected a duration such as 30m, or never, got 'soon'; or default to follow the setting"
         );
     }

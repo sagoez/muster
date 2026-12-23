@@ -15,12 +15,12 @@ use muster_terminal::coloring::Coloring;
 use super::dispatcher::Dispatcher;
 use crate::cli::{
     command_line::CommandName,
-    control::process::{follow_logs, named_or_chosen, warn_unrendered},
+    control::process_choice::ProcessChoice,
     failure::error::CliError,
     logs::{
-        followed_output::FollowedOutput, log_filter_args::LogFilterArgs,
+        followed_output::FollowedOutput, log_filter_args::LogFilterArgs, log_follow::LogFollow,
         omitted_lines::OmittedLines, project_log_slice::ProjectLogSlice, rendered_log::RenderedLog,
-        terminal_safe::TerminalSafe,
+        terminal_safe::TerminalSafe, unrendered_lines::UnrenderedLines,
     },
     present::{answer_form::AnswerForm, or_end::OrEnd, output::Output, presenter::Presenter},
     status::Title,
@@ -52,7 +52,12 @@ impl Dispatcher<'_> {
         }
         let frame_open = Cell::new(asking);
         let pick = |status: &ProjectStatus| {
-            let chosen = named_or_chosen(&project, name.as_ref(), presenter)(status)?;
+            let chosen = ProcessChoice::builder()
+                .project(&project)
+                .name(name.as_ref())
+                .presenter(presenter)
+                .build()
+                .among(status)?;
             if frame_open.replace(false) {
                 presenter.conclude(chosen.as_ref()).or_end();
             }
@@ -63,7 +68,12 @@ impl Dispatcher<'_> {
         let result = self.invocation.connect().and_then(|client| {
             if follow {
                 let mut out = io::stdout().lock();
-                match follow_logs(&client, &project, pick, json, coloring, &mut out)? {}
+                match LogFollow::builder()
+                    .project(&project)
+                    .json(json)
+                    .coloring(coloring)
+                    .build()
+                    .run(&client, pick, &mut out)? {}
             }
             client.for_project(&project).logs(pick, screen)
         });
@@ -76,11 +86,19 @@ impl Dispatcher<'_> {
             Ok(read) if json => {
                 let text = read.text_in(&project);
                 AnswerForm::of(json).print(&text, |_| {});
-                warn_unrendered(read.name(), text.unrendered_lines().unwrap_or_default());
+                UnrenderedLines::builder()
+                    .process(read.name())
+                    .count(text.unrendered_lines().unwrap_or_default())
+                    .build()
+                    .warn();
             },
             Ok(read) if read.log().is_some() => match Self::print_log(&read, coloring) {
                 Ok(dropped) => {
-                    warn_unrendered(read.name(), dropped);
+                    UnrenderedLines::builder()
+                        .process(read.name())
+                        .count(dropped)
+                        .build()
+                        .warn();
                 },
                 Err(error) => Err(error).or_end(),
             },
@@ -150,10 +168,15 @@ impl Dispatcher<'_> {
             .query()
             .unwrap_or_else(|error| AnswerForm::of(json).fail(&error));
         let project = self.project_or_fail(json);
+        let choice = ProcessChoice::builder()
+            .project(&project)
+            .name(name.as_ref())
+            .presenter(presenter)
+            .build();
         let result = self.invocation.connect().and_then(|client| {
             client
                 .for_project(&project)
-                .log_slice(named_or_chosen(&project, name.as_ref(), presenter), &query)
+                .log_slice(|status| choice.among(status), &query)
         });
         match result {
             Ok(view) => {
@@ -171,7 +194,11 @@ impl Dispatcher<'_> {
                     }
                 });
                 let view = report.slice();
-                warn_unrendered(view.process(), view.unrendered_lines());
+                UnrenderedLines::builder()
+                    .process(view.process())
+                    .count(view.unrendered_lines())
+                    .build()
+                    .warn();
             },
             Err(error) => AnswerForm::of(json).fail(&error),
         }

@@ -3,29 +3,18 @@ use muster_domain::{
     port::{PortOccupant, PortOccupants},
     value::{LocalPort, Pid},
 };
-use sysinfo::{Pid as SysinfoPid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-use super::process_tree::ancestors;
+use super::process_tree::{Ancestor, ProcessTable};
 
-/// Between the arguments of a command line read from the process table.
-const ARGUMENT_SEPARATOR: &str = " ";
 /// Most ancestors of an occupant read, past any process tree's depth.
 const MAX_ANCESTORS: usize = 64;
 
 /// A [`PortOccupants`] over the OS socket tables through `listeners`, naming
 /// each occupant by its command line read through `sysinfo`.
+#[derive(Default)]
 pub struct OsPortOccupants {
     /// The process table, refreshed only for the occupant found.
-    system: System,
-}
-
-impl Default for OsPortOccupants {
-    /// A lookup with an empty process table.
-    fn default() -> Self {
-        Self {
-            system: System::new(),
-        }
-    }
+    processes: ProcessTable,
 }
 
 impl PortOccupants for OsPortOccupants {
@@ -58,31 +47,21 @@ impl OsPortOccupants {
     /// The process behind `listener`, named by its command line and ancestors.
     fn occupant(&mut self, listener: Listener) -> Option<PortOccupant> {
         let pid = Pid::try_new(listener.process.pid).ok()?;
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[SysinfoPid::from_u32(pid.into_inner())]),
-            true,
-            ProcessRefreshKind::nothing()
-                .with_cmd(UpdateKind::Always)
-                .without_tasks(),
-        );
         let command = self
-            .system
-            .process(SysinfoPid::from_u32(pid.into_inner()))
-            .map(|process| {
-                process
-                    .cmd()
-                    .iter()
-                    .map(|argument| argument.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(ARGUMENT_SEPARATOR)
-            })
-            .filter(|command| !command.is_empty())
+            .processes
+            .command_line(pid)
             .unwrap_or(listener.process.name);
         Some(
             PortOccupant::builder()
                 .pid(pid)
                 .command(command)
-                .ancestors(ancestors(&mut self.system, pid, MAX_ANCESTORS))
+                .ancestors(
+                    self.processes
+                        .ancestors(pid, MAX_ANCESTORS)
+                        .iter()
+                        .map(Ancestor::pid)
+                        .collect(),
+                )
                 .build(),
         )
     }

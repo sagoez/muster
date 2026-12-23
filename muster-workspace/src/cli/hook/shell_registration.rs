@@ -4,30 +4,44 @@
 use std::path::Path;
 
 use muster_domain::value::ProjectRoot;
+use typed_builder::TypedBuilder;
 
 use crate::cli::command_line::cli_ports::CliPorts;
 
-/// Names `root`, just registered by a command run in `cwd`, in the record of
-/// the hooked shell that is the command's direct parent, so that shell's next
-/// report there finds it already in, not entering. Only when `cwd` and that
-/// shell's own folder are inside `root`, the state directory and the record
-/// are this user's, and the record is of the live shell the hook exported;
-/// otherwise the record is left, and the shell's arrival time alone decides.
-/// Best effort.
-pub fn name_in_hooked_shell(ports: &dyn CliPorts, root: &ProjectRoot, cwd: &Path) {
-    if !root.contains(cwd) || !ports.claim_state_dir() {
-        return;
+/// A project a command just registered.
+#[derive(Clone, Copy, Debug, TypedBuilder)]
+pub struct ShellRegistration<'a> {
+    /// The project's root.
+    root: &'a ProjectRoot,
+    /// The folder the command ran in.
+    cwd: &'a Path,
+}
+
+impl ShellRegistration<'_> {
+    /// Names the root in the record of the hooked shell that is the command's
+    /// direct parent, so that shell's next report there finds it already in,
+    /// not entering. Only when the command's folder and that shell's own are
+    /// inside the root, the state directory and the record are this user's,
+    /// and the record is of the live shell the hook exported; otherwise the
+    /// record is left, and the shell's arrival time alone decides. Best
+    /// effort.
+    pub fn name_in_hooked_shell(self, ports: &dyn CliPorts) {
+        if !self.root.contains(self.cwd) || !ports.claim_state_dir() {
+            return;
+        }
+        let Some(pid) = ports.hooked_shell_in(self.root) else {
+            return;
+        };
+        let Ok(shells) = ports.shell_registry() else {
+            return;
+        };
+        let Some(shell) = shells.identify(pid) else {
+            return;
+        };
+        let _ = shells.amend(&shell, &|stored| {
+            stored.registered_around(self.root.clone())
+        });
     }
-    let Some(pid) = ports.hooked_shell_in(root) else {
-        return;
-    };
-    let Ok(shells) = ports.shell_registry() else {
-        return;
-    };
-    let Some(shell) = shells.identify(pid) else {
-        return;
-    };
-    let _ = shells.amend(&shell, &|stored| stored.registered_around(root.clone()));
 }
 
 #[cfg(test)]
@@ -76,23 +90,43 @@ mod tests {
             .build();
         shells.save_if_newer(&before).unwrap();
 
-        name_in_hooked_shell(&ports, &root, &fresh);
+        ShellRegistration::builder()
+            .root(&root)
+            .cwd(&fresh)
+            .build()
+            .name_in_hooked_shell(&ports);
         assert_eq!(stored(&ports), Some(before.clone()), "no hooked shell");
 
         let elsewhere = ports.hooked_from(this_shell(), &home);
-        name_in_hooked_shell(&elsewhere, &root, &fresh);
+        ShellRegistration::builder()
+            .root(&root)
+            .cwd(&fresh)
+            .build()
+            .name_in_hooked_shell(&elsewhere);
         assert_eq!(stored(&elsewhere), Some(before.clone()), "shell outside it");
 
         let hooked = elsewhere.hooked_from(this_shell(), &fresh);
-        name_in_hooked_shell(&hooked, &root, &home);
+        ShellRegistration::builder()
+            .root(&root)
+            .cwd(&home)
+            .build()
+            .name_in_hooked_shell(&hooked);
         assert_eq!(stored(&hooked), Some(before.clone()), "run outside it");
 
         let other_user = hooked.running_as(geteuid().as_raw() + 1);
-        name_in_hooked_shell(&other_user, &root, &fresh.join("src"));
+        ShellRegistration::builder()
+            .root(&root)
+            .cwd(&fresh.join("src"))
+            .build()
+            .name_in_hooked_shell(&other_user);
         assert_eq!(stored(&other_user), Some(before.clone()), "another user");
 
         let hooked = other_user.running_as(geteuid().as_raw());
-        name_in_hooked_shell(&hooked, &root, &fresh.join("src"));
+        ShellRegistration::builder()
+            .root(&root)
+            .cwd(&fresh.join("src"))
+            .build()
+            .name_in_hooked_shell(&hooked);
         assert_eq!(
             stored(&hooked),
             Some(before.registered_around(root)),

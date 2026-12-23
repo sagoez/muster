@@ -13,17 +13,12 @@ use muster_terminal::{
 };
 
 use super::followed_output::FollowedOutput;
+use crate::cli::logs::rotated_away::RotatedAway;
 
 /// How long a line without its newline is held back once nothing more
 /// arrives: long enough to join a line written in pieces, short enough that a
 /// prompt shows while it waits.
 pub const PENDING_LINE_IDLE: Duration = Duration::from_millis(500);
-
-/// The line `muster logs -f` prints where `skipped` bytes were rotated away
-/// before they were read.
-pub fn gap_line(skipped: u64) -> String {
-    format!("[muster: {skipped} bytes of output were rotated away before they were read]")
-}
 
 /// A log written as the lines a log reader shows, colored as `coloring`
 /// asks, with a line naming each gap: what `muster logs` prints, whole or
@@ -146,7 +141,8 @@ impl FollowedOutput for RenderedLog<'_> {
     fn gap(&mut self, skipped: u64, _resumed: OutputCursor) -> io::Result<()> {
         self.finish()?;
         self.renderer.restart();
-        self.out.write_all(gap_line(skipped).as_bytes())?;
+        self.out
+            .write_all(RotatedAway(skipped).to_string().as_bytes())?;
         self.out.write_all(&[LINE_FEED])
     }
 
@@ -222,7 +218,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
-            format!("partial\n{}\nnext\n", gap_line(42))
+            format!("partial\n{}\nnext\n", RotatedAway(42))
         );
     }
 

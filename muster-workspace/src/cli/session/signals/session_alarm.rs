@@ -65,28 +65,28 @@ impl SessionAlarm {
     pub fn take_panic_message(&self) -> Option<String> {
         self.panic_message.locked().take()
     }
-}
 
-/// Marks the current thread as a helper of the session `alarm` belongs to.
-pub(crate) fn mark_session_helper(alarm: Arc<SessionAlarm>) {
-    SESSION_HELPER.with_borrow_mut(|helper| *helper = Some(alarm));
-}
+    /// Marks the current thread as a helper of the session `alarm` belongs to.
+    pub(crate) fn mark_helper(alarm: Arc<Self>) {
+        SESSION_HELPER.with_borrow_mut(|helper| *helper = Some(alarm));
+    }
 
-/// Whether the current thread is a session's helper.
-pub(crate) fn on_session_helper() -> bool {
-    SESSION_HELPER.with_borrow(Option::is_some)
-}
+    /// Whether the current thread is a session's helper.
+    pub(crate) fn on_helper() -> bool {
+        SESSION_HELPER.with_borrow(Option::is_some)
+    }
 
-/// For the panic hook: holds `message` for its session when the panic is on
-/// one of a session's helper threads, which would otherwise print it over
-/// the live screen. Answers whether it was held.
-pub fn hold_helper_panic(message: String) -> bool {
-    SESSION_HELPER.with_borrow(|helper| {
-        helper
-            .as_ref()
-            .map(|alarm| alarm.hold_panic_message(message))
-            .is_some()
-    })
+    /// For the panic hook: holds `message` for its session when the panic is on
+    /// one of a session's helper threads, which would otherwise print it over
+    /// the live screen. Answers whether it was held.
+    pub fn hold_helper_panic(message: String) -> bool {
+        SESSION_HELPER.with_borrow(|helper| {
+            helper
+                .as_ref()
+                .map(|alarm| alarm.hold_panic_message(message))
+                .is_some()
+        })
+    }
 }
 
 #[cfg(test)]
@@ -102,8 +102,8 @@ mod tests {
         let alarm = Arc::new(SessionAlarm::default());
         let helper = Arc::clone(&alarm);
         let held = thread::spawn(move || {
-            mark_session_helper(helper);
-            hold_helper_panic("boom".to_string())
+            SessionAlarm::mark_helper(helper);
+            SessionAlarm::hold_helper_panic("boom".to_string())
         })
         .join()
         .unwrap();
@@ -111,7 +111,7 @@ mod tests {
         assert!(held);
         assert_eq!(alarm.take_panic_message().as_deref(), Some("boom"));
         assert!(
-            !thread::spawn(|| hold_helper_panic("elsewhere".to_string()))
+            !thread::spawn(|| SessionAlarm::hold_helper_panic("elsewhere".to_string()))
                 .join()
                 .unwrap()
         );

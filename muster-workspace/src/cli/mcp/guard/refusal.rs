@@ -20,7 +20,7 @@ use crate::cli::mcp::{
         checkout_scope::CheckoutScope, memory::memory_type::MemoryType, todo_scope::TodoScope,
         tool_call::ToolCall,
     },
-    quoted::{PROJECT_NAME_MAX_BYTES, ROOT_MAX_BYTES, bounded, credit},
+    quoted::{Credit, PROJECT_NAME_MAX_BYTES, Quoted, ROOT_MAX_BYTES},
 };
 
 /// The most bytes a todo id takes in a refusal.
@@ -161,7 +161,7 @@ impl Refusal<'_> {
             .filter_map(|scope| self.todo_fix(scope))
             .collect();
         if !fixes.is_empty() {
-            let id = bounded(self.me.as_ref(), ID_MAX_BYTES);
+            let id = Quoted(self.me.as_ref()).within(ID_MAX_BYTES);
             let command = Mark::Code.around(format!("{APP_NAME} {MCP_SUBCOMMAND}"));
             let namers = ValueList::of_values([AS_FLAG, MUSTER_AGENT_ENV])
                 .marked(Mark::Code)
@@ -201,14 +201,14 @@ impl Refusal<'_> {
             return None;
         }
         let root = Self::root_of(project);
-        let name = bounded(project.name().as_ref(), PROJECT_NAME_MAX_BYTES);
+        let name = Quoted(project.name().as_ref()).within(PROJECT_NAME_MAX_BYTES);
         let lease = TODO_LEASE_MAX.as_secs().to_string();
         let lapsed = scope
             .todos()
             .iter()
             .find(|todo| matches!(todo.claim_state(self.now), ClaimState::Stale { owner } if self.me.is(owner)));
         if let Some(todo) = lapsed {
-            let id = bounded(todo.id().as_ref(), ID_MAX_BYTES);
+            let id = Quoted(todo.id().as_ref()).within(ID_MAX_BYTES);
             let claim = ToolCall::of(ToolName::TodoClaim)
                 .arg(PROJECT_ARG, &root)
                 .arg(ID_ARG, &id)
@@ -236,7 +236,7 @@ impl Refusal<'_> {
     /// What keeps the agent out of `checkout`: its free lock, with the call
     /// taking it, or the agent holding it; none when the agent holds it itself.
     fn checkout_fix(&self, checkout: &CheckoutScope) -> Option<String> {
-        let folder = bounded(&checkout.root().display().to_string(), ROOT_MAX_BYTES);
+        let folder = Quoted(&checkout.root().display().to_string()).within(ROOT_MAX_BYTES);
         match checkout
             .locks()
             .iter()
@@ -245,10 +245,14 @@ impl Refusal<'_> {
             Some(lock) if self.me.is(lock.owner()) => None,
             Some(lock) => Some(self.held_by(checkout, lock, &folder)),
             None => {
-                let note = bounded(&checkout.root().display().to_string(), LOCK_NOTE_MAX_CHARS);
+                let note =
+                    Quoted(&checkout.root().display().to_string()).within(LOCK_NOTE_MAX_CHARS);
                 let acquire = ToolCall::of(ToolName::LockAcquire)
                     .arg(PROJECT_ARG, &Self::root_of(checkout.project()))
-                    .arg(NAME_ARG, &bounded(checkout.lock().as_ref(), ROOT_MAX_BYTES))
+                    .arg(
+                        NAME_ARG,
+                        &Quoted(checkout.lock().as_ref()).within(ROOT_MAX_BYTES),
+                    )
                     .arg(NOTE_ARG, &note)
                     .arg(TTL_ARG, &LOCK_TTL_MAX.as_secs().to_string());
                 Some(format!(
@@ -271,13 +275,13 @@ impl Refusal<'_> {
                 |todo| {
                     format!(
                         "{ON_TODO} {} {SEE_TODO_LIST}",
-                        bounded(todo.id().as_ref(), ID_MAX_BYTES)
+                        Quoted(todo.id().as_ref()).within(ID_MAX_BYTES)
                     )
                 },
             );
         format!(
             "{THE_CHECKOUT} {folder} {HELD} {}, {} {LEFT} {doing} {WORK_ELSEWHERE}",
-            credit(lock.owner()),
+            Credit(lock.owner()),
             humantime::format_duration(lock.expires_in(self.now)),
         )
     }
@@ -297,10 +301,7 @@ impl Refusal<'_> {
 
     /// `project`'s root, quoted.
     fn root_of(project: &Project) -> String {
-        bounded(
-            &project.root().as_ref().display().to_string(),
-            ROOT_MAX_BYTES,
-        )
+        Quoted(&project.root().as_ref().display().to_string()).within(ROOT_MAX_BYTES)
     }
 }
 

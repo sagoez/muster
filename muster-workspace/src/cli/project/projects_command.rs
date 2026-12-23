@@ -1,6 +1,6 @@
 use clap::Subcommand;
 
-use super::idle_stop_override::{IdleStopOverride, idle_stop_override};
+use super::idle_stop_override::IdleStopOverride;
 
 /// The id of the project a `projects` action names, apart from the global
 /// `--project`'s, which clap would otherwise neither show nor keep apart.
@@ -42,7 +42,7 @@ pub enum ProjectsCommand {
         /// How long the project keeps running once no shell is in it: a
         /// duration such as 30m, never, or default to follow the idle-stop
         /// setting.
-        #[arg(long, value_name = "DURATION", value_parser = idle_stop_override)]
+        #[arg(long, value_name = "DURATION")]
         idle_stop: IdleStopOverride,
     },
 }

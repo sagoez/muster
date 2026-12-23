@@ -7,7 +7,7 @@ use muster_domain::{
 };
 use strum::Display;
 
-use crate::notifier::desktop_notification;
+use crate::notifier::DesktopNotifier;
 
 /// How long a send waits for its notice to show. A daemon slower than this
 /// is left to finish on its own thread, so a hung one never holds a send.
@@ -60,7 +60,7 @@ impl MailNotice for DesktopMailNotice {
         {
             return Woken::Nobody;
         }
-        let notice = desktop_notification(
+        let notice = DesktopNotifier::notification(
             &format!("{} {}", MailNoticeText::MailFor, arrival.recipient()),
             &format!(
                 "{}{}{}{}",

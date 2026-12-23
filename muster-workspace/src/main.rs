@@ -1,8 +1,11 @@
-use std::{env, ffi::c_int, panic, path::Path, process, sync::Arc};
+use std::{env, ffi::c_int, path::Path, process, sync::Arc};
 
 use muster::{
     agents::{AgentMarkerFiles, MailFlagFiles, MailImageFiles},
-    cli::{self, Args, CliPorts, Dispatcher, EndingSignal, McpLaunch, ViewLaunch, ViewStarted},
+    cli::{
+        Args, CliPorts, Dispatcher, EndingSignal, ExportedShell, McpLaunch, RawModeGuard,
+        ViewLaunch, ViewStarted,
+    },
     error::MusterError,
     listening::OsListeningPorts,
     mail_notice::DesktopMailNotice,
@@ -64,30 +67,52 @@ static PORTS: LocalPorts = LocalPorts;
 /// Entry point: parses the command line and runs it on the concrete
 /// adapters wired here.
 fn main() {
-    restore_terminals_on_panic();
+    RawModeGuard::restore_on_panic();
     let args = Args::from_command_line(&PORTS);
     Dispatcher::run(args, &PORTS);
-}
-
-/// Installs the top-level panic hook: a terminal `muster attach` holds in
-/// raw mode is given back before the panic is printed, so the message is
-/// readable and the shell usable. A panic on one of the session's helper
-/// threads is held instead, and the session prints it once it has given the
-/// terminal back itself.
-fn restore_terminals_on_panic() {
-    let print = panic::take_hook();
-    panic::set_hook(Box::new(move |info| {
-        if cli::hold_helper_panic(info.to_string()) {
-            return;
-        }
-        cli::restore_terminals();
-        print(info);
-    }));
 }
 
 /// The concrete adapters this binary runs on: the user's own database,
 /// desktop and process table.
 struct LocalPorts;
+
+impl LocalPorts {
+    /// The agent this MCP server serves, found as its hooks find theirs,
+    /// marked beside the service socket; none when the agent cannot be
+    /// identified.
+    fn served_agent(&self) -> Option<ServedAgent> {
+        let markers = self.agent_markers();
+        let agent = markers.agent_of(Pid::try_new(process::id()).ok()?)?;
+        Some(ServedAgent::builder().markers(markers).agent(agent).build())
+    }
+
+    /// What wakes an agent mail was sent to: a nudge submitted to its herdr
+    /// pane when it waits idle there, else a desktop notice while `settings`
+    /// allow. An agent mid-turn is asked again through `retry` once it idles.
+    fn waker(
+        settings: Arc<dyn SettingsReader + Send + Sync>,
+        retry: Arc<dyn WakeRetry + Send + Sync>,
+    ) -> HerdrMailWaker {
+        HerdrMailWaker::from_env(
+            |name| env::var_os(name),
+            Arc::new(DesktopMailNotice::new(settings)),
+            retry,
+        )
+    }
+
+    /// What the database at `database` holds, opened read-only, creating and
+    /// migrating nothing, as the view and the CLI's lookups read it.
+    ///
+    /// # Errors
+    /// Returns what [`SqliteStore::existing`] returns.
+    fn opened_state(database: &Path) -> Result<OpenedState, ConfigError> {
+        Ok(match SqliteStore::existing(database)? {
+            ExistingDatabase::Absent => OpenedState::Absent,
+            ExistingDatabase::Older => OpenedState::Older,
+            ExistingDatabase::Current(store) => OpenedState::Current(Arc::new(store)),
+        })
+    }
+}
 
 impl CliPorts for LocalPorts {
     fn open_state(&self) -> Result<Arc<dyn LocalState>, ConfigError> {
@@ -96,7 +121,7 @@ impl CliPorts for LocalPorts {
 
     fn existing_state(&self) -> Result<OpenedState, ConfigError> {
         state_dir().map_or(Ok(OpenedState::Absent), |dir| {
-            opened_state(&dir.join(DATABASE_FILE))
+            Self::opened_state(&dir.join(DATABASE_FILE))
         })
     }
 
@@ -112,8 +137,10 @@ impl CliPorts for LocalPorts {
         Ok(Arc::new(ShellFiles::under(&state_dir()?)))
     }
 
+    /// The markers of every running agent, kept beside the service socket that
+    /// the agent's server and its hooks both find.
     fn agent_markers(&self) -> Arc<dyn AgentMarkers> {
-        agent_markers()
+        Arc::new(AgentMarkerFiles::under(&socket_dir()))
     }
 
     fn pane_occupant(&self) -> Arc<dyn PaneOccupant> {
@@ -124,8 +151,10 @@ impl CliPorts for LocalPorts {
         Arc::new(GitWorktrees)
     }
 
+    /// Every agent's mail flag, kept beside the service socket that a sender's
+    /// server and the recipient's hooks both find.
     fn mail_flags(&self) -> Arc<dyn MailFlags> {
-        mail_flags()
+        Arc::new(MailFlagFiles::under(&socket_dir()))
     }
 
     fn mail_images(&self) -> Result<Arc<dyn MailImages>, NoStateDir> {
@@ -133,42 +162,177 @@ impl CliPorts for LocalPorts {
     }
 
     fn mail_waker(&self, settings: Arc<dyn SettingsReader + Send + Sync>) -> Arc<dyn MailWaker> {
-        Arc::new(mail_waker(
+        Arc::new(Self::waker(
             settings,
             Arc::new(ServiceWakeRetry::new(CliPorts::service(self))),
         ))
     }
 
     fn hooked_shell_in(&self, root: &ProjectRoot) -> Option<Pid> {
-        cli::hooked_shell_in(root)
+        ExportedShell::working_in(root)
     }
 
     fn claim_state_dir(&self) -> bool {
         state_dir().is_ok_and(|dir| claimed_by_effective_user(&dir))
     }
 
+    /// The terminal workspace this process runs in: the herdr pane its
+    /// environment names, or none outside one.
     fn terminal_workspace(&self) -> Option<Arc<dyn TerminalWorkspace>> {
-        terminal_workspace()
+        HerdrWorkspace::from_env(|name| env::var_os(name))
+            .map(|workspace| Arc::new(workspace) as Arc<dyn TerminalWorkspace>)
     }
 
+    /// Serves muster to an agent over MCP on stdio, on this user's database and
+    /// service, until the agent disconnects; a herdr call still in flight then
+    /// is killed with everything it started.
+    ///
+    /// # Errors
+    /// Returns a [`MusterError`] when the database cannot be opened or the
+    /// server fails.
     fn serve_mcp(&self, launch: McpLaunch) -> Result<(), MusterError> {
-        serve_mcp(launch)
+        let store = SqliteStore::open_default()?;
+        let service: Arc<dyn ServiceAccess> = Arc::new(UserService);
+        let deps = McpDeps::builder()
+            .scope(
+                Scope::builder()
+                    .cwd(launch.cwd().clone())
+                    .base(launch.base().clone())
+                    .home(home_dir())
+                    .build(),
+            )
+            .agent(launch.agent().clone())
+            .service(service.clone())
+            .projects(Arc::new(store.clone()))
+            .coordination(Arc::new(store.clone()))
+            .mailbox(Arc::new(store.clone()))
+            .ledger(Arc::new(store.clone()))
+            .mail_flags(self.mail_flags())
+            .mail_images(Arc::new(MailImageFiles::under(&state_dir()?)))
+            .mail_waker(Arc::new(Self::waker(
+                Arc::new(store.clone()),
+                Arc::new(ServiceWakeRetry::new(service.clone())),
+            )))
+            .stacks(Arc::new(store.clone()))
+            .settings(Arc::new(store.clone()))
+            .edits(Arc::new(store))
+            .notifier(Arc::new(RunningServiceNotifier::new(service)))
+            .terminal_workspace(self.terminal_workspace())
+            .served(self.served_agent())
+            .binary(Arc::new(this_binary))
+            .build();
+        let served = run_stdio(deps);
+        child_group::end_all();
+        Ok(served?)
     }
 
     fn mcp_config(&self, executable: &Path) -> String {
         connection_config(executable)
     }
 
+    /// Serves `muster view` on this user's state, read-only, and service, which
+    /// it never starts: listens and starts serving, opens the browser at a
+    /// one-time address when `launch` asks, tells `started` the address and any
+    /// failure to open, then serves until a signal ends it. Returns the
+    /// terminate or hangup that did, or none for a Ctrl-C.
+    ///
+    /// # Errors
+    /// Returns a [`MusterError`] when there is no state directory, or the view
+    /// cannot listen or serve.
     fn serve_view(
         &self,
         launch: ViewLaunch,
         started: &dyn Fn(&ViewStarted),
     ) -> Result<Option<EndingSignal>, MusterError> {
-        serve_view(launch, started)
+        let state_dir = state_dir().map_err(WebError::from)?;
+        let database = state_dir.join(DATABASE_FILE);
+        let opened = database.clone();
+        let deps = ViewDeps::builder()
+            .port(*launch.port())
+            .cwd(launch.cwd().clone())
+            .floor(launch.floor().clone())
+            .home(home_dir())
+            .service(Arc::new(UserService))
+            .state(Arc::new(move || Self::opened_state(&opened)))
+            .database(database)
+            .manifests(Arc::new(ManifestFiles))
+            .holder_dirs(HolderDirs::placed(&state_dir))
+            .build();
+        let view = ViewServer::bind(deps)?.start()?;
+        let browser_failure = if *launch.open() {
+            view.open_in_browser().err().map(|error| error.to_string())
+        } else {
+            None
+        };
+        started(
+            &ViewStarted::builder()
+                .url(view.url())
+                .browser_failure(browser_failure)
+                .build(),
+        );
+        Ok(EndingSignal::from_number(view.wait()?))
     }
 
+    /// Runs this user's service until a client stops or replaces it, unless one
+    /// already runs, in which case it returns at once. Its own stderr goes to the
+    /// service log first, so a failure to start is recorded even when it was
+    /// spawned with no terminal. Every process runs under a holder launched from
+    /// this binary, with its logs under the state directory, and starts at the
+    /// open-files limit the service started with, read before `sysinfo` raises it.
+    /// What the service records as runs end goes through a database connection
+    /// of its own, so its wait for another writer never holds the loop's.
+    ///
+    /// # Errors
+    /// Returns a [`MusterError`] when the state directory, database or service
+    /// cannot be set up.
     fn run_service(&self) -> Result<(), MusterError> {
-        run_service()
+        let open_files = OpenFilesLimit::current();
+        let state_dir = state_dir().map_err(ServiceError::from)?;
+        prepare_state_dir(&state_dir)?;
+        redirect_stderr(&endpoint::log_path(&state_dir))?;
+        let Some(singleton) = Singleton::acquire(&state_dir)? else {
+            eprintln!("{SERVICE_ALREADY_RUNNING} (pid {})", process::id());
+            return Ok(());
+        };
+        let store = SqliteStore::open_default()?;
+        let recorder_store = SqliteStore::open_default()?;
+        let wake_store = SqliteStore::open_default()?;
+        let binary = env::current_exe()?;
+        let launcher = ExecHolderLauncher::builder()
+            .binary(binary.clone())
+            .open_files(open_files)
+            .build();
+        let runner = HolderRunner::new(Box::new(launcher), HolderDirs::placed(&state_dir));
+        let deps = ServiceDeps::builder()
+            .version(ServiceVersion::current())
+            .binary(binary)
+            .socket(endpoint::socket_path(&socket_dir(), &state_dir))
+            .holders(Arc::new(runner))
+            .ports(Box::new(LocalPorts))
+            .metrics(Some(Box::new(SysinfoMetrics::default())))
+            .stacks(Box::new(store.clone()))
+            .settings(Box::new(store.clone()))
+            .runs(Box::new(store.clone()))
+            .raised(Box::new(store.clone()))
+            .idle_stops(Box::new(store.clone()))
+            .run_writes(Box::new(recorder_store.clone()))
+            .raised_writes(Box::new(recorder_store.clone()))
+            .idle_stop_writes(Box::new(recorder_store))
+            .edits(Box::new(store))
+            .listening(Some(Box::new(OsListeningPorts::default())))
+            .shells(Arc::new(ShellFiles::under(&state_dir)))
+            .wakes(Some(
+                WakeDeps::builder()
+                    .waker(Arc::new(Self::waker(
+                        Arc::new(wake_store.clone()),
+                        Arc::new(NoWakeRetry),
+                    )))
+                    .mailbox(Arc::new(wake_store))
+                    .build(),
+            ))
+            .exit_signals(Some(Signals::new(SERVICE_EXIT_SIGNALS)?))
+            .build();
+        Ok(ServiceRuntime::run(singleton, deps)?)
     }
 
     fn run_holder(&self, spec: &Path) -> Result<(), MusterError> {
@@ -184,206 +348,4 @@ impl ProjectPorts for LocalPorts {
     fn port_occupants(&self) -> Option<Box<dyn PortOccupants>> {
         Some(Box::new(OsPortOccupants::default()))
     }
-}
-
-/// Serves muster to an agent over MCP on stdio, on this user's database and
-/// service, until the agent disconnects; a herdr call still in flight then
-/// is killed with everything it started.
-///
-/// # Errors
-/// Returns a [`MusterError`] when the database cannot be opened or the
-/// server fails.
-fn serve_mcp(launch: McpLaunch) -> Result<(), MusterError> {
-    let store = SqliteStore::open_default()?;
-    let service: Arc<dyn ServiceAccess> = Arc::new(UserService);
-    let deps = McpDeps::builder()
-        .scope(
-            Scope::builder()
-                .cwd(launch.cwd().clone())
-                .base(launch.base().clone())
-                .home(home_dir())
-                .build(),
-        )
-        .agent(launch.agent().clone())
-        .service(service.clone())
-        .projects(Arc::new(store.clone()))
-        .coordination(Arc::new(store.clone()))
-        .mailbox(Arc::new(store.clone()))
-        .ledger(Arc::new(store.clone()))
-        .mail_flags(mail_flags())
-        .mail_images(Arc::new(MailImageFiles::under(&state_dir()?)))
-        .mail_waker(Arc::new(mail_waker(
-            Arc::new(store.clone()),
-            Arc::new(ServiceWakeRetry::new(service.clone())),
-        )))
-        .stacks(Arc::new(store.clone()))
-        .settings(Arc::new(store.clone()))
-        .edits(Arc::new(store))
-        .notifier(Arc::new(RunningServiceNotifier::new(service)))
-        .terminal_workspace(terminal_workspace())
-        .served(served_agent())
-        .binary(Arc::new(this_binary))
-        .build();
-    let served = run_stdio(deps);
-    child_group::end_all();
-    Ok(served?)
-}
-
-/// The agent this MCP server serves, found as its hooks find theirs,
-/// marked beside the service socket; none when the agent cannot be
-/// identified.
-fn served_agent() -> Option<ServedAgent> {
-    let markers = agent_markers();
-    let agent = markers.agent_of(Pid::try_new(process::id()).ok()?)?;
-    Some(ServedAgent::builder().markers(markers).agent(agent).build())
-}
-
-/// The markers of every running agent, kept beside the service socket that
-/// the agent's server and its hooks both find.
-fn agent_markers() -> Arc<dyn AgentMarkers> {
-    Arc::new(AgentMarkerFiles::under(&socket_dir()))
-}
-
-/// Every agent's mail flag, kept beside the service socket that a sender's
-/// server and the recipient's hooks both find.
-fn mail_flags() -> Arc<dyn MailFlags> {
-    Arc::new(MailFlagFiles::under(&socket_dir()))
-}
-
-/// What wakes an agent mail was sent to: a nudge submitted to its herdr
-/// pane when it waits idle there, else a desktop notice while `settings`
-/// allow. An agent mid-turn is asked again through `retry` once it idles.
-fn mail_waker(
-    settings: Arc<dyn SettingsReader + Send + Sync>,
-    retry: Arc<dyn WakeRetry + Send + Sync>,
-) -> HerdrMailWaker {
-    HerdrMailWaker::from_env(
-        |name| env::var_os(name),
-        Arc::new(DesktopMailNotice::new(settings)),
-        retry,
-    )
-}
-
-/// What the database at `database` holds, opened read-only, creating and
-/// migrating nothing, as the view and the CLI's lookups read it.
-///
-/// # Errors
-/// Returns what [`SqliteStore::existing`] returns.
-fn opened_state(database: &Path) -> Result<OpenedState, ConfigError> {
-    Ok(match SqliteStore::existing(database)? {
-        ExistingDatabase::Absent => OpenedState::Absent,
-        ExistingDatabase::Older => OpenedState::Older,
-        ExistingDatabase::Current(store) => OpenedState::Current(Arc::new(store)),
-    })
-}
-
-/// Serves `muster view` on this user's state, read-only, and service, which
-/// it never starts: listens and starts serving, opens the browser at a
-/// one-time address when `launch` asks, tells `started` the address and any
-/// failure to open, then serves until a signal ends it. Returns the
-/// terminate or hangup that did, or none for a Ctrl-C.
-///
-/// # Errors
-/// Returns a [`MusterError`] when there is no state directory, or the view
-/// cannot listen or serve.
-fn serve_view(
-    launch: ViewLaunch,
-    started: &dyn Fn(&ViewStarted),
-) -> Result<Option<EndingSignal>, MusterError> {
-    let state_dir = state_dir().map_err(WebError::from)?;
-    let database = state_dir.join(DATABASE_FILE);
-    let opened = database.clone();
-    let deps = ViewDeps::builder()
-        .port(*launch.port())
-        .cwd(launch.cwd().clone())
-        .floor(launch.floor().clone())
-        .home(home_dir())
-        .service(Arc::new(UserService))
-        .state(Arc::new(move || opened_state(&opened)))
-        .database(database)
-        .manifests(Arc::new(ManifestFiles))
-        .holder_dirs(HolderDirs::placed(&state_dir))
-        .build();
-    let view = ViewServer::bind(deps)?.start()?;
-    let browser_failure = if *launch.open() {
-        view.open_in_browser().err().map(|error| error.to_string())
-    } else {
-        None
-    };
-    started(
-        &ViewStarted::builder()
-            .url(view.url())
-            .browser_failure(browser_failure)
-            .build(),
-    );
-    Ok(EndingSignal::from_number(view.wait()?))
-}
-
-/// The terminal workspace this process runs in: the herdr pane its
-/// environment names, or none outside one.
-fn terminal_workspace() -> Option<Arc<dyn TerminalWorkspace>> {
-    HerdrWorkspace::from_env(|name| env::var_os(name))
-        .map(|workspace| Arc::new(workspace) as Arc<dyn TerminalWorkspace>)
-}
-
-/// Runs this user's service until a client stops or replaces it, unless one
-/// already runs, in which case it returns at once. Its own stderr goes to the
-/// service log first, so a failure to start is recorded even when it was
-/// spawned with no terminal. Every process runs under a holder launched from
-/// this binary, with its logs under the state directory, and starts at the
-/// open-files limit the service started with, read before `sysinfo` raises it.
-/// What the service records as runs end goes through a database connection
-/// of its own, so its wait for another writer never holds the loop's.
-///
-/// # Errors
-/// Returns a [`MusterError`] when the state directory, database or service
-/// cannot be set up.
-fn run_service() -> Result<(), MusterError> {
-    let open_files = OpenFilesLimit::current();
-    let state_dir = state_dir().map_err(ServiceError::from)?;
-    prepare_state_dir(&state_dir)?;
-    redirect_stderr(&endpoint::log_path(&state_dir))?;
-    let Some(singleton) = Singleton::acquire(&state_dir)? else {
-        eprintln!("{SERVICE_ALREADY_RUNNING} (pid {})", process::id());
-        return Ok(());
-    };
-    let store = SqliteStore::open_default()?;
-    let recorder_store = SqliteStore::open_default()?;
-    let wake_store = SqliteStore::open_default()?;
-    let binary = env::current_exe()?;
-    let launcher = ExecHolderLauncher::builder()
-        .binary(binary.clone())
-        .open_files(open_files)
-        .build();
-    let runner = HolderRunner::new(Box::new(launcher), HolderDirs::placed(&state_dir));
-    let deps = ServiceDeps::builder()
-        .version(ServiceVersion::current())
-        .binary(binary)
-        .socket(endpoint::socket_path(&socket_dir(), &state_dir))
-        .holders(Arc::new(runner))
-        .ports(Box::new(LocalPorts))
-        .metrics(Some(Box::new(SysinfoMetrics::default())))
-        .stacks(Box::new(store.clone()))
-        .settings(Box::new(store.clone()))
-        .runs(Box::new(store.clone()))
-        .raised(Box::new(store.clone()))
-        .idle_stops(Box::new(store.clone()))
-        .run_writes(Box::new(recorder_store.clone()))
-        .raised_writes(Box::new(recorder_store.clone()))
-        .idle_stop_writes(Box::new(recorder_store))
-        .edits(Box::new(store))
-        .listening(Some(Box::new(OsListeningPorts::default())))
-        .shells(Arc::new(ShellFiles::under(&state_dir)))
-        .wakes(Some(
-            WakeDeps::builder()
-                .waker(Arc::new(mail_waker(
-                    Arc::new(wake_store.clone()),
-                    Arc::new(NoWakeRetry),
-                )))
-                .mailbox(Arc::new(wake_store))
-                .build(),
-        ))
-        .exit_signals(Some(Signals::new(SERVICE_EXIT_SIGNALS)?))
-        .build();
-    Ok(ServiceRuntime::run(singleton, deps)?)
 }

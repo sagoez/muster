@@ -6,7 +6,7 @@ use strum::Display;
 
 use crate::cli::mcp::{
     context::{fence::Fence, rendering::Rendering},
-    quoted::{SHORTENED, bounded, credit},
+    quoted::{Credit, Quoted, SHORTENED},
 };
 
 /// The most bytes a message's body takes as shown: past the most a body
@@ -124,10 +124,10 @@ impl MailLetter {
     /// One message: who sent it, from where and when, marked when `earlier`
     /// than the recipient's session, then its body quoted.
     fn message(message: &Message, earlier: bool) -> String {
-        let mut line = format!("{} {}", Self::Sent, credit(message.sender()));
+        let mut line = format!("{} {}", Self::Sent, Credit(message.sender()));
         if let Some(project) = message.project() {
             let folder = project.as_ref().to_string_lossy();
-            let _ = write!(line, " {} {}", Self::In, folder_shown(&folder));
+            let _ = write!(line, " {} {}", Self::In, Self::folder_shown(&folder));
         }
         let _ = write!(line, " {} {}", Self::At, message.sent_at().to_wire());
         if earlier {
@@ -164,6 +164,25 @@ impl MailLetter {
         let ending = if cut == 0 { "" } else { ending };
         Some(format!("{words}{ending}{LINE_BREAK}{image}"))
     }
+
+    /// `folder` quoted within [`FOLDER_SHOWN_MAX_BYTES`]: past that, the
+    /// longest end of it whose quoted form fits after [`SHORTENED`], as the end
+    /// is where two folders differ.
+    fn folder_shown(folder: &str) -> String {
+        let (whole, cut) = Rendering::Quoted.fitted(folder, FOLDER_SHOWN_MAX_BYTES, 0);
+        if cut == 0 {
+            return whole;
+        }
+        let room = FOLDER_SHOWN_MAX_BYTES - SHORTENED.len();
+        (folder.len().saturating_sub(room)..folder.len())
+            .filter(|&at| folder.is_char_boundary(at))
+            .map(|at| Rendering::Quoted.fitted(&folder[at..], room, 0))
+            .find(|(_, left_off)| *left_off == 0)
+            .map_or_else(
+                || Quoted(folder).within(FOLDER_SHOWN_MAX_BYTES),
+                |(tail, _)| format!("{SHORTENED}{tail}"),
+            )
+    }
 }
 
 impl From<MailTrust> for MailLetter {
@@ -174,25 +193,6 @@ impl From<MailTrust> for MailLetter {
             MailTrust::Peer => Self::Peer,
         }
     }
-}
-
-/// `folder` quoted within [`FOLDER_SHOWN_MAX_BYTES`]: past that, the
-/// longest end of it whose quoted form fits after [`SHORTENED`], as the end
-/// is where two folders differ.
-fn folder_shown(folder: &str) -> String {
-    let (whole, cut) = Rendering::Quoted.fitted(folder, FOLDER_SHOWN_MAX_BYTES, 0);
-    if cut == 0 {
-        return whole;
-    }
-    let room = FOLDER_SHOWN_MAX_BYTES - SHORTENED.len();
-    (folder.len().saturating_sub(room)..folder.len())
-        .filter(|&at| folder.is_char_boundary(at))
-        .map(|at| Rendering::Quoted.fitted(&folder[at..], room, 0))
-        .find(|(_, left_off)| *left_off == 0)
-        .map_or_else(
-            || bounded(folder, FOLDER_SHOWN_MAX_BYTES),
-            |(tail, _)| format!("{SHORTENED}{tail}"),
-        )
 }
 
 #[cfg(test)]
@@ -437,12 +437,12 @@ mod tests {
     #[test]
     fn a_long_folder_keeps_its_end() {
         let deep = format!("/{}{SHOP}", "deep/".repeat(200));
-        let shown = folder_shown(&deep);
+        let shown = MailLetter::folder_shown(&deep);
         assert!(shown.starts_with(SHORTENED), "{shown}");
         assert!(shown.ends_with(&format!("/{SHOP}\"")), "{shown}");
         assert!(shown.len() <= FOLDER_SHOWN_MAX_BYTES, "{}", shown.len());
 
         let near = format!("/{}", "x".repeat(FOLDER_SHOWN_MAX_BYTES - 3));
-        assert_eq!(folder_shown(&near), format!("\"{near}\""));
+        assert_eq!(MailLetter::folder_shown(&near), format!("\"{near}\""));
     }
 }

@@ -1,5 +1,7 @@
 //! `muster config`: list, read and change the settings.
 
+use std::fmt::{self, Display, Formatter};
+
 use muster_client::SettingView;
 use muster_domain::{
     config::{SettingChange, SettingKey},
@@ -19,57 +21,61 @@ use crate::cli::{
 /// Between a key and its new value in the `set` line.
 const ASSIGNS: &str = " = ";
 
-/// Every setting.
-///
-/// # Errors
-/// Returns the [`CliError`] of settings that cannot be read.
-pub fn settings(invocation: &Invocation<'_>) -> Result<Settings, CliError> {
-    Ok(invocation.store()?.load()?)
-}
+impl Invocation<'_> {
+    /// Every setting.
+    ///
+    /// # Errors
+    /// Returns the [`CliError`] of settings that cannot be read.
+    pub fn settings(&self) -> Result<Settings, CliError> {
+        Ok(self.store()?.load()?)
+    }
 
-/// Changes the setting `key` to `raw`, read as `config get` prints it, and
-/// tells a running service.
-///
-/// # Errors
-/// Returns the [`CliError::Config`] of a value the setting does not accept,
-/// or of settings that cannot be written.
-pub fn set_setting(
-    invocation: &Invocation<'_>,
-    key: SettingKey,
-    raw: &str,
-) -> Result<SettingView, CliError> {
-    let change = SettingChange::parse(key, raw)?;
-    let store = invocation.store()?;
-    let settings = invocation
-        .editor(store.as_ref())
-        .configure(&change, &Author::human())?;
-    Ok(SettingView::of(&settings, key))
+    /// Changes the setting `key` to `raw`, read as `config get` prints it, and
+    /// tells a running service.
+    ///
+    /// # Errors
+    /// Returns the [`CliError::Config`] of a value the setting does not accept,
+    /// or of settings that cannot be written.
+    pub fn set_setting(&self, key: SettingKey, raw: &str) -> Result<SettingView, CliError> {
+        let change = SettingChange::parse(key, raw)?;
+        let store = self.store()?;
+        let settings = self
+            .editor(store.as_ref())
+            .configure(&change, &Author::human())?;
+        Ok(SettingView::of(&settings, key))
+    }
 }
 
 /// The `config list` table: one `key  value` line per setting, aligned.
-pub fn settings_table(settings: &Settings) -> String {
-    let width = SettingKey::iter()
-        .map(|key| UnicodeWidthStr::width(key.to_string().as_str()))
-        .max()
-        .unwrap_or(0);
-    SettingKey::iter()
-        .map(|key| {
-            format!(
-                "{:width$}{COLUMN_GAP}{}",
-                key.to_string(),
-                settings.value_text(key)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+pub struct SettingsTable<'a>(pub &'a Settings);
+
+impl Display for SettingsTable<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let width = SettingKey::iter()
+            .map(|key| UnicodeWidthStr::width(key.to_string().as_str()))
+            .max()
+            .unwrap_or(0);
+        let lines: Vec<String> = SettingKey::iter()
+            .map(|key| {
+                format!(
+                    "{:width$}{COLUMN_GAP}{}",
+                    key.to_string(),
+                    self.0.value_text(key)
+                )
+            })
+            .collect();
+        f.write_str(&lines.join("\n"))
+    }
 }
 
 /// The framed line `config set` prints: `detach-key = ctrl-]`.
-pub fn set_rows(view: &SettingView) -> Report {
-    Report::new(CommandName::Config.invocation(), vec![Row::unlabeled(
-        RowKind::Ok,
-        format!("{}{ASSIGNS}{}", view.key(), view.value()),
-    )])
+impl From<&SettingView> for Report {
+    fn from(view: &SettingView) -> Self {
+        Self::new(CommandName::Config.invocation(), vec![Row::unlabeled(
+            RowKind::Ok,
+            format!("{}{ASSIGNS}{}", view.key(), view.value()),
+        )])
+    }
 }
 
 #[cfg(test)]
@@ -111,7 +117,7 @@ mod tests {
     /// `config set` reads back.
     #[test]
     fn the_list_has_one_aligned_line_per_setting() {
-        let table = settings_table(&seeded());
+        let table = SettingsTable(&seeded()).to_string();
 
         assert_eq!(table.lines().count(), SettingKey::iter().count());
         assert!(table.contains("detach-key             ctrl-\\"), "{table}");

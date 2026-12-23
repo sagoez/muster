@@ -30,7 +30,7 @@ use crate::cli::{
             memory::claude_dir::{CLAUDE_CONFIG_DIR_ENV, ClaudeDir},
         },
         hook_agent::{HookAgent, SESSION_MARKER_WAIT},
-        hook_run::{HOOK_DEADLINE, hook_input, print_reply},
+        hook_run::{HOOK_DEADLINE, HookLine, HookRun},
         inbox::inbox_answer::InboxAnswer,
         mcp_command::McpCommand,
         mcp_launch::McpLaunch,
@@ -156,7 +156,7 @@ impl Dispatcher<'_> {
     /// for; a watchdog ends it, exiting with success and so letting the call
     /// run, at [`HOOK_DEADLINE`](crate::cli::mcp::hook_run::HOOK_DEADLINE).
     fn print_guard_answer(&self) {
-        let Some((raw, hook)) = hook_input() else {
+        let Some(run) = HookRun::read() else {
             return;
         };
         let env_root = env_project(env::var_os(MUSTER_PROJECT_ENV).map(PathBuf::from));
@@ -168,14 +168,14 @@ impl Dispatcher<'_> {
         let answer = HookAnswer::builder()
             .ports(self.invocation.ports())
             .env(&|key| env::var(key).ok())
-            .hook(hook)
+            .hook(run.hook())
             .env_project(env_root.as_deref())
             .home(home.as_deref())
             .claude_dir(claude.as_ref())
             .build()
-            .answer(&raw);
+            .answer(run.raw());
         if let Some(answer) = answer {
-            let _ = print_reply(&answer);
+            let _ = HookLine(&answer).print();
         }
     }
 
@@ -185,17 +185,17 @@ impl Dispatcher<'_> {
     /// its input first, so the agent never writes into a closed pipe, and a
     /// watchdog ends it, showing nothing, at [`HOOK_DEADLINE`](crate::cli::mcp::hook_run::HOOK_DEADLINE).
     fn print_inbox(&self) {
-        let Some((raw, hook)) = hook_input() else {
+        let Some(run) = HookRun::read() else {
             return;
         };
         let reply = InboxAnswer::builder()
             .ports(self.invocation.ports())
             .env(&|key| env::var(key).ok())
-            .hook(hook)
+            .hook(run.hook())
             .build()
-            .answer(&raw);
+            .answer(run.raw());
         if let Some(reply) = reply
-            && print_reply(reply.text()).is_ok()
+            && HookLine(reply.text()).print().is_ok()
         {
             reply.shown();
         }

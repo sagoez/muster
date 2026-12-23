@@ -10,7 +10,7 @@ use crate::{
         command_line::{CommandName, cli_ports::CliPorts},
         failure::error::CliError,
     },
-    shell::{HookShell, hook_script},
+    shell::HookShell,
 };
 
 /// The command that prints the hook.
@@ -22,30 +22,28 @@ const EVAL_CLOSE: &str = ")\"";
 /// Ends the fish line, which sources what the command prints.
 const FISH_SOURCE: &str = " | source";
 
-/// Prints the hook for `shell`, running `binary` at each prompt and reading
-/// notes from the folder the ports' shell files keep them in.
-///
-/// # Errors
-/// Returns [`CliError::Client`] when there is no state directory, or
-/// [`CliError::Unhookable`] when a path cannot be written into the script.
-pub fn shell_init(
-    ports: &dyn CliPorts,
-    shell: HookShell,
-    binary: &Path,
-) -> Result<String, CliError> {
-    let notes_dir = ports
-        .shell_registry()
-        .map_err(ClientError::from)?
-        .notes_dir();
-    Ok(hook_script(shell, binary, &notes_dir)?)
-}
+impl HookShell {
+    /// The hook for this shell, running `binary` at each prompt and reading
+    /// notes from the folder the ports' shell files keep them in.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Client`] when there is no state directory, or
+    /// [`CliError::Unhookable`] when a path cannot be written into the script.
+    pub fn init_script(self, ports: &dyn CliPorts, binary: &Path) -> Result<String, CliError> {
+        let notes_dir = ports
+            .shell_registry()
+            .map_err(ClientError::from)?
+            .notes_dir();
+        Ok(self.script(binary, &notes_dir)?)
+    }
 
-/// The line a person adds to `shell`'s rc file to load the hook.
-pub fn rc_line(shell: HookShell) -> String {
-    let command = format!("{} {shell}", CommandName::ShellInit.invocation());
-    match shell {
-        HookShell::Bash | HookShell::Zsh => format!("{EVAL_OPEN}{command}{EVAL_CLOSE}"),
-        HookShell::Fish => format!("{command}{FISH_SOURCE}"),
+    /// The line a person adds to this shell's rc file to load the hook.
+    pub fn rc_line(self) -> String {
+        let command = format!("{} {self}", CommandName::ShellInit.invocation());
+        match self {
+            HookShell::Bash | HookShell::Zsh => format!("{EVAL_OPEN}{command}{EVAL_CLOSE}"),
+            HookShell::Fish => format!("{command}{FISH_SOURCE}"),
+        }
     }
 }
 
@@ -74,7 +72,7 @@ mod tests {
 
         let hooks: Vec<String> = HookShell::iter()
             .map(|shell| {
-                let script = shell_init(&ports, shell, Path::new(BINARY)).unwrap();
+                let script = shell.init_script(&ports, Path::new(BINARY)).unwrap();
                 assert!(script.contains(notes), "{shell}: {script}");
                 format!("# {shell}\n{}", script.replace(notes, NOTES_PLACEHOLDER))
             })
@@ -89,7 +87,9 @@ mod tests {
         let (store, _scratch) = fresh_store();
         let ports = FakePorts::new(store);
 
-        let refused = shell_init(&ports, HookShell::Bash, Path::new("/opt/mu\0ster")).unwrap_err();
+        let refused = HookShell::Bash
+            .init_script(&ports, Path::new("/opt/mu\0ster"))
+            .unwrap_err();
 
         assert!(matches!(refused, CliError::Unhookable(_)), "{refused}");
         assert_eq!(refused.kind(), FailureKind::InvalidInput);
@@ -99,13 +99,13 @@ mod tests {
     #[test]
     fn each_shell_s_rc_line_loads_its_hook() {
         assert_eq!(
-            rc_line(HookShell::Bash),
+            HookShell::Bash.rc_line(),
             r#"eval "$(muster shell-init bash)""#
         );
         assert_eq!(
-            rc_line(HookShell::Zsh),
+            HookShell::Zsh.rc_line(),
             r#"eval "$(muster shell-init zsh)""#
         );
-        assert_eq!(rc_line(HookShell::Fish), "muster shell-init fish | source");
+        assert_eq!(HookShell::Fish.rc_line(), "muster shell-init fish | source");
     }
 }

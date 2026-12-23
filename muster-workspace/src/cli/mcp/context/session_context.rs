@@ -24,7 +24,7 @@ use crate::cli::mcp::{
         listing::Listing,
         page::{LINE_BREAK, OMISSIONS_RESERVE, Page},
     },
-    quoted::{PROJECT_NAME_MAX_BYTES, ROOT_MAX_BYTES, bounded},
+    quoted::{PROJECT_NAME_MAX_BYTES, Quoted, ROOT_MAX_BYTES},
 };
 
 /// How long `muster mcp context` may take before it ends printing nothing:
@@ -102,11 +102,8 @@ impl SessionContext<'_> {
     fn label(&self) -> String {
         format!(
             "{LEAD} {} ({}), {LABEL}",
-            bounded(self.project.name().as_ref(), PROJECT_NAME_MAX_BYTES),
-            bounded(
-                &self.project.root().as_ref().display().to_string(),
-                ROOT_MAX_BYTES
-            ),
+            Quoted(self.project.name().as_ref()).within(PROJECT_NAME_MAX_BYTES),
+            Quoted(&self.project.root().as_ref().display().to_string()).within(ROOT_MAX_BYTES),
         )
     }
 

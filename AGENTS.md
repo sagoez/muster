@@ -217,7 +217,7 @@ What each part does:
   the `ProcessRunner` the composition root hands it; `PortablePtyRunner`
   (portable-pty) is that runner.
 - **The shell hook** (`muster-workspace/src/shell`) - the hook each shell
-  loads (`hook_script`, over the scripts in `shell/scripts`) and
+  loads (`HookShell::script`, over the scripts in `shell/scripts`) and
   `ShellFiles`, the shell records and pending notes kept under `shells/` in
   the state directory, behind the `ShellRegistry` port.
   `muster __shell-report` is the hidden command the hook runs.
@@ -323,8 +323,9 @@ muster-workspace/
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
     agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail; MailImages via one copy per image sent
     detect/            # stack detection for `muster init`
+    process_tree/      # walks up (ProcessTable, Ancestor) and down (ProcessTree) the running processes
     worktrees/         # `Worktrees` via the git binary (GitWorktrees)
-    listening.rs, mail_notice.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, process_tree.rs, sleeper.rs (cfg(test): the child every process test watches)
+    listening.rs, mail_notice.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, sleeper.rs (cfg(test): the child every process test watches)
   tests/
     exec/              # one integration test crate running the built binary
       main.rs          # declares the suites and their fixtures

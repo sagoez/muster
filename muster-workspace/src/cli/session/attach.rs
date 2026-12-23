@@ -2,24 +2,22 @@
 //! screen and pass keystrokes to it until the detach key, like `tmux attach`.
 
 use std::{
-    fs::File,
-    io::{self, Write},
+    io,
     net::Shutdown,
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{SyncSender, sync_channel},
+        mpsc::sync_channel,
     },
     thread::JoinHandle,
     time::Duration,
 };
 
-use muster_client::{ClientError, ServiceClient};
+use muster_client::ClientError;
 use muster_domain::{
     constants::APP_NAME,
-    project::Project,
     value::{DetachKey, ProcessName, printable},
 };
 use muster_protocol::{
@@ -42,11 +40,9 @@ use crate::cli::{
         keys::detach_scanner::DetachScanner,
         pump::{
             announce::Announce, attach_end::AttachEnd, attach_event::AttachEvent,
-            attach_pump::AttachPump, session_thread::spawn_session_thread,
+            attach_pump::AttachPump, session_thread::SessionThread,
         },
-        signals::{
-            host_signals::HostSignals, session_alarm::SessionAlarm, signal_source::SignalSource,
-        },
+        signals::{session_alarm::SessionAlarm, signal_source::SignalSource},
     },
 };
 
@@ -70,34 +66,6 @@ const TITLE_SEPARATOR: &str = ":";
 /// Said after the session when the holder dropped typed input.
 const DROPPED_INPUT: &str =
     "some of what was typed did not reach it: it was not reading its input fast enough";
-
-/// Attaches `terminal` to the process of `project` named exactly `name`. The
-/// holder counts the session for the service, so nothing is noted here.
-/// `announce` says which process it attached to and how to detach, once the
-/// process is reached and before the terminal is taken over.
-///
-/// # Errors
-/// Returns [`ClientError::NotRunning`] when the process does not run, or the
-/// session's failure.
-pub fn attach_named(
-    client: ServiceClient,
-    project: &Project,
-    name: ProcessName,
-    terminal: HostTerminal,
-    read_only: bool,
-    detach: DetachKey,
-    announce: Announce,
-) -> Result<AttachEnd, CliError> {
-    let target = client.for_project(project).locate(&name)?;
-    AttachSession::new(name, terminal, Box::new(HostSignals::default()), announce)
-        .run(target, read_only, detach)
-}
-
-/// The hint naming the process and the detach key, shown before the
-/// session takes over the terminal and in its window title while attached.
-pub fn attach_hint(name: &ProcessName, detach: &DetachKey) -> String {
-    printable(&format!("{name} - {detach} {HINT_DETACH}"))
-}
 
 /// A person's terminal attached to one process: its screen drawn, its
 /// keystrokes passed on, until the detach key, the process's exit, a signal
@@ -152,24 +120,28 @@ impl AttachSession {
             mut signals,
             announce,
         } = self;
-        let (stream, greeting) = connect(&name, target.socket(), read_only)?;
+        let (stream, greeting) = Self::connect(&name, target.socket(), read_only)?;
         let (events, inbox) = sync_channel(EVENT_CAPACITY);
         let alarm = Arc::new(SessionAlarm::default());
         signals.listen(events.clone(), Arc::clone(&alarm))?;
         let closer = stream.try_clone().map_err(CliError::Terminal)?;
-        let reader = spawn_holder_reader(
+        let reader = Self::read_holder(
+            SessionThread::builder()
+                .events(events.clone())
+                .alarm(Arc::clone(&alarm))
+                .build(),
             stream.try_clone().map_err(CliError::Terminal)?,
-            events.clone(),
-            Arc::clone(&alarm),
         );
         let stop = Arc::new(AtomicBool::new(false));
-        let input = spawn_input_reader(
+        let input = Self::read_input(
+            SessionThread::builder()
+                .events(events)
+                .alarm(Arc::clone(&alarm))
+                .build(),
             terminal.input().try_clone().map_err(CliError::Terminal)?,
             Arc::clone(&stop),
-            events,
-            Arc::clone(&alarm),
         );
-        let hint = attach_hint(&name, &detach);
+        let hint = Self::hint(&name, &detach);
         let note = if read_only { HINT_READ_ONLY } else { "" };
         let end = announce(&format!(
             "{HINT_ATTACHED} {name}{note} - {detach} {HINT_DETACH}"
@@ -196,7 +168,7 @@ impl AttachSession {
             let dropped = pump.dropped_input();
             drop(pump);
             if dropped {
-                let _ = draw_line(&terminal, &format!("{name}: {DROPPED_INPUT}"));
+                let _ = terminal.draw_line(&format!("{name}: {DROPPED_INPUT}"));
             }
             end
         });
@@ -207,130 +179,118 @@ impl AttachSession {
         let _ = reader.join();
         let _ = input.join();
         if let Some(message) = alarm.take_panic_message() {
-            let _ = draw_line(&terminal, &message);
+            let _ = terminal.draw_line(&message);
         }
         end.map(|end| alarm.ending().map_or(end, AttachEnd::Signalled))
     }
-}
 
-/// Connects to the holder at `socket` and reads its screen.
-///
-/// # Errors
-/// Returns [`ClientError::NotRunning`] when no holder serves the socket, or
-/// [`CliError::AttachLost`] when the exchange fails otherwise.
-fn connect(
-    name: &ProcessName,
-    socket: &Path,
-    read_only: bool,
-) -> Result<(UnixStream, Greeting), CliError> {
-    let failed = |source: HolderError| match &source {
-        HolderError::Io(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            ClientError::NotRunning(name.clone()).into()
-        },
-        HolderError::NoSnapshot(_) => ClientError::NotRunning(name.clone()).into(),
-        HolderError::Io(_)
-        | HolderError::Pty(_)
-        | HolderError::Json(_)
-        | HolderError::UnexpectedFrame(_)
-        | HolderError::MalformedPayload(_)
-        | HolderError::MissingProject
-        | HolderError::MissingChildPid
-        | HolderError::UnrecordablePid(_)
-        | HolderError::MissingChildInput
-        | HolderError::InsecureSocketDir { .. }
-        | HolderError::SocketWithoutFolder(_)
-        | HolderError::NotReady(_)
-        | HolderError::FailedToStart { .. }
-        | HolderError::CursorAhead { .. } => CliError::AttachLost {
-            name: name.clone(),
-            source,
-        },
-    };
-    let mut stream = ipc::connect(socket).map_err(|error| failed(error.into()))?;
-    let greeting = greet(
-        &mut stream,
-        socket,
-        ClientRole::Attach { read_only },
-        GREETING_TIMEOUT,
-    )
-    .map_err(failed)?;
-    stream
-        .set_read_timeout(None)
-        .map_err(|error| failed(error.into()))?;
-    Ok((stream, greeting))
-}
+    /// The hint naming the process and the detach key, shown before the
+    /// session takes over the terminal and in its window title while attached.
+    fn hint(name: &ProcessName, detach: &DetachKey) -> String {
+        printable(&format!("{name} - {detach} {HINT_DETACH}"))
+    }
 
-/// Prints `line` on the terminal while it is not in raw mode.
-///
-/// # Errors
-/// Returns the I/O error when the terminal cannot be written.
-fn draw_line(terminal: &HostTerminal, line: &str) -> io::Result<()> {
-    let mut output = File::from(terminal.output().try_clone()?);
-    writeln!(output, "{line}")
-}
+    /// Connects to the holder at `socket` and reads its screen.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::NotRunning`] when no holder serves the socket, or
+    /// [`CliError::AttachLost`] when the exchange fails otherwise.
+    fn connect(
+        name: &ProcessName,
+        socket: &Path,
+        read_only: bool,
+    ) -> Result<(UnixStream, Greeting), CliError> {
+        let failed = |source: HolderError| match &source {
+            HolderError::Io(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                ClientError::NotRunning(name.clone()).into()
+            },
+            HolderError::NoSnapshot(_) => ClientError::NotRunning(name.clone()).into(),
+            HolderError::Io(_)
+            | HolderError::Pty(_)
+            | HolderError::Json(_)
+            | HolderError::UnexpectedFrame(_)
+            | HolderError::MalformedPayload(_)
+            | HolderError::MissingProject
+            | HolderError::MissingChildPid
+            | HolderError::UnrecordablePid(_)
+            | HolderError::MissingChildInput
+            | HolderError::InsecureSocketDir { .. }
+            | HolderError::SocketWithoutFolder(_)
+            | HolderError::NotReady(_)
+            | HolderError::FailedToStart { .. }
+            | HolderError::CursorAhead { .. } => CliError::AttachLost {
+                name: name.clone(),
+                source,
+            },
+        };
+        let mut stream = ipc::connect(socket).map_err(|error| failed(error.into()))?;
+        let greeting = greet(
+            &mut stream,
+            socket,
+            ClientRole::Attach { read_only },
+            GREETING_TIMEOUT,
+        )
+        .map_err(failed)?;
+        stream
+            .set_read_timeout(None)
+            .map_err(|error| failed(error.into()))?;
+        Ok((stream, greeting))
+    }
 
-/// Reads the holder's messages into `events` until the connection ends.
-fn spawn_holder_reader(
-    mut stream: UnixStream,
-    events: SyncSender<AttachEvent>,
-    alarm: Arc<SessionAlarm>,
-) -> JoinHandle<()> {
-    spawn_session_thread(events, alarm, move |events| {
-        loop {
-            match HolderMessage::read_from(&mut stream) {
-                Ok(message) => {
-                    if events.send(AttachEvent::Holder(message)).is_err() {
+    /// Reads the holder's messages on `thread` until the connection ends.
+    fn read_holder(thread: SessionThread, mut stream: UnixStream) -> JoinHandle<()> {
+        thread.spawn(move |events| {
+            loop {
+                match HolderMessage::read_from(&mut stream) {
+                    Ok(message) => {
+                        if events.send(AttachEvent::Holder(message)).is_err() {
+                            return;
+                        }
+                    },
+                    Err(error) => {
+                        let _ = events.send(AttachEvent::HolderLost(error));
                         return;
-                    }
-                },
-                Err(error) => {
-                    let _ = events.send(AttachEvent::HolderLost(error));
-                    return;
-                },
+                    },
+                }
             }
-        }
-    })
-}
+        })
+    }
 
-/// Reads what is typed into `events` until the input ends or `stop` is set,
-/// which it checks between reads so nothing typed after the session is
-/// taken from the shell.
-fn spawn_input_reader(
-    input: OwnedFd,
-    stop: Arc<AtomicBool>,
-    events: SyncSender<AttachEvent>,
-    alarm: Arc<SessionAlarm>,
-) -> JoinHandle<()> {
-    spawn_session_thread(events, alarm, move |events| {
-        let timeout = Timespec::try_from(INPUT_POLL).ok();
-        let mut chunk = [0; INPUT_CHUNK];
-        loop {
-            let mut ready = [PollFd::new(&input, PollFlags::IN)];
-            let polled = poll(&mut ready, timeout.as_ref());
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let event = match polled {
-                Ok(0) | Err(Errno::INTR) => continue,
-                Ok(_) => match read(&input, &mut chunk) {
-                    Ok(0) => AttachEvent::InputClosed,
-                    Ok(length) => AttachEvent::Typed(chunk[..length].to_vec()),
-                    Err(Errno::INTR | Errno::AGAIN) => continue,
+    /// Reads what is typed on `thread` until the input ends or `stop` is set,
+    /// which it checks between reads so nothing typed after the session is
+    /// taken from the shell.
+    fn read_input(thread: SessionThread, input: OwnedFd, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+        thread.spawn(move |events| {
+            let timeout = Timespec::try_from(INPUT_POLL).ok();
+            let mut chunk = [0; INPUT_CHUNK];
+            loop {
+                let mut ready = [PollFd::new(&input, PollFlags::IN)];
+                let polled = poll(&mut ready, timeout.as_ref());
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let event = match polled {
+                    Ok(0) | Err(Errno::INTR) => continue,
+                    Ok(_) => match read(&input, &mut chunk) {
+                        Ok(0) => AttachEvent::InputClosed,
+                        Ok(length) => AttachEvent::Typed(chunk[..length].to_vec()),
+                        Err(Errno::INTR | Errno::AGAIN) => continue,
+                        Err(_) => AttachEvent::InputClosed,
+                    },
                     Err(_) => AttachEvent::InputClosed,
-                },
-                Err(_) => AttachEvent::InputClosed,
-            };
-            let closed = matches!(event, AttachEvent::InputClosed);
-            if events.send(event).is_err() || closed {
-                return;
+                };
+                let closed = matches!(event, AttachEvent::InputClosed);
+                if events.send(event).is_err() || closed {
+                    return;
+                }
             }
-        }
-    })
+        })
+    }
 }
 
 #[cfg(test)]

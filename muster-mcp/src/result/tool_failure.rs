@@ -178,6 +178,7 @@ fn config_message(error: &ConfigError) -> String {
         | ConfigError::TooManyProcesses { .. }
         | ConfigError::TooManyLocks
         | ConfigError::InboxFull { .. }
+        | ConfigError::MailToSelf { .. }
         | ConfigError::UnsupportedSchema { .. }
         | ConfigError::UnknownProcess { .. }
         | ConfigError::ImportConflict { .. }

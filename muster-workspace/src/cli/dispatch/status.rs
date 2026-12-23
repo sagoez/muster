@@ -1,0 +1,219 @@
+//! `muster ps`, `notices` and `muster` alone.
+
+use std::time::SystemTime;
+
+use console::Term;
+use directories::BaseDirs;
+use muster_client::{NoticeView, ProjectTarget, ProjectView, ServiceClient, process};
+use muster_domain::{config::Stack, project::Project, value::ProjectRoot};
+use muster_protocol::service::ProjectStatus;
+
+use super::ending::{project_or_fail, project_to_name, show};
+use crate::cli::{
+    command_line::invocation::Invocation,
+    diagnose::doctor::error_chain,
+    failure::error::CliError,
+    present::emit::{emit_line, fail_command, print_result},
+    rows::{
+        health::Health,
+        report::{NOTE_INDENT, print_note},
+    },
+    status::{
+        failure_reason::FailureReason,
+        output,
+        ps_context::PsContext,
+        ps_lines::render_lines,
+        ps_shape::PsShape,
+        reason_read::{failure_reasons, reason_width},
+    },
+};
+
+/// What `notices` adds when no service runs to raise its own.
+const NO_SERVICE_NOTICES: &str = "the service is not running; showing the stored notices only";
+
+/// `muster` alone: `ps` inside a project, `ps --all` outside one.
+pub(super) fn bare(invocation: &Invocation<'_>) {
+    let inside = invocation
+        .store()
+        .and_then(|store| invocation.target(store.as_ref()));
+    match inside {
+        Ok(ProjectTarget::Registered(_)) => ps(invocation, line_layout(false), false),
+        Ok(ProjectTarget::Unregistered(_)) => ps(invocation, line_layout(true), false),
+        Err(error) => fail_command(false, &error),
+    }
+}
+
+/// The `ps` layout of one line per process, without commands, for every
+/// project when `all`.
+fn line_layout(all: bool) -> PsShape {
+    PsShape::builder()
+        .all(all)
+        .commands(false)
+        .wide(false)
+        .build()
+}
+
+/// Prints the current project's processes, or every loaded project's as
+/// `shape` asks, each under a heading naming the project: one line each
+/// with why each failed one failed, or with `wide` the table. A process
+/// whose stored directory leaves its root is named, with the fix.
+pub(super) fn ps(invocation: &Invocation<'_>, shape: PsShape, json: bool) {
+    match read_ps(invocation, shape, json) {
+        Ok(PsReading {
+            statuses,
+            stacks,
+            unread,
+            reasons,
+            name_project,
+        }) => {
+            let views: Vec<ProjectView> = statuses.iter().map(ProjectView::from).collect();
+            print_result(json, &views, |_| {
+                if shape.wide() {
+                    emit_line(&output::render_wide(
+                        &statuses,
+                        shape.all(),
+                        &stacks,
+                        &unread,
+                        shape.commands(),
+                    ));
+                    return;
+                }
+                let context = PsContext::builder()
+                    .name_project(name_project)
+                    .stacks(&stacks)
+                    .unread(&unread)
+                    .commands(shape.commands())
+                    .reasons(&reasons)
+                    .home(BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
+                    .now(SystemTime::now())
+                    .build();
+                emit_line(&render_lines(&statuses, &context));
+            });
+        },
+        Err(error) => fail_command(json, &error),
+    }
+}
+
+/// What `ps` prints.
+struct PsReading {
+    /// What the service runs, by project.
+    statuses: Vec<ProjectStatus>,
+    /// The stored stack of each project that reads.
+    stacks: Vec<Stack>,
+    /// Each project whose stack could not be read, with why.
+    unread: Vec<(ProjectRoot, String)>,
+    /// Why each failed process failed, where the layout shows it.
+    reasons: Vec<FailureReason>,
+    /// Whether a next step must name the project.
+    name_project: bool,
+}
+
+/// Reads what `ps` prints in `shape`, or as JSON with `json`.
+///
+/// # Errors
+/// Returns the [`CliError`] of a project that does not resolve or a service
+/// that cannot be reached.
+fn read_ps(invocation: &Invocation<'_>, shape: PsShape, json: bool) -> Result<PsReading, CliError> {
+    let project = if shape.all() {
+        None
+    } else {
+        let store = invocation.store()?;
+        Some(invocation.project(store.as_ref())?)
+    };
+    let client = invocation.connect()?;
+    let statuses = process::ps(&client, project.as_ref().map(Project::root))?;
+    let (stacks, unread) = stored_stacks(invocation, &statuses);
+    let reasons = if json || shape.wide() {
+        Vec::new()
+    } else {
+        failed_runs_reasons(&client, &statuses)
+    };
+    let name_project = project
+        .as_ref()
+        .is_none_or(|project| project_to_name(invocation, project).is_some());
+    Ok(PsReading {
+        statuses,
+        stacks,
+        unread,
+        reasons,
+        name_project,
+    })
+}
+
+/// Why each failed process of `statuses` failed, each cut to fit stdout,
+/// where `ps` draws it.
+fn failed_runs_reasons(client: &ServiceClient, statuses: &[ProjectStatus]) -> Vec<FailureReason> {
+    let width = reason_width(&Term::stdout(), NOTE_INDENT.len());
+    statuses
+        .iter()
+        .flat_map(|status| {
+            let failed = status
+                .processes()
+                .iter()
+                .filter(|process| Health::of_process(process) == Health::Failed);
+            failure_reasons(client, status.project(), failed, width)
+        })
+        .collect()
+}
+
+/// The stored stack of each project in `statuses` that is still registered
+/// and reads, then each project whose stack could not be read with why, so
+/// `ps` still shows what the service runs and says what it could not add.
+fn stored_stacks(
+    invocation: &Invocation<'_>,
+    statuses: &[ProjectStatus],
+) -> (Vec<Stack>, Vec<(ProjectRoot, String)>) {
+    let roots = statuses.iter().map(|status| status.project().root());
+    let store = match invocation.store() {
+        Ok(store) => store,
+        Err(error) => {
+            let why = error_chain(&error);
+            return (
+                Vec::new(),
+                roots.map(|root| (root.clone(), why.clone())).collect(),
+            );
+        },
+    };
+    let mut stacks = Vec::new();
+    let mut unread = Vec::new();
+    for root in roots {
+        match store.stack(root) {
+            Ok(stack) => stacks.extend(stack),
+            Err(error) => unread.push((root.clone(), error_chain(&error))),
+        }
+    }
+    (stacks, unread)
+}
+
+/// Prints the current project's stored notices, with the service's own when
+/// one already runs, never starting it.
+pub(super) fn notices(invocation: &Invocation<'_>, json: bool) {
+    let project = project_or_fail(invocation, json);
+    let result = invocation.store().and_then(|store| {
+        Ok(process::stored_notices(
+            invocation.service(),
+            store.as_ref(),
+            &project,
+        )?)
+    });
+    match result {
+        Ok(log) => {
+            let views: Vec<NoticeView> = log
+                .notices()
+                .iter()
+                .map(|notice| NoticeView::for_project(notice, &project))
+                .collect();
+            print_result(json, &views, |_| {
+                show(&output::notices_rows(
+                    &project,
+                    log.notices(),
+                    SystemTime::now(),
+                ));
+            });
+            if !log.service_running() {
+                print_note(NO_SERVICE_NOTICES);
+            }
+        },
+        Err(error) => fail_command(json, &error),
+    }
+}

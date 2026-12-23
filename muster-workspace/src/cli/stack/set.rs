@@ -332,7 +332,7 @@ mod tests {
     };
     use crate::cli::{
         command_line::{args::Args, cli_exit::CliExit, command::Command, fake_ports::FakePorts},
-        dispatch::parse_failure,
+        dispatch::parsing::parse_failure,
         rows::report::plain,
     };
 

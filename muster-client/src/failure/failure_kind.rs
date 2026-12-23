@@ -124,6 +124,7 @@ impl From<&ConfigError> for FailureKind {
             | ConfigError::OverCap { .. }
             | ConfigError::TooManyPorts(_)
             | ConfigError::RepeatedPort(_)
+            | ConfigError::MailToSelf { .. }
             | ConfigError::RootNotADirectory { .. }
             | ConfigError::RootNotUtf8 { .. } => Self::InvalidInput,
             ConfigError::UnsupportedSchema { .. } => Self::InvalidConfig,

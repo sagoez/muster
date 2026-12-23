@@ -69,7 +69,7 @@ mod tests {
     use super::*;
     use crate::cli::{
         command_line::{args::Args, cli_exit::CliExit, command::Command},
-        dispatch::parse_failure,
+        dispatch::parsing::parse_failure,
         status::output,
     };
 

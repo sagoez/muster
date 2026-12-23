@@ -2292,6 +2292,17 @@ fn input_errors_fail_before_the_service_starts() {
         assert_eq!(parsed(&answered)["error"]["kind"], kind, "{refused:?}");
     }
 
+    for machine_wide in [
+        &["-p", "nosuch", "config"][..],
+        &["-p", "nosuch", "service", "status"][..],
+        &["-p", "nosuch", "service", "stop"][..],
+        &["-p", "nosuch", "projects"][..],
+    ] {
+        let (refused, answer) = scratch.json(machine_wide);
+        assert_eq!(refused.status.code(), Some(USAGE), "{machine_wide:?}");
+        assert_eq!(answer["error"]["kind"], "usage", "{machine_wide:?}");
+    }
+
     let unknown = scratch
         .command(&["ps", "--json"])
         .env("MUSTER_PROJECT", "nosuch")
@@ -6180,10 +6191,9 @@ fn holder_sockets_live_in_tmp_and_a_deep_state_dir_serves() {
     let deep = scratch.path().join("d".repeat(DEEP_STATE_DIR_CHARS));
     fs::create_dir_all(&deep).unwrap();
     let in_deep = |args: &[&str]| {
-        let mut all = vec!["-p", shop.to_str().unwrap()];
-        all.extend_from_slice(args);
         scratch
-            .command(&all)
+            .command(args)
+            .current_dir(&shop)
             .env("XDG_STATE_HOME", &deep)
             .output()
             .unwrap()

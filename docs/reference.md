@@ -32,7 +32,8 @@ registered folder containing the current directory. A folder inside a project
 is that project, except for `add`, `run`, `init` and `import`, which register
 it as a project of its own. When `$MUSTER_PROJECT` points `add`, `set`, `rm`,
 `init` or `import` away from the project the current directory is in, the
-command says which project it acts on. Bare `muster` is `muster ps` inside a
+command says which project it acts on. `config`, `service` and bare
+`projects` act on the whole machine and refuse `--project`. Bare `muster` is `muster ps` inside a
 project and `muster ps --all` outside one.
 
 ## Where things live
@@ -1146,6 +1147,9 @@ raise a notice for each session of the day. It wakes for 20 seconds at most,
 so a herdr that hangs cannot hold the call. The agents not prompted still get
 it from their hooks, and one found working is prompted once it idles, again
 without telling you unless mail to it alone waits too.
+
+A message to its own sender is refused, also between agents that share one
+name and so one inbox, such as a subagent and its session.
 
 A send to a recipient seen before also wakes it, so an agent sitting at
 its prompt reads its mail without you typing to it first. That

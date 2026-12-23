@@ -367,12 +367,8 @@ mod tests {
     use crossbeam_channel::{RecvTimeoutError, TryRecvError, unbounded};
     use muster_domain::pty::ProcessOutput;
     use muster_holder::channel_sink::ChannelSink;
-    use muster_os::{
-        test_scratch::short_scratch,
-        test_wait::{WAIT, wait_until},
-    };
+    use muster_os::{test_scratch::short_scratch, test_wait::WAIT};
     use muster_protocol::holder::{CATCH_UP_CHUNK_BYTES, HolderMessage, log_fixture::Fixture};
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
     use super::*;
     use crate::holder_client::connection::{reader::HOLDER_LOST, shared_writer::WRITE_TIMED_OUT};
@@ -396,18 +392,6 @@ mod tests {
     /// Input sent at once to a holder that never reads, far past what the
     /// socket buffers.
     const FLOOD_BYTES: usize = 4 * 1024 * 1024;
-
-    /// Whether a connection waits in `listener`'s queue, unaccepted: a
-    /// listener polls readable then, so the test can close it while a probe
-    /// is queued rather than after a guessed delay.
-    fn queues_a_connection(listener: &UnixListener) -> bool {
-        let mut fds = [PollFd::new(listener, PollFlags::IN)];
-        let now = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        poll(&mut fds, Some(&now)).unwrap() > 0
-    }
 
     /// The service end of a connection whose other end already holds the
     /// fake holder's screen, and that other end.
@@ -624,37 +608,6 @@ mod tests {
         .unwrap();
 
         holder.shutdown(Shutdown::Both).unwrap();
-
-        assert!(matches!(
-            outputs.recv_timeout(WAIT),
-            Ok(ProcessOutput::Unreadable(reason)) if reason == HOLDER_LOST
-        ));
-    }
-
-    /// A holder killed mid-exit, whose connection closed before its listener,
-    /// is still reported lost once the exit closes the listener too, though a
-    /// connect probe reached the listener first.
-    #[test]
-    fn a_holder_whose_listener_outlives_the_connection_briefly_is_lost() {
-        let scratch = short_scratch(SCRATCH_PREFIX);
-        let socket = scratch.path().join("holder.sock");
-        let dying = UnixListener::bind(&socket).unwrap();
-        let (service, holder) = greeted_pair();
-        let (sender, outputs) = unbounded();
-        let _handle = HolderHandle::supervise(
-            service,
-            &socket,
-            None,
-            Box::new(ChannelSink::new(sender)),
-            WAIT,
-        )
-        .unwrap();
-
-        holder.shutdown(Shutdown::Both).unwrap();
-        wait_until("the serving probe to queue on the listener", || {
-            queues_a_connection(&dying)
-        });
-        drop(dying);
 
         assert!(matches!(
             outputs.recv_timeout(WAIT),

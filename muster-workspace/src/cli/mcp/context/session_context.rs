@@ -45,10 +45,10 @@ const LOCK_NAME_MAX_BYTES: usize = 120;
 const KEY_MAX_BYTES: usize = 200;
 /// The most bytes a todo's id takes as shown.
 const ID_MAX_BYTES: usize = 80;
-/// Bytes kept back for the lines that say what was left out: up to two for
-/// each of the five listings, each under 70 bytes with its line end, the
-/// unreadable counts far shorter.
-const OMISSIONS_RESERVE: usize = 450;
+/// Bytes kept back for the lines that say what was left out: one for each
+/// listing, and one more for each that can hold a row that does not read.
+/// The tests render the longest of them.
+const OMISSIONS_RESERVE: usize = 480;
 /// Bytes kept back in a note for the line saying how much of it was cut.
 const CUT_RESERVE: usize = 80;
 /// Rows read past a listing's limit, which show there may be more.
@@ -371,7 +371,6 @@ fn listed<T>(
     let untried_unreadable = untried.iter().filter(|row| row.is_err()).count();
     unreadable += untried_unreadable;
     left_out += untried.len() - untried_unreadable;
-    let beyond = rows.len() > limit;
     let taken = if fits_heading {
         lines.push(heading.to_owned());
         lines.extend(entries);
@@ -379,21 +378,45 @@ fn listed<T>(
     } else {
         0
     };
-    let (one, many) = listing.nouns();
-    if left_out > 0 || beyond {
-        let count = match (left_out, beyond) {
-            (0, _) => UNCOUNTED.to_owned(),
-            (count, true) => format!("{count}{OR_MORE}"),
-            (count, false) => count.to_string(),
-        };
-        let noun = if left_out == 1 && !beyond { one } else { many };
-        lines.push(format!("{OMISSION_OPEN}{count} {noun} {}", listing.more()));
-    }
+    let omitted = LeftOut {
+        count: left_out,
+        beyond: rows.len() > limit,
+    };
+    lines.extend(omitted.line(listing));
     if unreadable > 0 {
-        let noun = if unreadable == 1 { one } else { many };
-        lines.push(format!("{OMISSION_OPEN}{unreadable} {noun} {UNREADABLE}"));
+        lines.push(unreadable_line(listing, unreadable));
     }
     taken
+}
+
+/// What a listing left out for room.
+struct LeftOut {
+    /// The entries read and left out.
+    count: usize,
+    /// Whether there may be more past the listing's limit, never read.
+    beyond: bool,
+}
+
+impl LeftOut {
+    /// The line saying so under `listing`; none when nothing was left out.
+    fn line(&self, listing: Listing) -> Option<String> {
+        let (one, many) = listing.nouns();
+        let (count, noun) = match (self.count, self.beyond) {
+            (0, false) => return None,
+            (0, true) => (UNCOUNTED.to_owned(), many),
+            (count, true) => (format!("{count}{OR_MORE}"), many),
+            (count @ 1, false) => (count.to_string(), one),
+            (count, false) => (count.to_string(), many),
+        };
+        Some(format!("{OMISSION_OPEN}{count} {noun} {}", listing.more()))
+    }
+}
+
+/// The line saying `count` rows of `listing` could not be read.
+fn unreadable_line(listing: Listing, count: usize) -> String {
+    let (one, many) = listing.nouns();
+    let noun = if count == 1 { one } else { many };
+    format!("{OMISSION_OPEN}{count} {noun} {UNREADABLE}")
 }
 
 /// The bytes `lines` take once each ends its line.
@@ -550,6 +573,7 @@ mod tests {
         test_support::{database, fresh_store, spec},
     };
     use rusqlite::Connection;
+    use strum::IntoEnumIterator;
     use tempfile::TempDir;
 
     use super::*;
@@ -1211,6 +1235,30 @@ mod tests {
         assert!(
             line.ends_with("left] \"fix it\""),
             "the claim comes before the title, which ends the line, so no title can forge one: {line}"
+        );
+    }
+
+    /// The longest lines saying what was left out, every listing's at once
+    /// with the unreadable counts of those read row by row, fit the bytes
+    /// kept back for them, so they never push the context past its cap.
+    #[test]
+    fn the_longest_omissions_fit_their_reserve() {
+        let left_out = Listing::iter().filter_map(|listing| {
+            LeftOut {
+                count: listing.limit(),
+                beyond: true,
+            }
+            .line(listing)
+        });
+        let unreadable = [Listing::Todos, Listing::Threads, Listing::Notes]
+            .map(|listing| unreadable_line(listing, listing.limit()));
+
+        let lines: Vec<String> = left_out.chain(unreadable).collect();
+
+        assert!(
+            byte_len(&lines) <= OMISSIONS_RESERVE,
+            "{}: {lines:?}",
+            byte_len(&lines)
         );
     }
 

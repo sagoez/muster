@@ -110,7 +110,7 @@ jobs:
 
       # Before any upload. Trusted Publishing cannot create a crate name, so a
       # crate crates.io has never seen fails the run here; AGENTS.md's "First
-      # release of the split crates" says how to publish one by hand. A crate
+      # release of a new crate" says how to reserve one by hand. A crate
       # already at this version is skipped, so a run that stopped half way
       # finishes on a re-run. A lookup crates.io does not answer with 200 or
       # 404 is retried, then fails the run: it never counts as unpublished.
@@ -157,7 +157,7 @@ jobs:
             fi
           done
           if [ "${#missing[@]}" -gt 0 ]; then
-            echo "Not on crates.io yet: ${missing[*]}. Publish each once by hand first; see \"First release of the split crates\" in AGENTS.md." >&2
+            echo "Not on crates.io yet: ${missing[*]}. Reserve each once by hand first; see \"First release of a new crate\" in AGENTS.md." >&2
             exit 1
           fi
           echo "exclude=${exclude[*]}" >> "$GITHUB_OUTPUT"

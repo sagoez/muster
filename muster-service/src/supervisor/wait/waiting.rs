@@ -925,13 +925,13 @@ impl Supervisor {
         self.start_readiness(pane, check, now, deadline);
     }
 
-    /// Takes over the run of a holder adopted from an earlier service. Its
-    /// readiness check waits out what is left of its timeout, against the
-    /// output read back from its log too. Once that passed, the check gets its
-    /// timeout again: a port or HTTP check is probed afresh, and a log check
-    /// reads the run's log back when the run's child, `child_pid`, is recorded
-    /// as not having passed it. Any other log check counts as passed, since
-    /// an earlier service saw its line, which the log may no longer show.
+    /// Takes over the run of a holder adopted from an earlier service, or by
+    /// this one again. A log check counts as passed unless the run's child,
+    /// `child_pid`, is recorded as not having passed it: whoever supervised it
+    /// saw its line, which the log may no longer show. Any other check waits
+    /// out what is left of its timeout, or the whole of it again once that
+    /// passed: a port or HTTP check is probed afresh, and a log check reads
+    /// the run's log back too.
     pub(crate) fn adopt_run(&mut self, pane: PaneId, child_pid: Pid) {
         self.tap(pane).begin_run();
         self.readiness.remove(&pane);
@@ -954,9 +954,8 @@ impl Supervisor {
             .process(pane)
             .and_then(|process| self.unready_runs.get(process.name()))
             == Some(&child_pid);
-        match (deadline > now, check.probe()) {
-            (true, _) => self.start_readiness(pane, check, since, deadline),
-            (false, ReadyProbe::Log(_)) if !unready => {
+        match check.probe() {
+            ReadyProbe::Log(_) if !unready => {
                 self.readiness.insert(
                     pane,
                     RunReadiness::builder()
@@ -968,7 +967,8 @@ impl Supervisor {
                         .build(),
                 );
             },
-            (false, _) => self.start_readiness(pane, check, since, now + timeout),
+            _ if deadline > now => self.start_readiness(pane, check, since, deadline),
+            _ => self.start_readiness(pane, check, since, now + timeout),
         }
     }
 

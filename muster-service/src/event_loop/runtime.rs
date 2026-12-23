@@ -3128,25 +3128,34 @@ mod tests {
         adopting.stop();
     }
 
+    /// A check for the line `READY` that times out after `timeout`.
+    fn ready_line_within(timeout: Duration) -> ReadyCheck {
+        ReadyCheck::builder()
+            .probe(ReadyProbe::from_stored("log", "READY").unwrap())
+            .timeout(PositiveDuration::try_new(timeout).unwrap())
+            .build()
+    }
+
     /// A run whose readiness timeout passed while no service ran times out
-    /// under the next one, while one that passed its check is ready there
-    /// although its log no longer shows the ready line.
+    /// under the next one, while one that passed its check is ready there at
+    /// once, before its timeout and although its log no longer shows the
+    /// ready line.
     #[test]
     fn only_a_run_that_passed_its_check_is_ready_for_the_next_service() {
         let fixture = Fixture::new();
-        let check = ReadyCheck::builder()
-            .probe(ReadyProbe::from_stored("log", "READY").unwrap())
-            .timeout(PositiveDuration::try_new(SHORT_READY_TIMEOUT).unwrap())
-            .build();
-        let silent = sleeper("silent", false).with_ready(Some(check.clone()));
+        let go = fixture.folder("shop").as_ref().join("go");
+        let silent =
+            sleeper("silent", false).with_ready(Some(ready_line_within(SHORT_READY_TIMEOUT)));
         let redrawn = sleeper("redrawn", false)
             .with_command(
-                CommandLine::try_new(
-                    "printf READY; sleep 0.5; printf '\\r\\033[Kserving\\n'; sleep 600",
-                )
+                CommandLine::try_new(format!(
+                    "printf READY; while [ ! -e '{}' ]; do sleep 0.05; done; \
+                     printf '\\r\\033[Kserving\\n'; sleep 600",
+                    go.display()
+                ))
                 .unwrap(),
             )
-            .with_ready(Some(check));
+            .with_ready(Some(ready_line_within(WAIT * 4)));
         let project = fixture.project_in("shop", vec![silent, redrawn]);
         let service = fixture.start(Arc::new(fixture.runner()));
         service.control(&project, "redrawn", ProcessAction::Start);
@@ -3156,20 +3165,24 @@ mod tests {
         });
         service.wait_for(&project, "silent", ProcessState::Running);
         service.stop();
+        fs::write(&go, "").unwrap();
+        let log = fixture
+            .dirs()
+            .process_log(&project, &ProcessName::try_new("redrawn").unwrap());
+        wait_until("the redrawn line in the log", || {
+            fs::read_to_string(&log).is_ok_and(|text| text.contains("serving"))
+        });
         thread::sleep(SHORT_READY_TIMEOUT);
 
         let adopting = fixture.start(Arc::new(fixture.runner()));
-        for name in ["silent", "redrawn"] {
-            adopting.wait_for(&project, name, ProcessState::Running);
-        }
-
-        wait_until("the check to time out", || {
-            *process(&adopting.status(&project), "silent").ready() == Readiness::TimedOut
-        });
+        adopting.wait_for(&project, "redrawn", ProcessState::Running);
         assert_eq!(
             *process(&adopting.status(&project), "redrawn").ready(),
             Readiness::Ready
         );
+        wait_until("the check to time out", || {
+            *process(&adopting.status(&project), "silent").ready() == Readiness::TimedOut
+        });
         adopting.stop();
     }
 

@@ -1081,6 +1081,11 @@ mod tests {
         pid
     }
 
+    /// The run of `p` as the child `pid`, its readiness check not passed.
+    fn unready_p(pid: Pid) -> UnreadyRun {
+        UnreadyRun::builder().process(p()).child_pid(pid).build()
+    }
+
     /// The patterns each replay of an adoption of `p`, defined as `spec`,
     /// asked its handle for, and the harness.
     fn replay_asked(spec: ProcessSpec) -> (Harness, Vec<Vec<LogPattern>>) {
@@ -1089,6 +1094,9 @@ mod tests {
             Harness::over(Box::new(FakeRunner), &[spec]),
             Box::new(ReplayAskAdopter::builder().asked(asked.clone()).build()),
         );
+        harness
+            .supervisor_mut()
+            .restore_unready(vec![unready_p(fake_launcher_pid())]);
         harness.supervisor_mut().adopt(record("p"));
         let asked = asked.lock().unwrap().clone();
         (harness, asked)
@@ -1141,12 +1149,9 @@ mod tests {
                     .build(),
             ),
         );
-        harness.supervisor_mut().restore_unready(vec![
-            UnreadyRun::builder()
-                .process(p())
-                .child_pid(unready)
-                .build(),
-        ]);
+        harness
+            .supervisor_mut()
+            .restore_unready(vec![unready_p(unready)]);
         harness.supervisor_mut().adopt(record("p"));
         *harness.supervisor_mut().snapshot().processes()[0].ready()
     }

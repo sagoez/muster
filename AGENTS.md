@@ -948,42 +948,25 @@ with `version: 0.12.0`), so the libraries and `muster-workspace` come from
 one tree. Re-running a job on the commit it ran on also finishes any release
 that stopped half way: crates already at the version are skipped.
 
-### First release of muster-web
+### First release of a new crate
 
-`muster-web` is a new crate name, so the release workflow fails at its
-lookup until it exists. The first release that includes it, version `<v>`,
-is done once by hand, as above:
+A new crate name fails the release workflow at its lookup until it exists,
+since Trusted Publishing cannot create one. The other crates take new
+versions only through Trusted Publishing, so nobody can publish the new
+crate's siblings by hand, and the crate itself cannot go up at the release's
+version before them. So an empty placeholder reserves the name, once,
+before the release that first includes the crate is merged:
 
 1. Check the name is still free: `curl -s -o /dev/null -w '%{http_code}'
-   https://crates.io/api/v1/crates/muster-web` answers 404.
-2. Create a token with the `publish-new` scope, plus `publish-update` for
-   its siblings, crate pattern `muster-*`, short expiry.
-3. Open the `just bump <v>` PR and wait for CI and review.
-4. From the PR's head with a clean tree (note it as the published sha),
-   publish by hand at `<v>`, in the order of the split crates' step 4,
-   every sibling `muster-web` needs before it (`muster-domain`,
-   `muster-application`, `muster-os`, `muster-terminal`, `muster-store`,
-   `muster-herdr`, `muster-protocol`, `muster-holder`, `muster-service`,
-   `muster-client`, `muster-mcp`), then `muster-web`, each with
-   `CARGO_REGISTRY_TOKEN=<token> cargo publish -p <crate> --locked`. Not
-   `muster-workspace`: CI publishes it.
-5. On `muster-web`'s crate page: Settings -> Trusted Publishing -> Add:
-   GitHub, owner `sagoez`, repository `muster`, workflow `release.yml`; then
-   require Trusted Publishing for it.
-6. Revoke the token.
-7. Merge the PR with no further commits, with the same check of `main`
-   against the published sha as the split crates' step 7, `muster-web`
-   added to the paths. The workflow finds every library at `<v>` and
-   publishes only `muster-workspace`.
-
-### First release of muster-tracker
-
-`muster-tracker` is a new crate name too. The first release that includes it
-follows the steps of muster-web's, with `muster-tracker` in its place and two
-differences. In step 4, publish by hand only `muster-domain`, `muster-os` and
-then `muster-tracker` at `<v>`, the two it needs before it. In step 7, check
-those three paths against the published sha; the workflow then finds them at
-`<v>` and publishes every other crate.
+   https://crates.io/api/v1/crates/<crate>` answers 404.
+2. Outside the repository, make a library crate of that name at 0.0.1 with
+   no dependencies, a description saying it reserves the name, the license
+   and the repository, and `cargo publish` it.
+3. On its crate page: Settings -> Trusted Publishing -> Add: GitHub, owner
+   `sagoez`, repository `muster`, workflow `release.yml`; then require
+   Trusted Publishing for it.
+4. Merge the `just bump <v>` PR. The workflow publishes every crate at
+   `<v>`, the new one among them.
 
 ## Review gate
 

@@ -272,7 +272,7 @@ settings.
 | `muster projects set [PROJECT] --idle-stop <DURATION\|never\|default>` | Give a project its own idle stop, or follow the setting again |
 | `muster notices` | Show the stack edits agents made, and the failed starts, forced stops and crashes the service recorded; never starts the service |
 | `muster service status` / `stop` | Show or stop the service; processes keep running |
-| `muster note` / `todo` / `kv` | Read and write the project's shared notes, todos and key-value state, paged with `--limit` (50 by default, at most 200) and `--cursor` |
+| `muster note` / `todo` / `kv` | Read and write the project's shared notes, todos and key-value state, paged with `--limit` (50 by default, at most 200) and `--cursor`; `todo rm` refuses a todo another agent holds unless `--force` |
 | `muster lock` / `lock release <name>` | List agents' locks, or clear one left behind |
 | `muster message [--to AGENT]` | List the messages agents sent each other on this machine, oldest first, paged with `--limit` and `--cursor` (see [Mail](#mail)) |
 | `muster message send <agent> <body> [--image FILE]` | Send an agent a message, which its hooks show it, credited to the muster CLI; `--image` sends a picture with it (see [Mail](#mail)) |

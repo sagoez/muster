@@ -41,8 +41,8 @@ pub trait RunHistory: Send + Sync {
     fn unready_runs(&self, root: &ProjectRoot) -> Result<Vec<UnreadyRun>, ConfigError>;
 
     /// Records that `run` of the project at `root` has not passed its
-    /// readiness check, replacing the process's earlier one. A process no longer stored
-    /// is skipped.
+    /// readiness check, replacing the process's earlier one. A process no
+    /// longer stored is skipped.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] when the store cannot be written.

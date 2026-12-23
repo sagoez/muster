@@ -47,8 +47,8 @@ const STOPPED_NOTICE: &str = "the service stopped before recording";
 const UNCONFIRMED_NOTICE: &str = "the service stopped before these records were confirmed stored:";
 /// What a run end was, before the process.
 const ENDED_RECORD: &str = "how a run ended for";
-/// What a cleared run end was, before the process.
-const CLEARED_RECORD: &str = "that a run ended on request for";
+/// What clearing a run's records was, before the process.
+const CLEARED_RECORD: &str = "that what was recorded of a run is over for";
 /// What a run not ready yet was, before the process.
 const UNREADY_RECORD: &str = "that a readiness check has not passed for";
 /// What a raised edit mark was, before the newest edit.
@@ -62,10 +62,10 @@ const IDLE_ARMED_RECORD: &str = "the project's pending idle stop";
 const IDLE_CLEARED_RECORD: &str = "that the project's idle stop is no longer pending";
 
 /// Stores what the service keeps across restarts, how each process's runs
-/// end, which have not passed their readiness check, which agent edits it raised and
-/// which idle stops are pending, on a thread of its own, so a slow or locked
-/// database never stalls the loop. Writes land in the order they are
-/// sent. One the store is only too busy for is retried under a
+/// end, which have not passed their readiness check, which agent edits it
+/// raised and which idle stops are pending, on a thread of its own, so a slow
+/// or locked database never stalls the loop. Writes land in the order they
+/// are sent. One the store is only too busy for is retried under a
 /// [`RecordRetry`], its first refusal a warning notice, and given up with an
 /// error notice naming it once the retry budget runs out; one refused for any
 /// other reason is given up at once with an error notice. So a database that

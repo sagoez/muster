@@ -9,9 +9,9 @@ use muster_application::{ExitDecision, ProcessLifecycle};
 use muster_domain::{
     notification::Notification,
     port::{PortOccupant, ProcessHandle},
-    process::{EndedRun, ExitIntent, ProcessState, StopPolicy, UnreadyRun},
+    process::{EndedRun, ExitIntent, ProcessState, Readiness, ReadyProbe, StopPolicy, UnreadyRun},
     pty::{ExitOutcome, ProcessOutput, PtyError, PtySize, SpawnRequest},
-    value::{LocalPort, OutputCursor, PaneId, ProcessName},
+    value::{LocalPort, OutputCursor, PaneId, Pid, ProcessName},
 };
 use muster_os::locked::Locked;
 use muster_protocol::{
@@ -691,6 +691,7 @@ impl Supervisor {
             let release = self.stale_release(pane, generation);
             match (release, result) {
                 (StaleRelease::Detach, Ok(handle)) => {
+                    self.store_unready(pane, handle.process_id());
                     self.release_held_exit(pane);
                     release.release(handle);
                 },
@@ -738,12 +739,12 @@ impl Supervisor {
                 self.release_held_exit(pane);
                 let backlog = self.install_pane(pane, handle);
                 self.store_end(pane, None);
-                self.store_unready(pane);
                 let pid = self
                     .panes
                     .get(&pane)
                     .and_then(|target| target.handle().as_ref())
                     .and_then(|handle| handle.process_id());
+                self.store_unready(pane, pid);
                 self.record_started(
                     pane,
                     pid.map(|pid| format!("pid {pid}")).unwrap_or_default(),
@@ -807,20 +808,16 @@ impl Supervisor {
         );
     }
 
-    /// Records that `pane`'s live run has not passed its log readiness check,
-    /// while it waits for one, so whatever adopts the run does not count it
+    /// Records that `pane`'s run as `child` has not passed its log readiness
+    /// check, when it has one, so whatever adopts the run does not count it
     /// as ready. A port or HTTP check needs no record, as it is probed again.
-    fn store_unready(&mut self, pane: PaneId) {
-        let awaits_line = self.readiness.get(&pane).is_some_and(|readiness| {
-            readiness.state().is_waiting() && readiness.matcher().is_some()
+    fn store_unready(&mut self, pane: PaneId, child: Option<Pid>) {
+        let unpassed = self.readiness.get(&pane).is_some_and(|readiness| {
+            matches!(readiness.check().probe(), ReadyProbe::Log(_))
+                && readiness.state() != Readiness::Ready
         });
-        let child = self
-            .panes
-            .get(&pane)
-            .and_then(|target| target.handle().as_ref())
-            .and_then(|handle| handle.process_id());
         let (true, Some(child_pid), Some(process)) =
-            (awaits_line, child, self.workspace.process(pane))
+            (unpassed, child, self.workspace.process(pane))
         else {
             return;
         };

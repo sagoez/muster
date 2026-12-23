@@ -16,15 +16,24 @@ const TODO_PREFIX = "todo:";
 /** What entries are counted as. */
 export const ENTRY = { one: "entry", many: "entries" };
 /** What each kind of entry is called. */
-const KINDS = { intent: "Intent", status: "Status", decision: "Decision", handover: "Handover" };
+const KINDS = {
+  "intent": "Intent",
+  "status": "Status",
+  "decision": "Decision",
+  "handover": "Handover",
+};
 /** What each standing of a todo is called. */
-const STATUSES = { pending: "Open", "in-progress": "In progress", done: "Done" };
+const STATUSES = {
+  "pending": "Open",
+  "in-progress": "In progress",
+  "done": "Done",
+};
 
 /** One entry: its kind, who wrote it and when, and what it says; `heading` names its todo. */
 function Recorded({ entry, heading, time }) {
   return html`<li class="recorded" data-entry=${entry.entry}>
     <div class="meta">
-      <span class="tag" data-tag=${entry.entry}>${KINDS[entry.entry] ?? entry.entry}</span>
+      <span class="tag" data-tag=${entry.entry}>${KINDS[entry.entry]}</span>
       <span class="who"><${AuthorMark} author=${entry.author} /></span>
       <b>${entry.label}</b><span>${ago(entry.at, time)}</span>
     </div>
@@ -43,7 +52,7 @@ function Thread({ title, status, entries, named, more, time }) {
   return html`<article class="page">
     <h3>${title}</h3>
     <div class="meta">
-      ${status && html`<span class="tag" data-tag=${status}>${STATUSES[status] ?? status}</span>`}
+      ${status && html`<span class="tag" data-tag=${status}>${STATUSES[status]}</span>`}
       <span>${tally(entries.length, more, ENTRY).words}</span>
     </div>
     <ol class="timeline">
@@ -67,9 +76,9 @@ function threadEntry({ id, title, status, entries, named = false, more = false }
     id,
     author: newest.author,
     title,
-    line: `${KINDS[newest.entry] ?? newest.entry}: ${newest.body}`,
+    line: `${KINDS[newest.entry]}: ${newest.body}`,
     at: newest.at,
-    tag: status ? { id: status, word: STATUSES[status] ?? status } : null,
+    tag: status ? { id: status, word: STATUSES[status] } : null,
     words: [title, ...entries.map((entry) => `${entry.label} ${entry.entry} ${entry.body}`)].join(" "),
     page: (time) =>
       html`<${Thread} title=${title} status=${status} entries=${entries} named=${named} more=${more} time=${time} />`,
@@ -88,5 +97,5 @@ export function ledgerEntries(ledger) {
     }
     threads.get(id).entries.push(entry);
   }
-  return [threadEntry({ ...ALL, entries, named: true, more }), ...[...threads.values()].map(threadEntry)];
+  return [threadEntry({ ...ALL, entries, named: true, more }), ...[...threads.values()].map((thread) => threadEntry({ ...thread, more }))];
 }

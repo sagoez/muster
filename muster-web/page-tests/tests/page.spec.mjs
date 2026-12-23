@@ -371,13 +371,83 @@ test("a phone shows the list, then the entry picked, and back", async ({ page })
   await panel.locator(".row", { hasText: "trap" }).first().click();
   await expect(panel.locator(".list")).toBeHidden();
   await expect(panel.locator("article h3")).toHaveText("trap");
+  await expect(panel.locator(".reading")).toBeFocused();
 
   await panel.locator("button.back").click();
   await expect(panel.locator(".list")).toBeVisible();
+  await expect(panel.locator(".row", { hasText: "trap" }).first()).toBeFocused();
   await panel.locator("button.close").click();
   await expect(panel).toHaveCount(0);
   await expect(page.locator("button#notes-chip")).toBeFocused();
 });
+
+test("a note with stray line ends neither breaks the reader nor holds it up", async ({ page }) => {
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const note = (key, body, at) => ({ key, body, author: "claude", label: "claude", at });
+  const padded = " ".repeat(65_000);
+  const notes = [
+    note("stray", "- item\nfoo\rbar\u2028baz", 3),
+    note("windows", "# Plan\r\n- one\r\n- two", 2),
+    note("padded", `#${padded}x\ry\n-${padded}x\u2028y`, 1),
+  ];
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { notes: { demo: notes } })];
+  await page.goto(fake.url);
+  await page.locator("button#notes-chip").click();
+  const panel = page.locator("section#notes");
+  await expect(panel.locator(".prose")).toContainText("item foo bar baz");
+
+  await panel.locator(".row", { hasText: "windows" }).click();
+  await expect(panel.locator(".prose h4")).toHaveText("Plan");
+  await expect(panel.locator(".prose li")).toHaveText(["one", "two"]);
+
+  const started = Date.now();
+  await panel.locator(".row", { hasText: "padded" }).click();
+  await expect(panel.locator("article h3")).toHaveText("padded");
+  expect(Date.now() - started).toBeLessThan(1000);
+
+  await page.locator('section#notes button[data-tab="mail"]').click();
+  await expect(page.locator("section#mail")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("a block of code ends only at its own fence", async ({ page }) => {
+  const body = ["````", "```", "inner", "```", "````", "after **`just ci`**"].join("\n");
+  const note = { key: "plan", body, author: "claude", label: "claude", at: 1 };
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { notes: { demo: [note] } })];
+  await page.goto(fake.url);
+  await page.locator("button#notes-chip").click();
+  const prose = page.locator("section#notes .prose");
+
+  await expect(prose.locator("pre")).toHaveText("```\ninner\n```");
+  await expect(prose.locator("p strong code")).toHaveText("just ci");
+});
+
+test("a filter goes with its tab, however the tab is changed", async ({ page }) => {
+  const note = { key: "plan", body: "later", author: "claude", label: "claude", at: 1 };
+  fake.script = [
+    snapshot(1, [floor("demo", [face("web")])], { notes: { demo: [note] }, mail: [letter(1, "dave", "hello")] }),
+  ];
+  await page.goto(fake.url);
+  await page.locator("button#notes-chip").click();
+  await page.locator("section#notes input").fill("plan");
+  await page.locator("button#mail-chip").click();
+
+  await expect(page.locator("section#mail .row")).toHaveCount(1);
+  await expect(page.locator("section#mail input")).toHaveValue("");
+});
+
+for (const [attached, words] of [
+  [1, "1 client"],
+  [2, "2 clients"],
+]) {
+  test(`a card counts ${words} attached`, async ({ page }) => {
+    fake.script = [snapshot(1, [floor("demo", [face("web", { attached })])])];
+    await page.goto(fake.url);
+    await faceIn(page, "running", "web").click();
+    await expect(page.locator("aside.desk dl")).toContainText(words);
+  });
+}
 
 test("a removed project's notes do not show on a new project of that name", async ({ page }) => {
   const old = { key: "plan", body: "left by the old project", author: "claude", label: "claude", at: 1 };

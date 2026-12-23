@@ -19,6 +19,7 @@ export const TABS = [
 const CLOSE_ICON = line("x");
 const BACK_ICON = line("arrow-left");
 /** The words of its controls. */
+const TABS_LABEL = "What to read";
 const FILTER = "Filter";
 const CLOSE = "Close";
 const BACK = "Back to the list";
@@ -50,7 +51,7 @@ function Row({ entry, current, time, onOpen }) {
 
 /** The tabs, the open one marked, each with how many it holds. */
 function Tabs({ panel, counts, onTab }) {
-  return html`<div class="tabs">
+  return html`<div class="tabs" role="group" aria-label=${TABS_LABEL}>
     ${TABS.map(
       (tab) =>
         html`<button
@@ -70,17 +71,21 @@ function Tabs({ panel, counts, onTab }) {
  * The reader open on `panel`, holding the `notes` and `ledger` of `project`
  * and the `mail` of every floor. It reads the entry picked, and the first
  * one, which follows the newest, until one is. A pick lasts while its tab
- * and floor stay open and it is still there. Focus moves into the reader as
+ * and floor stay open and it is still there; the filter as long as its tab. Focus moves into the reader as
  * it opens and back to its chip as it closes.
  */
 export function Reader({ project, panel, notes, ledger, mail, counts, onTab, onClose }) {
   const ref = useRef(null);
   const pageRef = useRef(null);
-  const [filter, setFilter] = useState("");
+  const listRef = useRef(null);
+  const opener = useRef(null);
+  const returning = useRef(false);
+  const [typed, setTyped] = useState({ panel, words: "" });
   const [picked, setPicked] = useState(null);
   const time = now.value;
   const tab = TABS.find((known) => known.panel === panel);
   const all = entriesOf(panel, { notes, ledger, mail });
+  const filter = typed.panel === panel ? typed.words : "";
   const wanted = filter.trim().toLowerCase();
   const entries = wanted ? all.filter((entry) => entry.words.toLowerCase().includes(wanted)) : all;
   const scope = JSON.stringify([project, panel]);
@@ -101,6 +106,24 @@ export function Reader({ project, panel, notes, ledger, mail, counts, onTab, onC
     if (pageRef.current) pageRef.current.scrollTop = 0;
   }, [scope, reading?.id]);
 
+  // With room for one at a time, picking a row hides the list it was on.
+  useEffect(() => {
+    if (chosen && !listRef.current?.offsetParent) pageRef.current?.focus({ preventScroll: true });
+  }, [chosen?.id]);
+
+  /** Shows the list again, with focus on the row that was picked. */
+  function goBack() {
+    returning.current = true;
+    setPicked(null);
+  }
+
+  useEffect(() => {
+    if (picked || !returning.current) return;
+    returning.current = false;
+    const row = opener.current;
+    (row?.isConnected ? row : ref.current)?.focus({ preventScroll: true });
+  }, [picked]);
+
   return html`<section
     class="reader"
     id=${panel}
@@ -114,24 +137,21 @@ export function Reader({ project, panel, notes, ledger, mail, counts, onTab, onC
       <${Tabs}
         panel=${panel}
         counts=${counts}
-        onTab=${(next) => {
-          setFilter("");
-          onTab(next);
-        }}
+        onTab=${onTab}
       />
       <input
         type="search"
         placeholder=${FILTER}
         aria-label=${`${FILTER} ${tab.title.toLowerCase()}`}
         value=${filter}
-        onInput=${(event) => setFilter(event.currentTarget.value)}
+        onInput=${(event) => setTyped({ panel, words: event.currentTarget.value })}
       />
       <button type="button" class="close" aria-label=${CLOSE} onClick=${onClose}><${Icon} name=${CLOSE_ICON} /></button>
     </header>
     ${all.length === 0
       ? html`<p class="none">${tab.none}</p>`
       : html`<div class="shelf">
-          <nav class="list" aria-label=${tab.title}>
+          <nav class="list" ref=${listRef} aria-label=${tab.title}>
             ${entries.map(
               (entry) =>
                 html`<${Row}
@@ -139,13 +159,16 @@ export function Reader({ project, panel, notes, ledger, mail, counts, onTab, onC
                   entry=${entry}
                   current=${entry === reading}
                   time=${time}
-                  onOpen=${() => setPicked({ scope, id: entry.id })}
+                  onOpen=${(event) => {
+                    opener.current = event.currentTarget;
+                    setPicked({ scope, id: entry.id });
+                  }}
                 />`,
             )}
             ${entries.length === 0 && html`<p class="none">${NO_MATCH}</p>`}
           </nav>
-          <div class="reading" ref=${pageRef} tabindex="0">
-            <button type="button" class="back" onClick=${() => setPicked(null)}><${Icon} name=${BACK_ICON} />${BACK}</button>
+          <div class="reading" ref=${pageRef} tabindex="0" role="region" aria-label=${reading?.title}>
+            <button type="button" class="back" onClick=${goBack}><${Icon} name=${BACK_ICON} />${BACK}</button>
             ${reading?.page(time)}
           </div>
         </div>`}

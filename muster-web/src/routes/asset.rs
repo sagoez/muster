@@ -142,7 +142,10 @@ mod tests {
         str,
     };
 
-    use muster_domain::process::ProcessIcon;
+    use muster_domain::{
+        coordination::{LedgerKind, TodoStatus},
+        process::ProcessIcon,
+    };
     use strum::IntoEnumIterator;
 
     use super::*;
@@ -168,6 +171,8 @@ mod tests {
     const PAGE_IMPORT_MARK: &str = "from \"";
     /// The page module holding the icon and author colour tables.
     const MARKS_MODULE: &str = "js/marks.js";
+    /// The page module holding the words of the ledger.
+    const LEDGER_MODULE: &str = "js/ledger.js";
     /// How a page module names a line icon: `line("<name>")`.
     const LINE_ICON_MARK: &str = "line(\"";
     /// How a page module would hand the icon helper a name it never marked.
@@ -339,6 +344,20 @@ mod tests {
                 mark.title()
             );
             assert!(marks.contains(&entry), "{MARKS_MODULE} lacks {entry:?}");
+        }
+    }
+
+    /// The page has a word for every kind of ledger entry and every standing
+    /// of a todo.
+    #[test]
+    fn the_ledger_page_names_every_kind_and_status() {
+        let (_, ledger) = asset(LEDGER_MODULE).unwrap();
+        let ledger = str::from_utf8(ledger).unwrap();
+        let kinds = LedgerKind::iter().map(|kind| kind.to_string());
+        let statuses = TodoStatus::iter().map(|status| status.to_string());
+        for name in kinds.chain(statuses) {
+            let entry = format!("\n  \"{name}\": \"");
+            assert!(ledger.contains(&entry), "{LEDGER_MODULE} lacks {name}");
         }
     }
 

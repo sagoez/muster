@@ -1,10 +1,14 @@
 use std::time::Duration;
 
 use getset::{CopyGetters, Getters};
-use muster_domain::coordination::{Audience, Message};
+use muster_domain::{
+    coordination::{Audience, Message},
+    value::printable,
+};
 use serde::Serialize;
 use typed_builder::TypedBuilder;
 
+use super::shown_body::shown_body;
 use crate::AgentMark;
 
 /// The most letters the view shows: the newest, to anyone.
@@ -38,7 +42,7 @@ pub(crate) struct MailView {
     project: Option<String>,
     /// What it says.
     body: String,
-    /// When it was sent, in seconds since the epoch.
+    /// When it was sent, a broadcast's last copy, in seconds since the epoch.
     at: u64,
 }
 
@@ -54,6 +58,12 @@ impl MailView {
             }
             letters
         })
+    }
+
+    /// Whether this is a broadcast whose copies go back to the message `id`,
+    /// so more of them may lie before it.
+    pub(crate) fn may_go_back_past(&self, id: i64) -> bool {
+        self.broadcast && self.id == id
     }
 
     /// Whether `copy`, no newer than this letter, is another copy of the
@@ -72,7 +82,6 @@ impl MailView {
     /// Takes in `earlier`, a copy stored before every one it holds.
     fn join(&mut self, earlier: Self) {
         self.id = earlier.id;
-        self.at = earlier.at;
         self.to.splice(0..0, earlier.to);
     }
 }
@@ -89,9 +98,9 @@ impl From<&Message> for MailView {
                 message
                     .project()
                     .as_ref()
-                    .map(|root| root.as_ref().display().to_string()),
+                    .map(|root| printable(&root.as_ref().display().to_string())),
             )
-            .body(message.body().to_string())
+            .body(shown_body(message.body().as_ref()))
             .at(message.sent_at().into_inner())
             .build()
     }
@@ -163,6 +172,22 @@ mod tests {
             (4, "carol".to_string()),
             (2, "carol bob".to_string()),
             (1, "bob".to_string())
+        ]);
+    }
+
+    /// The span runs from a broadcast's last copy, so copies strung out past
+    /// it are not all one letter.
+    #[test]
+    fn copies_past_the_span_are_another_letter() {
+        let letters = MailView::letters(&[
+            message(3, "carol", Audience::Project, 118),
+            message(2, "bob", Audience::Project, 59),
+            message(1, "erin", Audience::Project, 0),
+        ]);
+
+        assert_eq!(sent_to(&letters), [
+            (2, "bob carol".to_string()),
+            (1, "erin".to_string())
         ]);
     }
 }

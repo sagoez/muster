@@ -14,6 +14,7 @@ mod next_verb;
 mod note_view;
 mod placement;
 mod room;
+mod shown_body;
 mod thread_view;
 mod unconfirmed;
 

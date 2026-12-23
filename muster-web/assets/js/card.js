@@ -37,6 +37,8 @@ const UNCONFIRMED = {
 };
 /** The close button's line icon. */
 const CLOSE_ICON = line("x");
+/** What the terminals attached to a process are counted as. */
+const CLIENT = { one: "client", many: "clients" };
 /** What leads into the suggested command, by what it does. */
 const NEXT_LEADS = {
   logs: "See why with",
@@ -63,7 +65,7 @@ function facts(process, time) {
     ["Using", using.length ? using.join(", ") : null],
     ["Restarts", process.restarts > 0 ? String(process.restarts) : null],
     ["Ended", ended],
-    ["Attached", process.attached > 0 ? counted(process.attached, "client") : null],
+    ["Attached", process.attached > 0 ? counted(process.attached, CLIENT) : null],
   ].filter(([, text]) => text);
 }
 

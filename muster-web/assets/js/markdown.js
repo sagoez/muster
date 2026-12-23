@@ -2,10 +2,13 @@
 // page never parses HTML, so nothing a note says can become markup. Only what
 // helps reading is drawn (headings, lists, quotes, code, tables as written);
 // a link stays text, as anyone on the machine can write a note.
+import { useMemo } from "./vendor/preact/hooks.mjs";
 import { html } from "./marks.js";
 
-/** What opens and closes a block of code. */
-const FENCE = /^\s*(```|~~~)/;
+/** Where a line ends, in every form that also stops a pattern's `.`. */
+const LINE_END = /\r\n|[\n\r\u2028\u2029]/;
+/** What opens a block of code, and closes one when nothing follows it. */
+const FENCE = /^\s*(`{3,}|~{3,})([^`]*)$/;
 /** A heading: its marks and its text. */
 const HEADING = /^(#{1,6})\s+(.*)$/;
 /** A list item: its indent, its mark and its text. */
@@ -21,10 +24,13 @@ const SPANS = /(`[^`]+`|\*\*[^*]+\*\*)/;
 /** What marks a span as code, and as bold. */
 const CODE_MARK = "`";
 const BOLD_MARK = "**";
-/** Spaces of indent one level of a list takes. */
+/** Spaces of indent one level of a list takes, and a tab stands for. */
 const INDENT = 2;
+const TAB = " ".repeat(INDENT);
 /** The deepest a list is drawn. */
 const DEEPEST = 4;
+/** The mark an unnumbered item wears. */
+const BULLET = "\u2022";
 
 /** `text` with its code and bold spans drawn. */
 function spans(text) {
@@ -33,7 +39,7 @@ function spans(text) {
       return html`<code>${part.slice(1, -1)}</code>`;
     }
     if (part.length > 4 && part.startsWith(BOLD_MARK) && part.endsWith(BOLD_MARK)) {
-      return html`<strong>${part.slice(2, -2)}</strong>`;
+      return html`<strong>${spans(part.slice(2, -2))}</strong>`;
     }
     return part;
   });
@@ -50,35 +56,43 @@ function kindOf(line) {
   return "text";
 }
 
-/** `text` as blocks, each `{ kind, lines }`: a run of lines of one kind. */
+/** Whether `line` closes the block of code `opened` opened: the same mark, no shorter, and nothing after it. */
+function closes(line, opened) {
+  const [, mark, after] = line.match(FENCE) ?? [];
+  return Boolean(mark?.startsWith(opened)) && !after.trim();
+}
+
+/** The list item `line` writes: how deep it stands, the mark it wears and its text. */
+function item(line) {
+  const [, indent, mark, text] = line.match(ITEM);
+  const depth = Math.min(DEEPEST, Math.floor(indent.replaceAll("\t", TAB).length / INDENT));
+  return { depth, mark: /\d/.test(mark) ? mark : BULLET, text };
+}
+
+/** `text` as blocks, each `{ kind, lines }`: a run of lines of one kind, a list's as its items. */
 function blocks(text) {
   const found = [];
-  let fenced = false;
-  for (const line of text.split("\n")) {
+  let fence = null;
+  for (const line of text.split(LINE_END)) {
     const last = found.at(-1);
-    if (FENCE.test(line)) {
-      if (!fenced) found.push({ kind: "code", lines: [] });
-      fenced = !fenced;
+    if (fence) {
+      if (closes(line, fence)) fence = null;
+      else last.lines.push(line);
       continue;
     }
-    if (fenced) {
-      last.lines.push(line);
+    const opened = line.match(FENCE);
+    if (opened) {
+      fence = opened[1];
+      found.push({ kind: "code", lines: [] });
       continue;
     }
     const kind = kindOf(line);
-    const wrapped = kind === "text" && last?.kind === "item";
-    if (wrapped) last.lines.push(`${last.lines.pop()} ${line.trim()}`);
-    else if (last?.kind === kind && kind !== "heading") last.lines.push(line);
-    else found.push({ kind, lines: [line] });
+    const entry = kind === "item" ? item(line) : line;
+    if (kind === "text" && last?.kind === "item") last.lines.at(-1).text += ` ${line.trim()}`;
+    else if (last?.kind === kind && kind !== "heading") last.lines.push(entry);
+    else found.push({ kind, lines: [entry] });
   }
   return found.filter((block) => block.kind !== "blank");
-}
-
-/** One list item, indented by its depth, wearing the mark it was written with. */
-function Item({ line }) {
-  const [, indent, mark, text] = line.match(ITEM);
-  const depth = Math.min(DEEPEST, Math.floor(indent.length / INDENT));
-  return html`<li style=${{ "--depth": depth }} data-mark=${/\d/.test(mark) ? mark : "\u2022"}>${spans(text)}</li>`;
 }
 
 /** One block, drawn by its kind. */
@@ -91,7 +105,7 @@ function Block({ block }) {
       return html`<hr />`;
     case "item":
       return html`<ul>
-        ${lines.map((line) => html`<${Item} line=${line} />`)}
+        ${lines.map(({ depth, mark, text }) => html`<li style=${{ "--depth": depth }} data-mark=${mark}>${spans(text)}</li>`)}
       </ul>`;
     case "quote":
       return html`<blockquote>${spans(lines.map((line) => line.match(QUOTE)[1]).join("\n"))}</blockquote>`;
@@ -103,7 +117,10 @@ function Block({ block }) {
   }
 }
 
-/** `text`, written in Markdown, drawn for reading. */
+/** `text`, written in Markdown, drawn for reading; read again only when it changes, never by the page's clock. */
 export function Markdown({ text }) {
-  return html`<div class="prose">${blocks(text).map((block) => html`<${Block} block=${block} />`)}</div>`;
+  return useMemo(
+    () => html`<div class="prose">${blocks(text).map((block) => html`<${Block} block=${block} />`)}</div>`,
+    [text],
+  );
 }

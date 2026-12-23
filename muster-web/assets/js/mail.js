@@ -7,7 +7,8 @@ import { AuthorMark, HUMAN_AUTHOR, Icon, authorTitle, html, line } from "./marks
 export const NO_MAIL = "No messages between agents yet.";
 /** Between a message's sender and its recipient. */
 const TO = "to";
-/** What a broadcast is called, and its line icon. */
+/** A broadcast's tag, what it is called, and its line icon. */
+const BROADCAST_TAG = "broadcast";
 const BROADCAST = "Broadcast";
 const BROADCAST_ICON = line("megaphone");
 /** What a broadcast's recipients are counted as. */
@@ -31,7 +32,7 @@ function Letter({ letter, time }) {
     <div class="meta">
       <span class="who"><${AuthorMark} author=${letter.sender} /></span>
       <b title=${letter.label}>${senderTitle(letter.sender)}</b><span>${TO} ${recipients(letter)}</span>
-      ${letter.broadcast && html`<span class="tag" data-tag="broadcast"><${Icon} name=${BROADCAST_ICON} />${BROADCAST}</span>`}
+      ${letter.broadcast && html`<span class="tag" data-tag=${BROADCAST_TAG}><${Icon} name=${BROADCAST_ICON} />${BROADCAST}</span>`}
       <span>${ago(letter.at, time)}</span>
     </div>
     ${letter.project && html`<div class="from">${letter.project}</div>`}
@@ -51,7 +52,7 @@ export function mailEntries(mail) {
     title: `${senderTitle(letter.sender)} ${TO} ${recipients(letter)}`,
     line: letter.body,
     at: letter.at,
-    tag: letter.broadcast ? { id: "broadcast", word: BROADCAST } : null,
+    tag: letter.broadcast ? { id: BROADCAST_TAG, word: BROADCAST } : null,
     words: `${letter.label} ${letter.to.join(" ")} ${letter.project ?? ""} ${letter.body}`,
     page: (time) => html`<${Letter} letter=${letter} time=${time} />`,
   }));

@@ -20,19 +20,16 @@ pub(crate) struct LedgerView {
 }
 
 impl From<&LedgerReading> for LedgerView {
-    /// The newest [`VIEW_LEDGER_MAX`] of a reading that holds one past them
-    /// when more are kept.
     fn from(reading: &LedgerReading) -> Self {
         Self::builder()
             .entries(
                 reading
                     .entries()
                     .iter()
-                    .take(VIEW_LEDGER_MAX)
-                    .map(|entry| LedgerEntryView::of(entry, reading.todos()))
+                    .map(|entry| LedgerEntryView::of(entry, reading.threads()))
                     .collect(),
             )
-            .more(reading.entries().len() > VIEW_LEDGER_MAX)
+            .more(reading.more())
             .build()
     }
 }

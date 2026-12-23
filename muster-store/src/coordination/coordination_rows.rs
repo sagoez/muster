@@ -365,11 +365,24 @@ pub(super) fn find_todo(
     project_id: i64,
     id: &TodoId,
 ) -> Result<Option<Todo>, ConfigError> {
+    read_todo(conn, project_id, id)?.transpose()
+}
+
+/// The todo `id` of project `project_id`, a row that does not read as one
+/// standing as its own error.
+///
+/// # Errors
+/// Returns a [`ConfigError`] if the table cannot be read.
+fn read_todo(
+    conn: &Connection,
+    project_id: i64,
+    id: &TodoId,
+) -> Result<Option<Result<Todo, ConfigError>>, ConfigError> {
     Ok(collect(
         conn,
         &format!("SELECT {TODO_COLUMNS} FROM todos WHERE project_id = ?1 AND id = ?2"),
         params![project_id, id.as_ref()],
-        todo_from_row,
+        |row| Ok(todo_from_row(row)),
     )?
     .pop())
 }
@@ -608,6 +621,17 @@ impl CoordinationStore for SqliteStore {
         self.read(|conn| {
             let (project_id, _) = require_project(conn, project)?;
             project_todos(conn, project_id)
+        })
+    }
+
+    fn todo(
+        &self,
+        project: &ProjectRoot,
+        id: &TodoId,
+    ) -> Result<Option<Result<Todo, ConfigError>>, ConfigError> {
+        self.read(|conn| {
+            let (project_id, _) = require_project(conn, project)?;
+            read_todo(conn, project_id, id)
         })
     }
 

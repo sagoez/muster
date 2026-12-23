@@ -120,6 +120,31 @@ impl EntryRow {
     }
 }
 
+impl SqliteStore {
+    /// At most `limit` entries of `project` that `select` picks, a row that
+    /// does not read as one standing as its own error.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the project is not registered or the
+    /// store cannot be read.
+    fn entry_rows(
+        &self,
+        select: &str,
+        project: &ProjectRoot,
+        limit: usize,
+    ) -> Result<Vec<Result<LedgerEntry, ConfigError>>, ConfigError> {
+        self.read(|conn| {
+            let project = require_project(conn, project)?.0;
+            collect(
+                conn,
+                select,
+                named_params! { ":project": project, ":limit": count_param(limit) },
+                |row| Ok(EntryRow::read(row)),
+            )
+        })
+    }
+}
+
 impl Ledger for SqliteStore {
     fn record(&self, entry: &NewLedgerEntry) -> Result<EntryPosition, ConfigError> {
         self.write(|conn| {
@@ -158,16 +183,8 @@ impl Ledger for SqliteStore {
         &self,
         project: &ProjectRoot,
         limit: usize,
-    ) -> Result<Vec<LedgerEntry>, ConfigError> {
-        self.read(|conn| {
-            let project = require_project(conn, project)?.0;
-            collect(
-                conn,
-                SELECT_LATEST,
-                named_params! { ":project": project, ":limit": count_param(limit) },
-                EntryRow::read,
-            )
-        })
+    ) -> Result<Vec<Result<LedgerEntry, ConfigError>>, ConfigError> {
+        self.entry_rows(SELECT_LATEST, project, limit)
     }
 
     fn open_threads(
@@ -175,17 +192,7 @@ impl Ledger for SqliteStore {
         project: &ProjectRoot,
         limit: usize,
     ) -> Result<Vec<Result<LedgerEntry, ConfigError>>, ConfigError> {
-        self.read(|conn| {
-            let project = require_project(conn, project)?.0;
-            let mut statement = conn.prepare(SELECT_THREADS).map_err(db_error)?;
-            let rows = statement
-                .query_map(
-                    named_params! { ":project": project, ":limit": count_param(limit) },
-                    |row| Ok(EntryRow::read(row)),
-                )
-                .map_err(db_error)?;
-            rows.map(|row| row.map_err(db_error)).collect()
-        })
+        self.entry_rows(SELECT_THREADS, project, limit)
     }
 
     fn entries(
@@ -327,9 +334,31 @@ mod tests {
 
         let read: Vec<String> = latest
             .iter()
-            .map(|entry| entry.detail().to_string())
+            .map(|entry| entry.as_ref().unwrap().detail().to_string())
             .collect();
         assert_eq!(read, ["three", "two"]);
+    }
+
+    /// One entry that does not read is an error in its place and hides no
+    /// other.
+    #[test]
+    fn an_unreadable_entry_hides_no_other() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch);
+        for text in ["one", "two", "three"] {
+            store
+                .record(&entry(&root, AGENT, None, LedgerKind::Status, text))
+                .unwrap();
+        }
+        Connection::open(database(&scratch))
+            .unwrap()
+            .execute("UPDATE ledger SET agent = '' WHERE detail = 'two'", [])
+            .unwrap();
+
+        let latest = store.latest_entries(&root, 3).unwrap();
+
+        let read: Vec<bool> = latest.iter().map(Result::is_ok).collect();
+        assert_eq!(read, [true, false, true]);
     }
 
     /// An entry reads back whole, in the order written, and a query keeps

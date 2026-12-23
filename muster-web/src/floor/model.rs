@@ -445,14 +445,20 @@ impl Floor {
 
     /// Takes in the newest messages agents sent each other, newest first,
     /// read one past [`VIEW_MAIL_READ_MAX`]: the newest letters they make
-    /// up, and whether more are kept, when either changed, else nothing.
+    /// up, but a broadcast some copies of which may lie past the read, and
+    /// whether more are kept, when either changed, else nothing.
     pub(crate) fn read_mail(&mut self, messages: &[Message]) -> Vec<Sequenced> {
         if self.cleared() {
             return Vec::new();
         }
         let read = &messages[..messages.len().min(VIEW_MAIL_READ_MAX)];
         let mut mail = MailView::letters(read);
-        let more = messages.len() > read.len() || mail.len() > VIEW_MAIL_MAX;
+        let cut = messages.len() > read.len();
+        if let Some(oldest) = read.last().filter(|_| cut) {
+            let oldest = oldest.id().into_inner();
+            mail.retain(|letter| !letter.may_go_back_past(oldest));
+        }
+        let more = cut || mail.len() > VIEW_MAIL_MAX;
         mail.truncate(VIEW_MAIL_MAX);
         if self.mail == mail && self.more_mail == more {
             return Vec::new();
@@ -740,7 +746,7 @@ fn speaking(project: &ProjectName, name: &ProcessName, on: bool) -> FloorMessage
 
 #[cfg(test)]
 mod tests {
-    use std::{slice, time::UNIX_EPOCH};
+    use std::{collections::HashMap, slice, time::UNIX_EPOCH};
 
     use muster_domain::{
         coordination::{
@@ -764,6 +770,9 @@ mod tests {
         reading::{LogStat, ServiceDown},
         view::Room,
     };
+
+    /// How many agents each broadcast of a cut read reaches.
+    const COPIES: usize = 20;
 
     /// The project most tests watch.
     const SHOP: &str = "shop";
@@ -1416,6 +1425,41 @@ mod tests {
         assert_eq!(mail["messages"].as_array().unwrap().len(), VIEW_MAIL_MAX);
         assert_eq!(mail["more"], true);
         assert_eq!(json_of(&floor.snapshot())["more_mail"], true);
+    }
+
+    /// A broadcast the read cuts is left out, as it would name too few
+    /// agents; whole ones before it stay.
+    #[test]
+    fn a_broadcast_cut_by_the_read_is_left_out() {
+        let mut floor = settled(vec![web(ProcessState::Running, Readiness::None)]);
+        let newest = i64::try_from(VIEW_MAIL_READ_MAX).unwrap() + 1;
+        let read: Vec<Message> = (1..=newest).rev().map(copy).collect();
+
+        let sent = floor.read_mail(&read);
+
+        let mail = json_of(&sent[0]);
+        let letters = mail["messages"].as_array().unwrap();
+        assert_eq!(mail["more"], true);
+        assert_eq!(letters.len(), VIEW_MAIL_READ_MAX / COPIES - 1);
+        for letter in letters {
+            assert_eq!(letter["to"].as_array().unwrap().len(), COPIES);
+        }
+    }
+
+    /// The copy with id `id` of broadcasts to [`COPIES`] agents each, the
+    /// newest of the read being the last of its broadcast.
+    fn copy(id: i64) -> Message {
+        let place = usize::try_from(id - 2).unwrap_or(0);
+        Message::builder()
+            .id(EntryPosition::try_new(id).unwrap())
+            .sender(Author::agent("claude@alice"))
+            .recipient(AgentId::parse(&format!("agent-{}", place % COPIES)).unwrap())
+            .project(None)
+            .body(MessageBody::try_new(format!("news {}", place / COPIES)).unwrap())
+            .kind(MessageKind::Mail)
+            .sent_at(EpochSeconds::new(100))
+            .audience(Audience::Project)
+            .build()
     }
 
     /// A project new to the floor arrives with its notes, empty, so a page
@@ -2119,10 +2163,14 @@ mod tests {
             .root(root(SHOP))
             .entries(vec![
                 recorded(3, None),
-                recorded(2, Some(gone)),
+                recorded(2, Some(gone.clone())),
                 recorded(1, Some(todo.id().clone())),
             ])
-            .todos(vec![todo])
+            .threads(HashMap::from([
+                (todo.id().clone(), Some(todo.clone())),
+                (gone, None),
+            ]))
+            .more(false)
             .build();
 
         let sent = floor.read_ledger(&reading);
@@ -2265,7 +2313,7 @@ mod tests {
         assert_eq!(kinds(&sent), [
             "projects", "notes", "ledger", "snapshot", "snapshot", "process", "pin"
         ]);
-        assert_eq!(seqs, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 6, 7]);
     }
 
     /// A project under the home folder shows its path from `~`, and one

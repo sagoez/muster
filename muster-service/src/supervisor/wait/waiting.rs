@@ -54,6 +54,16 @@ const IN_A_LOG_READ: &str = "in a read of its log";
 /// Ends a notice of dropped lines, which a run gets once from each source.
 const LATER_FAULTS_UNREPORTED: &str = "later ones this run are not reported";
 
+/// What the output a wait starts from already holds.
+#[derive(Default)]
+struct Scanned {
+    /// The first line that matches, if any does.
+    matched: Option<MatchedLine>,
+    /// Where the tested output starts, when that is past where the wait
+    /// asked from.
+    scanned_from: Option<OutputCursor>,
+}
+
 /// A wait checked against its process and ready to register: what it waits
 /// for, resolved and compiled. Made by [`Supervisor::prepare_wait`] before a
 /// request acts, so a bad wait refuses the request before anything changes.
@@ -1200,36 +1210,15 @@ impl Supervisor {
             |scan| scan.pin,
         );
         let now = Instant::now();
-        let mut matched = None;
-        let mut scanned_from = None;
-        if let (Some(since), Some(matcher), false) = (since, matcher.as_ref(), pin.is_fresh()) {
-            let logged = scan
-                .as_ref()
-                .and_then(|scan| scan.found.as_ref().map(|found| (scan.until, found)));
-            let tapped_since = match logged {
-                Some((tapped, found)) => {
-                    scanned_from = (since < found.from()).then(|| found.from().min(tapped));
-                    matched = found.matched().as_ref().map(|line| {
-                        MatchedLine::builder()
-                            .at(line.at())
-                            .line(line.text().clone())
-                            .build()
-                    });
-                    tapped
-                },
-                None => since,
-            };
-            if matched.is_none() {
-                // Output past the tap's window while the scan was in flight
-                // left a gap after it, so the answer counts from the tap.
-                let (lines, from) = self.tap(pane).scan_from(tapped_since);
-                scanned_from = from.or(scanned_from);
-                matched = lines
-                    .into_iter()
-                    .find(|line| matcher.is_match(line.text()))
-                    .map(matched_line);
-            }
-        }
+        let Scanned {
+            matched,
+            scanned_from,
+        } = match (since, matcher.as_ref()) {
+            (Some(since), Some(matcher)) if !pin.is_fresh() => {
+                self.scanned(pane, since, matcher, scan.as_ref())
+            },
+            _ => Scanned::default(),
+        };
         let waiter = Waiter::builder()
             .pane(pane)
             .process(process)
@@ -1263,6 +1252,45 @@ impl Supervisor {
             probes.watch(self.root(), pane, current, probe, waiter.deadline());
         }
         self.waiters.push(waiter);
+    }
+
+    /// The first line of `pane`'s output from `since` on that `matcher`
+    /// matches: the one `scan` found in the log, when it was read, else one
+    /// the tap holds from where that scan stopped.
+    fn scanned(
+        &mut self,
+        pane: PaneId,
+        since: OutputCursor,
+        matcher: &LineMatcher,
+        scan: Option<&HeldScan>,
+    ) -> Scanned {
+        let logged = scan.and_then(|scan| scan.found.as_ref().map(|found| (scan.until, found)));
+        let mut scanned_from = None;
+        let mut tapped_since = since;
+        if let Some((tapped, found)) = logged {
+            scanned_from = (since < found.from()).then(|| found.from().min(tapped));
+            if let Some(line) = found.matched().as_ref() {
+                let matched = MatchedLine::builder()
+                    .at(line.at())
+                    .line(line.text().clone())
+                    .build();
+                return Scanned {
+                    matched: Some(matched),
+                    scanned_from,
+                };
+            }
+            tapped_since = tapped;
+        }
+        // Output past the tap's window while the scan was in flight left a
+        // gap after it, so the answer counts from the tap.
+        let (lines, from) = self.tap(pane).scan_from(tapped_since);
+        Scanned {
+            matched: lines
+                .into_iter()
+                .find(|line| matcher.is_match(line.text()))
+                .map(matched_line),
+            scanned_from: from.or(scanned_from),
+        }
     }
 
     /// How `waiter` ends at `now` when its state or readiness condition

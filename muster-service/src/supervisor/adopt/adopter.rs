@@ -816,21 +816,7 @@ impl Supervisor {
         result: Result<Box<dyn ProcessHandle>, PtyError>,
     ) {
         let Some(launch) = self.take_launch(pane, generation) else {
-            if self.launches.take_stopped_adoption(pane, generation) {
-                match result {
-                    Ok(handle) => {
-                        drop(handle);
-                        self.collect_once_stopped(pane, record);
-                    },
-                    Err(error) => self.report_superseded_failure(record, &error),
-                }
-                return;
-            }
-            let release = self.stale_release(pane, generation);
-            match result {
-                Ok(handle) => release.release(handle),
-                Err(error) => self.report_superseded_failure(record, &error),
-            }
+            self.settle_superseded(pane, generation, record, result);
             return;
         };
         let prior_state = launch.prior_state();
@@ -855,13 +841,7 @@ impl Supervisor {
                     }
                     return;
                 }
-                if self.leave_unsupervised(pane, record.child_pid(), record.child_start_token()) {
-                    self.adoption_failed_unsupervised(pane, record, &error);
-                } else {
-                    collect_exit(record);
-                    let notice = format!("{ADOPT_FAILED_NOTICE}{SINCE_EXITED}: {error}");
-                    self.notify(NoticeLevel::Error, Some(pane), with_pids(&notice, record));
-                }
+                self.settle_failed(pane, record, &error);
                 self.apply_pending(pane, membership, None, intent);
                 return;
             },
@@ -878,21 +858,67 @@ impl Supervisor {
         }
         self.arm_probes(pane);
         if let Some(carried) = carried {
-            if let Some(target) = self.panes.get_mut(&pane) {
-                target.restore(carried);
-            }
-            if let Some(state) = carried.state() {
-                self.workspace.set_state(pane, state);
-            }
-            if carried.intent().awaits_force_stop() {
-                self.rearm_force_stop(pane);
-            }
+            self.restore_carried(pane, carried);
         }
         self.start_replay(pane);
         self.replay(pane, generation, backlog, launch.into_early());
         let suspend = suspend.filter(|_| self.runs_launch(pane, generation));
         self.apply_pending(pane, membership, suspend, intent);
         self.release_waiting();
+    }
+
+    /// Settles an adoption of `pane` at `generation` a later action
+    /// superseded: its holder is let go unsignalled when a stop of the
+    /// unsupervised child did, detached when a shutdown did and stopped
+    /// otherwise, and a failure whose child still runs is said so.
+    fn settle_superseded(
+        &mut self,
+        pane: PaneId,
+        generation: SpawnGeneration,
+        record: &HolderRecord,
+        result: Result<Box<dyn ProcessHandle>, PtyError>,
+    ) {
+        if self.launches.take_stopped_adoption(pane, generation) {
+            match result {
+                Ok(handle) => {
+                    drop(handle);
+                    self.collect_once_stopped(pane, record);
+                },
+                Err(error) => self.report_superseded_failure(record, &error),
+            }
+            return;
+        }
+        // Taken on a failure too, as it forgets the stale launch.
+        let release = self.stale_release(pane, generation);
+        match result {
+            Ok(handle) => release.release(handle),
+            Err(error) => self.report_superseded_failure(record, &error),
+        }
+    }
+
+    /// Settles a first adoption of `pane` that failed with `error`: a child
+    /// still running is left unsupervised, and a gone one's exit collected.
+    fn settle_failed(&mut self, pane: PaneId, record: &HolderRecord, error: &PtyError) {
+        if self.leave_unsupervised(pane, record.child_pid(), record.child_start_token()) {
+            self.adoption_failed_unsupervised(pane, record, error);
+        } else {
+            collect_exit(record);
+            let notice = format!("{ADOPT_FAILED_NOTICE}{SINCE_EXITED}: {error}");
+            self.notify(NoticeLevel::Error, Some(pane), with_pids(&notice, record));
+        }
+    }
+
+    /// Gives `pane` back what `carried` kept across a reconnect.
+    fn restore_carried(&mut self, pane: PaneId, carried: CarriedPane) {
+        if let Some(target) = self.panes.get_mut(&pane) {
+            target.restore(carried);
+        }
+        if let Some(state) = carried.state() {
+            self.workspace.set_state(pane, state);
+        }
+        if carried.intent().awaits_force_stop() {
+            self.rearm_force_stop(pane);
+        }
     }
 
     /// Reports an adoption that failed after a later action superseded it,

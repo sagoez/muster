@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{str::FromStr, time::Duration};
 
 use bytesize::ByteSize as RawByteSize;
 use muster_domain::{
@@ -9,7 +9,7 @@ use muster_domain::{
     settings::Settings,
     value::{ByteSize, DetachKey, IdleStop, LogMaxSize, PositiveDuration, ScrollbackLines},
 };
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, types::FromSql};
 
 use crate::{
     history::edit_log_rows::record_edit_everywhere,
@@ -18,7 +18,7 @@ use crate::{
         SqliteStore, column_integer, db_error, duration_millis, grace_from_millis, refused,
     },
     state::{
-        idle_stop_kind::IdleStopKind, idle_stop_refusal::IdleStopRefusal,
+        idle_stop_kind::IdleStopKind, idle_stop_refusal::IdleStopRefusal, refusal::Refusal,
         settings_column::SettingsColumn, settings_row::SettingsRow,
     },
     store_error::StoreError,
@@ -32,6 +32,10 @@ const ONLY_ROW: &str = "id = 1";
 const IDLE_STOP: &str = "idle stop";
 /// What the stored mail trust is called in a refusal.
 const MAIL_TRUST: &str = "mail trust";
+/// What the stored log size is called in a refusal.
+const LOG_SIZE: &str = "log size";
+/// What the stored scrollback is called in a refusal.
+const SCROLLBACK: &str = "scrollback";
 
 /// The `idle_stop_kind` and `idle_stop_ms` columns `idle_stop` is stored as,
 /// in the settings row and a project's row alike.
@@ -74,107 +78,105 @@ pub(super) fn idle_stop_from_columns(
     }
 }
 
+/// The value `row` holds in `column`.
+///
+/// # Errors
+/// Returns the [`ConfigError`] of a value of another type.
+fn stored<T: FromSql>(row: &Row, column: SettingsColumn) -> Result<T, ConfigError> {
+    row.get(column.as_ref()).map_err(db_error)
+}
+
+/// The value the text in `column` of `row` names, called `what` in a
+/// refusal.
+///
+/// # Errors
+/// Returns the [`ConfigError`] of a column that is no text, or text that
+/// names no such value.
+fn parsed<T>(row: &Row, column: SettingsColumn, what: &str) -> Result<T, ConfigError>
+where
+    T: FromStr<Err: Refusal>,
+{
+    stored::<String>(row, column)?
+        .parse()
+        .map_err(|error| refused(what, &error))
+}
+
+/// The terminal size the default rows and columns of `row` make.
+///
+/// # Errors
+/// Returns [`ConfigError::InvalidDefaultSize`] for one no terminal has, and
+/// the [`ConfigError`] of a column of another type.
+fn default_size(row: &Row) -> Result<PtySize, ConfigError> {
+    PtySize::try_new(
+        stored(row, SettingsColumn::DefaultRows)?,
+        stored(row, SettingsColumn::DefaultCols)?,
+    )
+    .map_err(|source| ConfigError::InvalidDefaultSize { source })
+}
+
+/// The log size `row` holds.
+///
+/// # Errors
+/// Returns the [`ConfigError`] of a size out of bounds or of another type.
+fn log_max_size(row: &Row) -> Result<LogMaxSize, ConfigError> {
+    u64::try_from(stored::<i64>(row, SettingsColumn::LogMaxSizeBytes)?)
+        .map_err(|error| refused(LOG_SIZE, &error))
+        .and_then(|bytes| {
+            ByteSize::try_new(RawByteSize::b(bytes)).map_err(|error| refused(LOG_SIZE, &error))
+        })
+        .and_then(|size| LogMaxSize::try_new(size).map_err(|error| refused(LOG_SIZE, &error)))
+}
+
+/// The scrollback `row` holds.
+///
+/// # Errors
+/// Returns the [`ConfigError`] of a line count out of bounds or of another
+/// type.
+fn scrollback(row: &Row) -> Result<ScrollbackLines, ConfigError> {
+    usize::try_from(stored::<i64>(row, SettingsColumn::ScrollbackLines)?)
+        .map_err(|error| refused(SCROLLBACK, &error))
+        .and_then(|lines| {
+            ScrollbackLines::try_new(lines).map_err(|error| refused(SCROLLBACK, &error))
+        })
+}
+
 /// Reads a row [`load_settings`] selects, validating each value through the domain
 /// so a hand edit cannot smuggle in a value a write would refuse.
 fn settings_from_row(row: &Row) -> Result<Settings, ConfigError> {
-    let rows: u16 = row
-        .get(SettingsColumn::DefaultRows.as_ref())
-        .map_err(db_error)?;
-    let cols: u16 = row
-        .get(SettingsColumn::DefaultCols.as_ref())
-        .map_err(db_error)?;
-    let detach_key: String = row
-        .get(SettingsColumn::DetachKey.as_ref())
-        .map_err(db_error)?;
-    let log_max_size: i64 = row
-        .get(SettingsColumn::LogMaxSizeBytes.as_ref())
-        .map_err(db_error)?;
-    let scrollback: i64 = row
-        .get(SettingsColumn::ScrollbackLines.as_ref())
-        .map_err(db_error)?;
-    let color_scheme: String = row
-        .get(SettingsColumn::ColorScheme.as_ref())
-        .map_err(db_error)?;
-    let default_restart: String = row
-        .get(SettingsColumn::DefaultRestart.as_ref())
-        .map_err(db_error)?;
-    let default_stop_signal: String = row
-        .get(SettingsColumn::DefaultStopSignal.as_ref())
-        .map_err(db_error)?;
-    let default_stop_grace_ms: i64 = row
-        .get(SettingsColumn::DefaultStopGraceMs.as_ref())
-        .map_err(db_error)?;
-    let mcp_stack_edits: String = row
-        .get(SettingsColumn::McpStackEdits.as_ref())
-        .map_err(db_error)?;
-    let idle_stop_kind: String = row
-        .get(SettingsColumn::IdleStopKind.as_ref())
-        .map_err(db_error)?;
-    let idle_stop_ms: Option<i64> = row
-        .get(SettingsColumn::IdleStopMs.as_ref())
-        .map_err(db_error)?;
-    let mail_trust: String = row
-        .get(SettingsColumn::MailTrust.as_ref())
-        .map_err(db_error)?;
-    let default_size = PtySize::try_new(rows, cols)
-        .map_err(|source| ConfigError::InvalidDefaultSize { source })?;
-    let log_max_size = u64::try_from(log_max_size)
-        .map_err(|error| refused("log size", &error))
-        .and_then(|bytes| {
-            ByteSize::try_new(RawByteSize::b(bytes)).map_err(|error| refused("log size", &error))
-        })
-        .and_then(|size| LogMaxSize::try_new(size).map_err(|error| refused("log size", &error)))?;
-    let scrollback = usize::try_from(scrollback)
-        .map_err(|error| refused("scrollback", &error))
-        .and_then(|lines| {
-            ScrollbackLines::try_new(lines).map_err(|error| refused("scrollback", &error))
-        })?;
+    let detach_key: String = stored(row, SettingsColumn::DetachKey)?;
+    let idle_stop_kind: String = stored(row, SettingsColumn::IdleStopKind)?;
     Ok(Settings::builder()
-        .desktop_notifications(
-            row.get(SettingsColumn::DesktopNotifications.as_ref())
-                .map_err(db_error)?,
-        )
-        .default_size(default_size)
+        .desktop_notifications(stored(row, SettingsColumn::DesktopNotifications)?)
+        .default_size(default_size(row)?)
         .detach_key(DetachKey::try_new(detach_key).map_err(|error| refused("detach key", &error))?)
-        .log_max_size(log_max_size)
-        .scrollback(scrollback)
-        .color_scheme(
-            color_scheme
-                .parse()
-                .map_err(|error| refused("color scheme", &error))?,
-        )
-        .default_autostart(
-            row.get(SettingsColumn::DefaultAutostart.as_ref())
-                .map_err(db_error)?,
-        )
-        .default_restart(
-            default_restart
-                .parse()
-                .map_err(|error| refused("default restart policy", &error))?,
-        )
-        .default_stop_signal(
-            default_stop_signal
-                .parse()
-                .map_err(|error| refused("default stop signal", &error))?,
-        )
+        .log_max_size(log_max_size(row)?)
+        .scrollback(scrollback(row)?)
+        .color_scheme(parsed(row, SettingsColumn::ColorScheme, "color scheme")?)
+        .default_autostart(stored(row, SettingsColumn::DefaultAutostart)?)
+        .default_restart(parsed(
+            row,
+            SettingsColumn::DefaultRestart,
+            "default restart policy",
+        )?)
+        .default_stop_signal(parsed(
+            row,
+            SettingsColumn::DefaultStopSignal,
+            "default stop signal",
+        )?)
         .default_stop_grace(grace_from_millis(
             "default stop grace",
-            default_stop_grace_ms,
+            stored(row, SettingsColumn::DefaultStopGraceMs)?,
         )?)
-        .mcp_stack_edits(
-            mcp_stack_edits
-                .parse()
-                .map_err(|error| refused("MCP stack edits", &error))?,
-        )
+        .mcp_stack_edits(parsed(
+            row,
+            SettingsColumn::McpStackEdits,
+            "MCP stack edits",
+        )?)
         .idle_stop(
-            idle_stop_from_columns(&idle_stop_kind, idle_stop_ms)
+            idle_stop_from_columns(&idle_stop_kind, stored(row, SettingsColumn::IdleStopMs)?)
                 .map_err(|error| refused(IDLE_STOP, &error))?,
         )
-        .mail_trust(
-            mail_trust
-                .parse()
-                .map_err(|error| refused(MAIL_TRUST, &error))?,
-        )
+        .mail_trust(parsed(row, SettingsColumn::MailTrust, MAIL_TRUST)?)
         .build())
 }
 

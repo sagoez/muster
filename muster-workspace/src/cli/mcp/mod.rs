@@ -19,4 +19,4 @@ pub(crate) mod session_start;
 
 pub use context::{bounds::CONTEXT_MAX_BYTES, session_context::CONTEXT_DEADLINE};
 pub use mcp_launch::*;
-pub use registration::mcp_register::{MARKETPLACE_REPO, PLUGIN_ID, RELEASE_BRANCH};
+pub use registration::plugin_commands::{MARKETPLACE_REPO, PLUGIN_ID, RELEASE_BRANCH};

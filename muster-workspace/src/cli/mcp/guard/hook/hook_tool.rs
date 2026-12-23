@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use strum::{EnumIter, EnumProperty, EnumString, IntoStaticStr};
 
-use crate::cli::mcp::guard::shell::shell_scan::guarded_dirs;
+use crate::cli::mcp::guard::shell::shell_scan::ShellScan;
 
 /// The key of a shell command, and of Codex's patch, in a tool's input.
 const COMMAND_KEY: &str = "command";
@@ -61,11 +61,13 @@ impl HookTool {
     /// What a call with `input` in `cwd` touches, each against `cwd`: for an
     /// edit, the files it writes, or `cwd` when it names none that reads;
     /// for a shell command, what its git and gh commands change or publish,
-    /// as [`guarded_dirs`] finds it, `~` read as `home`.
+    /// as [`ShellScan::guarded_dirs`] finds it, `~` read as `home`.
     pub fn touched(self, input: &Value, cwd: &Path, home: Option<&Path>) -> Vec<Option<PathBuf>> {
         let command = input.get(COMMAND_KEY).and_then(Value::as_str);
         if !self.edits() {
-            return command.map_or_else(Vec::new, |command| guarded_dirs(command, cwd, home));
+            return command.map_or_else(Vec::new, |command| {
+                ShellScan::starting_in(cwd, home).guarded_dirs(command)
+            });
         }
         let named: Vec<Option<PathBuf>> = match self {
             Self::ApplyPatch => command

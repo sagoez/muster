@@ -1,9 +1,9 @@
 use strum::{EnumProperty, EnumString};
 
+use crate::cli::mcp::guard::shell::read_only_flag::ReadOnlyFlag;
+
 /// Starts an option word.
 pub const OPTION_LEAD: char = '-';
-/// Flags that only try or describe any guarded git or gh command.
-const READ_ONLY_FLAGS: [&str; 3] = ["--dry-run", "-h", "--help"];
 /// The property holding a command's own read-only flags, space separated.
 const READING_FLAGS: &str = "reading_flags";
 /// `git stash`'s subcommands that only read.
@@ -69,39 +69,32 @@ impl GitCommand {
             .split_whitespace()
             .collect();
         let reads = |word: &String| {
-            own.contains(&word.as_str()) || own.iter().any(|flag| is_bundled_in(flag, word))
+            own.contains(&word.as_str()) || own.iter().any(|flag| Self::is_bundled_in(flag, word))
         };
         let first = args.iter().find(|word| !word.starts_with(OPTION_LEAD));
         let applies = self == Self::Apply && args.iter().any(|word| word == APPLY_ANYWAY);
-        !is_read_only(args)
+        !ReadOnlyFlag::is_among(args)
             && (applies || !args.iter().any(reads))
             && !(self == Self::Stash
                 && first.is_some_and(|word| READING_STASH.contains(&word.as_str())))
     }
-}
 
-/// Whether the one-letter `flag`, such as `-n`, is among the letters of the
-/// bundled short options `word`, such as `-nd`.
-fn is_bundled_in(flag: &str, word: &str) -> bool {
-    let mut letters = flag.chars().skip(1);
-    match (letters.next(), letters.next()) {
-        (Some(letter), None) => {
-            word.starts_with(OPTION_LEAD)
-                && !word[1..].starts_with(OPTION_LEAD)
-                && word[1..]
-                    .chars()
-                    .all(|character| character.is_ascii_alphabetic())
-                && word[1..].contains(letter)
-        },
-        _ => false,
+    /// Whether the one-letter `flag`, such as `-n`, is among the letters of the
+    /// bundled short options `word`, such as `-nd`.
+    fn is_bundled_in(flag: &str, word: &str) -> bool {
+        let mut letters = flag.chars().skip(1);
+        match (letters.next(), letters.next()) {
+            (Some(letter), None) => {
+                word.starts_with(OPTION_LEAD)
+                    && !word[1..].starts_with(OPTION_LEAD)
+                    && word[1..]
+                        .chars()
+                        .all(|character| character.is_ascii_alphabetic())
+                    && word[1..].contains(letter)
+            },
+            _ => false,
+        }
     }
-}
-
-/// Whether `args` only try or describe a command: a dry run or a help
-/// request.
-pub fn is_read_only(args: &[String]) -> bool {
-    args.iter()
-        .any(|word| READ_ONLY_FLAGS.contains(&word.as_str()))
 }
 
 #[cfg(test)]

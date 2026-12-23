@@ -48,11 +48,11 @@ impl HookTool {
     /// [`WRITTEN_MAX_BYTES`] or [`REPLAY_MAX_BYTES`], so the guard never
     /// reads, builds or replays without bound.
     pub fn written(self, input: &Value, path: &Path) -> Option<String> {
-        let text = match self {
-            Self::Write => plain(input.get(CONTENT_KEY)?.as_str()?),
-            Self::Edit => replaced(current_text(path)?, input)?,
+        let PlainText(text) = match self {
+            Self::Write => PlainText::of(input.get(CONTENT_KEY)?.as_str()?),
+            Self::Edit => PlainText::at(path)?.replaced(input)?,
             Self::MultiEdit => {
-                replayed(current_text(path)?, input.get(EDIT_LIST_KEY)?.as_array()?)?
+                PlainText::at(path)?.replayed(input.get(EDIT_LIST_KEY)?.as_array()?)?
             },
             Self::Bash | Self::NotebookEdit | Self::ApplyPatch => return None,
         };
@@ -60,71 +60,81 @@ impl HookTool {
     }
 }
 
-/// `text` with each of a multi-edit's `edits` applied in turn, as
-/// [`replaced`] applies one; none when one is refused, or once the edits
-/// would go over more than [`REPLAY_MAX_BYTES`] of text between them.
-fn replayed(mut text: String, edits: &[Value]) -> Option<String> {
-    let mut gone_over: usize = 0;
-    for edit in edits {
-        gone_over = gone_over.checked_add(text.len().max(1))?;
-        if gone_over > REPLAY_MAX_BYTES {
+/// A file's text in the plain form [`MATCHED_AS`] gives, which edits are
+/// matched in.
+struct PlainText(String);
+
+impl PlainText {
+    /// `text`, with each form [`MATCHED_AS`] lists read as the one it
+    /// matches as.
+    fn of(text: &str) -> Self {
+        Self(
+            MATCHED_AS
+                .iter()
+                .fold(text.to_owned(), |text, (form, matched)| {
+                    text.replace(form, matched)
+                }),
+        )
+    }
+
+    /// The text of the file at `path` as it is now: empty when there is
+    /// none; none when it is not a regular file, is larger than
+    /// [`WRITTEN_MAX_BYTES`] or does not read. It is opened without blocking
+    /// and checked on the open handle, so a FIFO is never waited on.
+    fn at(path: &Path) -> Option<Self> {
+        match read_bounded(path, WRITTEN_MAX_BYTES as u64) {
+            Ok(text) => Some(Self::of(&text)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Some(Self(String::new())),
+            Err(_) => None,
+        }
+    }
+
+    /// It with each of a multi-edit's `edits` applied in turn, as
+    /// [`Self::replaced`] applies one; none when one is refused, or once the
+    /// edits would go over more than [`REPLAY_MAX_BYTES`] of text between them.
+    fn replayed(mut self, edits: &[Value]) -> Option<Self> {
+        let mut gone_over: usize = 0;
+        for edit in edits {
+            gone_over = gone_over.checked_add(self.0.len().max(1))?;
+            if gone_over > REPLAY_MAX_BYTES {
+                return None;
+            }
+            self = self.replaced(edit)?;
+        }
+        Some(self)
+    }
+
+    /// It with the replacement `edit` describes, as Claude Code applies it:
+    /// the one occurrence, or every one with `replace_all`; an empty
+    /// `old_string` only fills an empty file. None for an edit Claude Code
+    /// refuses (a missing text, no match, several without `replace_all`,
+    /// or nothing changed), and when the result could pass
+    /// [`WRITTEN_MAX_BYTES`].
+    fn replaced(self, edit: &Value) -> Option<Self> {
+        let Self(text) = self;
+        let Self(old) = Self::of(edit.get(OLD_STRING_KEY)?.as_str()?);
+        let Self(new) = Self::of(edit.get(NEW_STRING_KEY)?.as_str()?);
+        if old == new {
             return None;
         }
-        text = replaced(text, edit)?;
+        if old.is_empty() {
+            return text.is_empty().then_some(Self(new));
+        }
+        let every = edit
+            .get(REPLACE_ALL_KEY)
+            .and_then(Value::as_bool)
+            .unwrap_or_default();
+        let count = if every {
+            text.matches(&old).count()
+        } else {
+            text.matches(&old).take(ONE_AND_ANOTHER).count()
+        };
+        let most = text.len().checked_add(count.checked_mul(new.len())?)?;
+        if count == 0 || (count > 1 && !every) || most > WRITTEN_MAX_BYTES {
+            return None;
+        }
+        Some(Self(text.replace(&old, &new)))
     }
-    Some(text)
-}
-
-/// The text of the file at `path` as it is now, in plain form: empty when
-/// there is none; none when it is not a regular file, is larger than
-/// [`WRITTEN_MAX_BYTES`] or does not read. It is opened without blocking
-/// and checked on the open handle, so a FIFO is never waited on.
-fn current_text(path: &Path) -> Option<String> {
-    match read_bounded(path, WRITTEN_MAX_BYTES as u64) {
-        Ok(text) => Some(plain(&text)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Some(String::new()),
-        Err(_) => None,
-    }
-}
-
-/// `text` with each form [`MATCHED_AS`] lists read as the one it matches as.
-fn plain(text: &str) -> String {
-    MATCHED_AS
-        .iter()
-        .fold(text.to_owned(), |text, (form, matched)| {
-            text.replace(form, matched)
-        })
-}
-
-/// `text` with the replacement `edit` describes, as Claude Code applies it,
-/// in plain form: the one occurrence, or every one with `replace_all`; an
-/// empty `old_string` only fills an empty file. None for an edit Claude
-/// Code refuses (a missing text, no match, several without `replace_all`,
-/// or nothing changed), and when the result could pass
-/// [`WRITTEN_MAX_BYTES`].
-fn replaced(text: String, edit: &Value) -> Option<String> {
-    let old = plain(edit.get(OLD_STRING_KEY)?.as_str()?);
-    let new = plain(edit.get(NEW_STRING_KEY)?.as_str()?);
-    if old == new {
-        return None;
-    }
-    if old.is_empty() {
-        return text.is_empty().then_some(new);
-    }
-    let every = edit
-        .get(REPLACE_ALL_KEY)
-        .and_then(Value::as_bool)
-        .unwrap_or_default();
-    let count = if every {
-        text.matches(&old).count()
-    } else {
-        text.matches(&old).take(ONE_AND_ANOTHER).count()
-    };
-    let most = text.len().checked_add(count.checked_mul(new.len())?)?;
-    if count == 0 || (count > 1 && !every) || most > WRITTEN_MAX_BYTES {
-        return None;
-    }
-    Some(text.replace(&old, &new))
 }
 
 #[cfg(test)]

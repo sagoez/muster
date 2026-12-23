@@ -6,11 +6,13 @@
 
 pub(crate) mod call_scopes;
 pub(crate) mod checkout_scope;
+mod git_roots;
 pub(crate) mod guarded_call;
 pub(crate) mod hook;
 pub(crate) mod hook_answer;
-pub(crate) mod memory_file;
+pub(crate) mod memory;
 pub(crate) mod refusal;
 pub(crate) mod shell;
 pub(crate) mod todo_scope;
 pub(crate) mod tool_call;
+mod written_path;

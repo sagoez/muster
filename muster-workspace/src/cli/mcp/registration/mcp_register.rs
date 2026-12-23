@@ -5,7 +5,6 @@
 
 use std::{
     io::{self, ErrorKind},
-    iter,
     os::unix::process::ExitStatusExt,
     process::{Command, ExitStatus},
     slice,
@@ -14,35 +13,19 @@ use std::{
 use muster_client::{runnable, this_binary};
 use muster_domain::constants::{APP_NAME, MCP_CONNECTION_KEY, MCP_SUBCOMMAND};
 use serde_json::json;
+use typed_builder::TypedBuilder;
 
 use crate::cli::{
     failure::error::CliError,
-    mcp::registration::{agent_cli::AgentCli, mcp_agent::McpAgent, plugin_change::PluginChange},
+    mcp::registration::{
+        mcp_agent::McpAgent,
+        plugin_change::PluginChange,
+        plugin_commands::{MARKETPLACE, MARKETPLACE_NAME, PLUGIN, PluginCommands},
+    },
     present::emit::emit_line,
     rows::report::print_note,
 };
 
-/// The repository on GitHub that is muster's marketplace, whose
-/// `.claude-plugin/marketplace.json` lists the plugin.
-pub const MARKETPLACE_REPO: &str = "sagoez/muster";
-/// muster's plugin as the agents name it: the plugin, then the marketplace
-/// it comes from, as `.claude-plugin/marketplace.json` names both.
-pub const PLUGIN_ID: &str = "muster@muster";
-/// The marketplace's name, as `.claude-plugin/marketplace.json` gives it.
-const MARKETPLACE_NAME: &str = "muster";
-/// The branch every release fast-forwards, which the marketplace is pinned
-/// to, so one source serves every muster.
-pub const RELEASE_BRANCH: &str = "release";
-/// The agents' subcommand for plugins.
-const PLUGIN: &str = "plugin";
-/// The agents' subcommand, under [`PLUGIN`], for marketplaces.
-const MARKETPLACE: &str = "marketplace";
-/// The agents' verb that adds a marketplace.
-const MARKETPLACE_ADD: &str = "add";
-/// Joins the commands of one add as a person would type them in a row.
-const COMMAND_SEPARATOR: &str = " && ";
-/// Between the words of a command shlex cannot quote.
-const WORD_SEPARATOR: &str = " ";
 /// The exit code a shell gives a command a signal ended, plus the signal.
 const SIGNAL_EXIT_BASE: i32 = 128;
 /// The exit code for an agent that ended with neither a code nor a signal.
@@ -67,171 +50,131 @@ const ZED_ADD_NOTE: &str = "Zed has no command for this: paste the entry above a
 /// What to delete in Zed to unregister muster.
 const ZED_REMOVE_NOTE: &str = "Zed has no command for this: delete the \"muster\" key from the \"context_servers\" object of Zed's settings.json; see https://zed.dev/docs/ai/mcp";
 
-/// Runs `agent`'s own plugin commands for `change`, their output passed
-/// through, or for Zed prints what to change by hand. An add pins the
-/// marketplace to [`RELEASE_BRANCH`], the same source every time, refreshes
-/// it, and installs the plugin from it, so a plugin already installed moves
-/// to the latest release; nothing is ever removed. When a command fails,
-/// nothing more runs and [`run`] says why. Returns the code to exit with
-/// then: the command's own, or for a signal what a shell reports.
-///
-/// # Errors
-/// Returns [`CliError::Usage`] when `project_given`, as the plugin is the
-/// user's, [`CliError::BinaryGone`] when Zed's entry cannot name this
-/// binary, and [`CliError::AgentMissing`] or [`CliError::AgentNotRunnable`]
-/// when the agent cannot be run.
-pub fn register(
+/// One `muster mcp add` or `remove`.
+#[derive(Clone, Copy, Debug, TypedBuilder)]
+pub struct McpRegister {
+    /// The agent whose plugin changes.
     agent: McpAgent,
+    /// Whether the plugin goes in or out.
     change: PluginChange,
+    /// Whether the command named a project, which it takes none of.
     project_given: bool,
-) -> Result<Option<i32>, CliError> {
-    if project_given {
-        return Err(CliError::Usage(PROJECT_REFUSED.to_owned()));
-    }
-    let Some(cli) = agent.cli() else {
-        zed(change)?;
-        return Ok(None);
-    };
-    let commands = match change {
-        PluginChange::Add => add_commands(cli),
-        PluginChange::Remove => remove_commands(cli),
-    };
-    let failed = run(agent, cli, &commands, change)?;
-    if failed.is_none()
-        && change == PluginChange::Add
-        && let Some(note) = cli.after_add()
-    {
-        print_note(note);
-    }
-    Ok(failed)
 }
 
-/// `words` as owned arguments.
-fn words(words: &[&str]) -> Vec<String> {
-    words.iter().map(|word| (*word).to_owned()).collect()
-}
-
-/// The arguments of the commands `cli` runs to add the plugin: the
-/// marketplace pinned to [`RELEASE_BRANCH`], a refresh of it, the plugin
-/// from it, and, where installing again keeps the old version, an update.
-fn add_commands(cli: AgentCli) -> Vec<Vec<String>> {
-    let pinned = format!("{MARKETPLACE_REPO}{}{RELEASE_BRANCH}", cli.ref_mark());
-    let mut commands = vec![
-        words(&[PLUGIN, MARKETPLACE, MARKETPLACE_ADD, &pinned]),
-        words(&[PLUGIN, MARKETPLACE, cli.refresh(), MARKETPLACE_NAME]),
-        words(&[PLUGIN, cli.install(), PLUGIN_ID]),
-    ];
-    commands.extend(
-        cli.update()
-            .map(|update| words(&[PLUGIN, update, PLUGIN_ID])),
-    );
-    commands
-}
-
-/// The arguments of the command `cli` runs to uninstall the plugin; the
-/// marketplace stays.
-fn remove_commands(cli: AgentCli) -> Vec<Vec<String>> {
-    vec![words(&[PLUGIN, cli.uninstall(), PLUGIN_ID])]
-}
-
-/// Runs `agent`'s CLI with each of `commands` for `change` in turn, on
-/// muster's own terminal, stopping at the first that fails. A failed
-/// command is named, and for a failed marketplace add, so is the remove to
-/// run when the agent's error says a marketplace named muster is there from
-/// another source. Returns the code to exit with.
-///
-/// # Errors
-/// Returns what [`not_run`] makes of a failure to start the agent, naming
-/// every command to run once it is installed.
-fn run(
-    agent: McpAgent,
-    cli: AgentCli,
-    commands: &[Vec<String>],
-    change: PluginChange,
-) -> Result<Option<i32>, CliError> {
-    let program = cli.program();
-    for (index, words) in commands.iter().enumerate() {
-        let status = Command::new(program)
-            .args(words)
-            .status()
-            .map_err(|source| not_run(program, source, &typed(program, commands)))?;
-        if status.success() {
-            continue;
+impl McpRegister {
+    /// Runs the agent's own plugin commands for the change, their output passed
+    /// through, or for Zed prints what to change by hand. An add pins the
+    /// marketplace to the release branch, the same source every time, refreshes
+    /// it, and installs the plugin from it, so a plugin already installed moves
+    /// to the latest release; nothing is ever removed. When a command fails,
+    /// nothing more runs and [`Self::run`] says why. Returns the code to exit
+    /// with then: the command's own, or for a signal what a shell reports.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Usage`] when a project was given, as the plugin is
+    /// the user's, [`CliError::BinaryGone`] when Zed's entry cannot name this
+    /// binary, and [`CliError::AgentMissing`] or [`CliError::AgentNotRunnable`]
+    /// when the agent cannot be run.
+    pub fn carry_out(self) -> Result<Option<i32>, CliError> {
+        if self.project_given {
+            return Err(CliError::Usage(PROJECT_REFUSED.to_owned()));
         }
-        print_note(&format!(
-            "{FAILED_COMMAND} {}",
-            typed(program, slice::from_ref(words))
-        ));
-        if change == PluginChange::Add && index == 0 {
+        let Some(cli) = self.agent.cli() else {
+            self.zed()?;
+            return Ok(None);
+        };
+        let failed = self.run(&PluginCommands::of(cli, self.change))?;
+        if failed.is_none()
+            && self.change == PluginChange::Add
+            && let Some(note) = cli.after_add()
+        {
+            print_note(note);
+        }
+        Ok(failed)
+    }
+
+    /// Runs each of the agent's `commands` in turn, on muster's own terminal,
+    /// stopping at the first that fails. A failed command is named, and for a failed marketplace add, so is the remove to
+    /// run when the agent's error says a marketplace named muster is there from
+    /// another source. Returns the code to exit with.
+    ///
+    /// # Errors
+    /// Returns what [`Self::not_run`] makes of a failure to start the agent,
+    /// naming every command to run once it is installed.
+    fn run(self, commands: &PluginCommands) -> Result<Option<i32>, CliError> {
+        let program = commands.program();
+        for (index, words) in commands.each().iter().enumerate() {
+            let status = Command::new(program)
+                .args(words)
+                .status()
+                .map_err(|source| {
+                    Self::not_run(program, source, &commands.typed(commands.each()))
+                })?;
+            if status.success() {
+                continue;
+            }
             print_note(&format!(
-                "{CONFLICT_LEAD} {program} {PLUGIN} {MARKETPLACE} {MARKETPLACE_REMOVE} {MARKETPLACE_NAME}{CONFLICT_THEN} {APP_NAME} {MCP_SUBCOMMAND} {ADD_SUBCOMMAND} {agent}"
+                "{FAILED_COMMAND} {}",
+                commands.typed(slice::from_ref(words))
             ));
+            if self.change == PluginChange::Add && index == 0 {
+                print_note(&format!(
+                    "{CONFLICT_LEAD} {program} {PLUGIN} {MARKETPLACE} {MARKETPLACE_REMOVE} {MARKETPLACE_NAME}{CONFLICT_THEN} {APP_NAME} {MCP_SUBCOMMAND} {ADD_SUBCOMMAND} {agent}",
+                    agent = self.agent
+                ));
+            }
+            return Ok(Some(Self::exit_code(status)));
         }
-        return Ok(Some(exit_code(status)));
+        Ok(None)
     }
-    Ok(None)
-}
 
-/// Why `program` did not start: missing, naming `missing` to run once it is
-/// installed, else not runnable.
-fn not_run(program: &'static str, source: io::Error, missing: &str) -> CliError {
-    if source.kind() == ErrorKind::NotFound {
-        CliError::AgentMissing {
-            program,
-            source,
-            command: missing.to_owned(),
+    /// Why `program` did not start: missing, naming `missing` to run once it is
+    /// installed, else not runnable.
+    fn not_run(program: &'static str, source: io::Error, missing: &str) -> CliError {
+        if source.kind() == ErrorKind::NotFound {
+            CliError::AgentMissing {
+                program,
+                source,
+                command: missing.to_owned(),
+            }
+        } else {
+            CliError::AgentNotRunnable { program, source }
         }
-    } else {
-        CliError::AgentNotRunnable { program, source }
     }
-}
 
-/// Prints Zed's server entry naming this binary for an add, or what to
-/// delete for a remove: Zed has no plugin with hooks, so it gets the server
-/// alone.
-///
-/// # Errors
-/// Returns [`CliError::BinaryGone`] when the binary was replaced or removed
-/// since it started and nothing runnable is left at its path.
-fn zed(change: PluginChange) -> Result<(), CliError> {
-    if change == PluginChange::Remove {
-        print_note(ZED_REMOVE_NOTE);
-        return Ok(());
+    /// Prints Zed's server entry naming this binary for an add, or what to
+    /// delete for a remove: Zed has no plugin with hooks, so it gets the server
+    /// alone.
+    ///
+    /// # Errors
+    /// Returns [`CliError::BinaryGone`] when the binary was replaced or removed
+    /// since it started and nothing runnable is left at its path.
+    fn zed(self) -> Result<(), CliError> {
+        if self.change == PluginChange::Remove {
+            print_note(ZED_REMOVE_NOTE);
+            return Ok(());
+        }
+        let binary = this_binary();
+        let binary = runnable(&binary).ok_or(CliError::BinaryGone(binary))?;
+        let entry = json!({
+            "command": binary.display().to_string(),
+            "args": [MCP_SUBCOMMAND],
+        });
+        let entry = serde_json::to_string_pretty(&entry).unwrap_or_default();
+        emit_line(&format!("\"{MCP_CONNECTION_KEY}\": {entry}"));
+        print_note(ZED_ADD_NOTE);
+        Ok(())
     }
-    let binary = this_binary();
-    let binary = runnable(&binary).ok_or(CliError::BinaryGone(binary))?;
-    let entry = json!({
-        "command": binary.display().to_string(),
-        "args": [MCP_SUBCOMMAND],
-    });
-    let entry = serde_json::to_string_pretty(&entry).unwrap_or_default();
-    emit_line(&format!("\"{MCP_CONNECTION_KEY}\": {entry}"));
-    print_note(ZED_ADD_NOTE);
-    Ok(())
-}
 
-/// The code muster exits with for an agent that ended by `status`: its own
-/// code, or for a signal what a shell reports.
-fn exit_code(status: ExitStatus) -> i32 {
-    status.code().unwrap_or_else(|| {
-        status
-            .signal()
-            .map_or(AGENT_FAILED, |signal| SIGNAL_EXIT_BASE + signal)
-    })
-}
-
-/// `program`'s `commands` as a person would type them, in a row.
-fn typed(program: &str, commands: &[Vec<String>]) -> String {
-    commands
-        .iter()
-        .map(|words| {
-            let words: Vec<&str> = iter::once(program)
-                .chain(words.iter().map(String::as_str))
-                .collect();
-            shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(WORD_SEPARATOR))
+    /// The code muster exits with for an agent that ended by `status`: its own
+    /// code, or for a signal what a shell reports.
+    fn exit_code(status: ExitStatus) -> i32 {
+        status.code().unwrap_or_else(|| {
+            status
+                .signal()
+                .map_or(AGENT_FAILED, |signal| SIGNAL_EXIT_BASE + signal)
         })
-        .collect::<Vec<_>>()
-        .join(COMMAND_SEPARATOR)
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +196,7 @@ mod tests {
         hook_event::HookEvent,
         hook_run::HOOK_DEADLINE,
         mcp_command::{CONTEXT_SUBCOMMAND, GUARD_SUBCOMMAND, INBOX_SUBCOMMAND},
+        registration::plugin_commands::{MARKETPLACE_REPO, PLUGIN_ID},
     };
 
     /// Separates the tool names of a hook's matcher, as both agents read it.
@@ -425,52 +369,6 @@ mod tests {
         assert!(
             hook["timeout"].as_u64().unwrap() > HOOK_DEADLINE.as_secs(),
             "the guard ends well inside the hook's limit: {hook}"
-        );
-    }
-
-    /// Claude Code adds the marketplace pinned with `#release`, refreshes it,
-    /// installs and updates the plugin, and uninstalls it; nothing removes
-    /// the marketplace.
-    #[test]
-    fn claude_pins_the_release_branch_and_updates_and_uninstalls_the_plugin() {
-        let cli = McpAgent::Claude.cli().unwrap();
-        assert_eq!(add_commands(cli), [
-            vec!["plugin", "marketplace", "add", "sagoez/muster#release"],
-            vec!["plugin", "marketplace", "update", "muster"],
-            vec!["plugin", "install", "muster@muster"],
-            vec!["plugin", "update", "muster@muster"],
-        ]);
-        assert_eq!(remove_commands(cli), [vec![
-            "plugin",
-            "uninstall",
-            "muster@muster"
-        ]]);
-    }
-
-    /// Codex adds the marketplace pinned with `@release`, upgrades it, adds
-    /// the plugin, which moves it to the marketplace's version, and removes
-    /// it.
-    #[test]
-    fn codex_pins_the_release_branch_and_adds_and_removes_the_plugin() {
-        let cli = McpAgent::Codex.cli().unwrap();
-        assert_eq!(add_commands(cli), [
-            vec!["plugin", "marketplace", "add", "sagoez/muster@release"],
-            vec!["plugin", "marketplace", "upgrade", "muster"],
-            vec!["plugin", "add", "muster@muster"],
-        ]);
-        assert_eq!(remove_commands(cli), [vec![
-            "plugin",
-            "remove",
-            "muster@muster"
-        ]]);
-    }
-
-    /// An add is named as a person types it, each command in a row.
-    #[test]
-    fn an_add_is_named_as_a_person_types_it() {
-        assert_eq!(
-            typed("codex", &add_commands(McpAgent::Codex.cli().unwrap())),
-            "codex plugin marketplace add sagoez/muster@release && codex plugin marketplace upgrade muster && codex plugin add muster@muster"
         );
     }
 }

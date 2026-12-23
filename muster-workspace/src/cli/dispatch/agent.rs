@@ -27,14 +27,16 @@ use crate::cli::{
         },
         guard::{
             hook_answer::HookAnswer,
-            memory_file::{CLAUDE_CONFIG_DIR_ENV, claude_dir},
+            memory::claude_dir::{CLAUDE_CONFIG_DIR_ENV, ClaudeDir},
         },
         hook_agent::{HookAgent, SESSION_MARKER_WAIT},
         hook_run::{HOOK_DEADLINE, hook_input, print_reply},
         inbox::inbox_answer::InboxAnswer,
         mcp_command::McpCommand,
         mcp_launch::McpLaunch,
-        registration::{mcp_register::register, plugin_change::PluginChange},
+        registration::{
+            mcp_agent::McpAgent, mcp_register::McpRegister, plugin_change::PluginChange,
+        },
         session_start::session_start_input::{SESSION_INPUT_WAIT, SessionStartInput},
     },
     present::emit::{emit_line, fail_command},
@@ -159,7 +161,7 @@ impl Dispatcher<'_> {
         };
         let env_root = env_project(env::var_os(MUSTER_PROJECT_ENV).map(PathBuf::from));
         let home = home_dir();
-        let claude = claude_dir(
+        let claude = ClaudeDir::of(
             env::var_os(CLAUDE_CONFIG_DIR_ENV).map(PathBuf::from),
             home.as_deref(),
         );
@@ -169,7 +171,7 @@ impl Dispatcher<'_> {
             .hook(hook)
             .env_project(env_root.as_deref())
             .home(home.as_deref())
-            .claude_dir(claude.as_deref())
+            .claude_dir(claude.as_ref())
             .build()
             .answer(&raw);
         if let Some(answer) = answer {
@@ -238,23 +240,29 @@ impl Dispatcher<'_> {
     /// Runs the `muster mcp` action `command`: what an agent's hooks run, or its
     /// plugin added or removed.
     pub(super) fn mcp(&self, command: McpCommand) {
-        let project_given = self.invocation.project_flag().is_some();
         match command {
             McpCommand::Context => self.print_session_context(),
             McpCommand::Guard => self.print_guard_answer(),
             McpCommand::Inbox => self.print_inbox(),
             McpCommand::Add(args) => {
-                Self::pass_through(register(args.agent(), PluginChange::Add, project_given));
+                self.change_plugin(args.agent(), PluginChange::Add);
             },
             McpCommand::Remove(args) => {
-                Self::pass_through(register(args.agent(), PluginChange::Remove, project_given));
+                self.change_plugin(args.agent(), PluginChange::Remove);
             },
         }
     }
 
-    /// Ends `muster mcp add` or `remove` as `outcome` says: with the code of
-    /// the agent's command that failed, or with muster's own failure.
-    fn pass_through(outcome: Result<Option<i32>, CliError>) {
+    /// `muster mcp add` or `remove`: runs `change` for `agent`, and ends with
+    /// the code of the agent's command that failed, or with muster's own
+    /// failure.
+    fn change_plugin(&self, agent: McpAgent, change: PluginChange) {
+        let outcome = McpRegister::builder()
+            .agent(agent)
+            .change(change)
+            .project_given(self.invocation.project_flag().is_some())
+            .build()
+            .carry_out();
         match outcome {
             Ok(None) => {},
             Ok(Some(code)) => exit(code),

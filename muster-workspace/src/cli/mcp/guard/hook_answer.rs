@@ -10,8 +10,9 @@ use crate::cli::{
     mcp::{
         guard::{
             guarded_call::GuardedCall,
-            hook::{hook_input::HookInput, hook_reply::denial, hook_tool::HookTool},
-            refusal::{memory_refusal, refusal},
+            hook::{hook_input::HookInput, hook_reply::Denial, hook_tool::HookTool},
+            memory::claude_dir::ClaudeDir,
+            refusal::Refusal,
         },
         hook_agent::HookAgent,
     },
@@ -34,7 +35,7 @@ pub struct HookAnswer<'a> {
     /// The user's home folder, for `~` in a command.
     home: Option<&'a Path>,
     /// Claude Code's config folder, holding its memory files.
-    claude_dir: Option<&'a Path>,
+    claude_dir: Option<&'a ClaudeDir>,
 }
 
 impl HookAnswer<'_> {
@@ -76,10 +77,14 @@ impl HookAnswer<'_> {
             .claude_dir()
             .and_then(|claude_dir| call.shared_fact_project(claude_dir))
         {
-            return Some(denial(&memory_refusal(&project)));
+            return Some(Denial(&Refusal::for_memory(&project)).to_string());
         }
         let scopes = call.scopes()?;
-        refusal(&me, scopes.todo_scopes(), scopes.checkouts(), epoch_now())
-            .map(|reason| denial(&reason))
+        Refusal::builder()
+            .me(&me)
+            .now(epoch_now())
+            .build()
+            .of(scopes.todo_scopes(), scopes.checkouts())
+            .map(|reason| Denial(&reason).to_string())
     }
 }

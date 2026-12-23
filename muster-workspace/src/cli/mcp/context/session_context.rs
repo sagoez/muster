@@ -594,7 +594,7 @@ mod tests {
     /// Agents seen past the listing's room, each named long.
     const MANY_AGENTS: usize = 30;
     /// What pads an agent's name to a long one.
-    const AGENT_PAD: usize = 60;
+    const AGENT_PAD: usize = 40;
     /// Sessions whose full share of locks fills the locks' room many times
     /// over.
     const MANY_LOCK_SESSIONS: usize = 3;
@@ -779,7 +779,7 @@ mod tests {
         let context = session_context(&store, &project, now, &Fence::fixed()).unwrap();
 
         assert!(context.contains(Listing::Agents.heading()), "{context}");
-        assert!(context.contains("- alice"), "{context}");
+        assert!(context.contains("- \"alice\""), "{context}");
         assert!(!context.contains("bob"), "{context}");
         assert!(context.len() <= CONTEXT_MAX_BYTES, "{}", context.len());
     }

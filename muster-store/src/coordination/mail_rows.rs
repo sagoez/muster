@@ -569,7 +569,7 @@ impl Mailbox for SqliteStore {
         })
     }
 
-    fn has_unread(&self, recipient: &AgentId) -> Result<bool, ConfigError> {
+    fn unread_audience(&self, recipient: &AgentId) -> Result<Option<Audience>, ConfigError> {
         self.read(|conn| {
             let unread = collect(
                 conn,
@@ -577,11 +577,11 @@ impl Mailbox for SqliteStore {
                 named_params! {
                     ":kept_since": kept_since(epoch_now()),
                     ":recipient": recipient.as_ref(),
-                    ":limit": count_param(1),
+                    ":limit": count_param(MAIL_WAITING_MAX),
                 },
                 message_from_row,
             )?;
-            Ok(!unread.is_empty())
+            Ok(unread.iter().map(|message| *message.audience()).min())
         })
     }
 
@@ -831,14 +831,17 @@ mod tests {
     fn unread_mail_is_checked_without_writing() {
         let (store, _scratch) = fresh_store();
         send(&store, "before");
-        assert!(!store.has_unread(&agent(RECIPIENT)).unwrap());
+        assert_eq!(store.unread_audience(&agent(RECIPIENT)).unwrap(), None);
         delivered(&store, 4);
 
         send(&store, "after");
-        assert!(store.has_unread(&agent(RECIPIENT)).unwrap());
+        assert_eq!(
+            store.unread_audience(&agent(RECIPIENT)).unwrap(),
+            Some(Audience::One)
+        );
 
         delivered(&store, 4);
-        assert!(!store.has_unread(&agent(RECIPIENT)).unwrap());
+        assert_eq!(store.unread_audience(&agent(RECIPIENT)).unwrap(), None);
     }
 
     /// A message reaches its recipient once, mail sent before the recipient
@@ -1379,5 +1382,9 @@ mod tests {
             .unwrap();
         let kept = store.messages(None, None, 4).unwrap();
         assert_eq!(*kept.entries()[0].audience(), Audience::Project);
+        assert_eq!(
+            store.unread_audience(&agent("here")).unwrap(),
+            Some(Audience::Project)
+        );
     }
 }

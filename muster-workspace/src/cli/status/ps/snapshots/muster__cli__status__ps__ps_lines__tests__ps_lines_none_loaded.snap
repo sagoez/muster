@@ -1,0 +1,6 @@
+---
+source: muster-workspace/src/cli/status/ps/ps_lines.rs
+expression: "ps_lines(&[], true, &[])"
+---
+○ no projects are loaded
+Run muster up in a project folder to start its processes.

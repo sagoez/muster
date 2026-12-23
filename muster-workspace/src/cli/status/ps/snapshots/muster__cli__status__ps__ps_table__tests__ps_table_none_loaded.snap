@@ -1,0 +1,5 @@
+---
+source: muster-workspace/src/cli/status/ps/ps_table.rs
+expression: "render_status(&[], true)"
+---
+no projects are loaded; `muster up` in a project folder starts its processes

@@ -13,7 +13,7 @@ use crate::cli::{
     command_line::{CommandName, invocation::Invocation},
     failure::error::CliError,
     rows::{report::Report, row::Row, row_kind::RowKind},
-    status::output::COLUMN_GAP,
+    status::COLUMN_GAP,
 };
 
 /// Between a key and its new value in the `set` line.

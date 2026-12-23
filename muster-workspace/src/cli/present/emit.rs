@@ -11,8 +11,10 @@ use std::{
 use serde::Serialize;
 
 use crate::cli::{
-    command_line::cli_exit::CliExit, failure::error::CliError, present::presenter::Presenter,
-    rows::report::print_error, status::output,
+    command_line::cli_exit::CliExit,
+    failure::error::CliError,
+    present::{json_text::JsonText, presenter::Presenter},
+    rows::report::print_error,
 };
 
 /// The code the command ends with if a write fails, set before a failed
@@ -79,8 +81,8 @@ pub fn print_result<T: Serialize>(json: bool, value: &T, human: impl FnOnce(&T))
         human(value);
         return;
     }
-    match output::json(value) {
-        Ok(text) => emit_line(&text),
+    match JsonText::of(value) {
+        Ok(text) => emit_line(text.as_ref()),
         Err(error) => fail_command(json, &error),
     }
 }
@@ -117,7 +119,7 @@ pub fn fail_framed(presenter: Presenter, json: bool, error: &CliError) -> ! {
     let code = CliExit::from(error.kind());
     set_exit_code(code);
     if json {
-        emit_line(&output::failure_json(error));
+        emit_line(JsonText::of_failure(error).as_ref());
     } else {
         written(presenter.fail(error));
     }

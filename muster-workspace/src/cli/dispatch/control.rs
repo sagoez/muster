@@ -19,9 +19,10 @@ use crate::cli::{
     failure::error::CliError,
     present::{
         emit::{fail_command, fail_framed, finish_result, written},
+        next_step::NextSteps,
         presenter::Presenter,
     },
-    status::{failure_reason::FailureReason, output, reason_read::failure_reasons},
+    status::{ActionRows, FailureReason, LineFit, ReasonReader, Title},
 };
 
 /// What an action came to, with why each failed process failed.
@@ -41,12 +42,17 @@ impl Dispatcher<'_> {
         match result {
             Ok((report, reasons)) => {
                 finish_result(json, report.failed(), &report, |report| {
-                    written(presenter.finish(&output::action_rows(
-                        report,
-                        &reasons,
-                        project,
-                        home_dir().as_deref(),
-                    )));
+                    written(
+                        presenter.finish(
+                            &ActionRows::builder()
+                                .done(report)
+                                .reasons(&reasons)
+                                .project(project)
+                                .home(home_dir().as_deref())
+                                .build()
+                                .report(),
+                        ),
+                    );
                 });
             },
             Err(error) => fail_framed(presenter, json, &error),
@@ -70,14 +76,14 @@ impl Dispatcher<'_> {
         ) -> Result<ActionReport, CliError>,
     ) {
         let project = self.project_or_fail(json);
-        written(presenter.open(&output::action_title(action, project.name())));
+        written(presenter.open(Title::of_action(action, project.name())));
         let mut spinners = presenter.spinners();
         let result = self.invocation.connect().and_then(|client| {
             let report = run(presenter, &client, &project, &mut spinners)?;
             let reasons = if json {
                 Vec::new()
             } else {
-                Self::crashed_runs_reasons(&client, &project, &report, presenter.reason_width())
+                Self::crashed_runs_reasons(&client, &project, &report, presenter.reason_fit())
             };
             Ok((report, reasons))
         });
@@ -85,7 +91,7 @@ impl Dispatcher<'_> {
         Self::finish_action(presenter, json, self.project_to_name(&project), result);
     }
 
-    /// Why each process whose run `report` found failed did, cut to `width`:
+    /// Why each process whose run `report` found failed did, cut to `fit`:
     /// read only while the process still stands on that failed run, failed or
     /// waiting to restart with the same last exit, so a run its policy has
     /// since started never lends it a reason.
@@ -93,7 +99,7 @@ impl Dispatcher<'_> {
         client: &ServiceClient,
         project: &Project,
         report: &ActionReport,
-        width: usize,
+        fit: LineFit,
     ) -> Vec<FailureReason> {
         let crashed: Vec<&ProcessOutcome> = report
             .processes()
@@ -122,7 +128,12 @@ impl Dispatcher<'_> {
                             .map(|exit| ExitView::from(exit.outcome()))
             })
         });
-        failure_reasons(client, project, failed, width)
+        ReasonReader::builder()
+            .client(client)
+            .project(project)
+            .fit(fit)
+            .build()
+            .reasons(failed)
     }
 
     /// Applies a lifecycle `action` to the process `target` names, or to the one
@@ -219,9 +230,8 @@ impl Dispatcher<'_> {
                 finish_result(json, failed, &WaitView::from(&outcome), |_| {
                     let rows = wait_rows(
                         &outcome,
-                        project,
-                        home_dir().as_deref(),
-                        Presenter::Plain.reason_width(),
+                        NextSteps::new(project, home_dir().as_deref()),
+                        Presenter::Plain.reason_fit(),
                     );
                     written(Presenter::Plain.body(&rows));
                 });

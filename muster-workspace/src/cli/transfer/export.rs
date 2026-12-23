@@ -9,7 +9,7 @@ use crate::{
         command_line::{CommandName, invocation::Invocation},
         failure::error::CliError,
         rows::{report::Report, row::Row, row_kind::RowKind},
-        status::output::project_title,
+        status::Title,
         transfer::{
             export_view::ExportView,
             stack_path::StackPath,
@@ -105,10 +105,7 @@ pub fn export_rows(view: &ExportView) -> Report {
         RowKind::Ok,
         format!("{EXPORTED} {count} {noun} {TO} {}", view.path().display()),
     )];
-    Report::new(
-        project_title(CommandName::Export.as_ref(), view.project()),
-        rows,
-    )
+    Report::new(Title::of_command(CommandName::Export, view.project()), rows)
 }
 
 #[cfg(test)]

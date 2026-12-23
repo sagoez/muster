@@ -34,7 +34,7 @@ use crate::{
             row::Row,
             row_kind::{RowKind, frame_dimmed},
         },
-        status::reason_read::reason_width,
+        status::LineFit,
     },
     detect::Candidate,
 };
@@ -96,9 +96,9 @@ impl Presenter {
     ///
     /// # Errors
     /// Returns the [`io::Error`] of a failed write.
-    pub fn open(self, title: &str) -> io::Result<()> {
+    pub fn open(self, title: impl AsRef<str>) -> io::Result<()> {
         match self {
-            Self::Interactive => intro(style(printable(title)).bold()),
+            Self::Interactive => intro(style(printable(title.as_ref())).bold()),
             Self::Plain => Ok(()),
         }
     }
@@ -188,10 +188,10 @@ impl Presenter {
     /// How wide a failure reason under a row may be: in a frame, the
     /// terminal's width behind the guide; otherwise the width of stderr,
     /// where a failed row goes, behind the note's indent.
-    pub fn reason_width(self) -> usize {
+    pub fn reason_fit(self) -> LineFit {
         match self {
-            Self::Interactive => reason_width(&Term::stderr(), FRAME_NOTE_INDENT),
-            Self::Plain => reason_width(&Term::stderr(), NOTE_INDENT.len()),
+            Self::Interactive => LineFit::on_terminal(&Term::stderr(), FRAME_NOTE_INDENT),
+            Self::Plain => LineFit::on_terminal(&Term::stderr(), NOTE_INDENT.len()),
         }
     }
 

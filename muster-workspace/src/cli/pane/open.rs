@@ -69,7 +69,7 @@ mod tests {
     use super::*;
     use crate::cli::{
         command_line::{args::Args, cli_exit::CliExit, command::Command},
-        status::output,
+        present::json_text::JsonText,
     };
 
     /// The project's folder, with a space in it.
@@ -250,7 +250,7 @@ mod tests {
 
         let view = open(&served, &workspace, &["api", "--json"]).unwrap();
 
-        insta::assert_snapshot!("open_json", output::json(&view).unwrap());
+        insta::assert_snapshot!("open_json", JsonText::of(&view).unwrap().to_string());
     }
 
     /// A process that is not running fails as attach fails, and no pane is
@@ -319,7 +319,10 @@ mod tests {
         assert_eq!(error.kind(), FailureKind::WorkspaceFailed);
         assert_eq!(CliExit::from(error.kind()), CliExit::ActionFailed);
         insta::assert_snapshot!("open_workspace_failed", error.to_string());
-        insta::assert_snapshot!("open_workspace_failed_json", output::failure_json(&error));
+        insta::assert_snapshot!(
+            "open_workspace_failed_json",
+            JsonText::of_failure(&error).to_string()
+        );
     }
 
     /// A muster binary that is gone fails the command with exit 1 naming it

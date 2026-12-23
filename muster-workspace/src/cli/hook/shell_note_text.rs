@@ -7,7 +7,7 @@ use muster_domain::{
 };
 use muster_protocol::service::ShellNote;
 
-use crate::cli::status::block_hint::block_hint;
+use crate::cli::status::SupervisedHolder;
 
 /// Opens every line, so a person sees which program spoke.
 const NOTE_PREFIX: &str = "muster:";
@@ -42,7 +42,8 @@ fn note_text(note: &ShellNote) -> String {
             match refusal
                 .block()
                 .as_ref()
-                .and_then(|block| block_hint(block, project))
+                .and_then(SupervisedHolder::of_block)
+                .and_then(|holder| holder.freeing_hint(project))
             {
                 Some(hint) => format!("{refused}{HINT_SEPARATOR}{hint}"),
                 None => refused,

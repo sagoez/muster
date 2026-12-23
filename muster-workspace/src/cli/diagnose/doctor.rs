@@ -23,7 +23,7 @@ use crate::{
         failure::error::CliError,
         hook::{hooked_shell::nearest_hooked_shell, shell_init::rc_line},
         rows::{report::Report, row::Row, row_kind::RowKind},
-        status::output::COLUMN_GAP,
+        status::COLUMN_GAP,
     },
     shell::HookShell,
 };

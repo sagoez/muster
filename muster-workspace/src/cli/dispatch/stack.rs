@@ -29,7 +29,7 @@ use crate::{
             set::{set, set_rows},
             set_args::SetArgs,
         },
-        status::output,
+        status::Title,
     },
     detect::Candidate,
 };
@@ -79,7 +79,7 @@ impl Dispatcher<'_> {
             Ok(prepared) => prepared,
             Err(error) => fail_command(json, &error),
         };
-        written(presenter.open(&output::action_title(Action::Remove, project.name())));
+        written(presenter.open(Title::of_action(Action::Remove, project.name())));
         let mut spinners = presenter.spinners();
         let result = self.invocation.connect().and_then(|client| {
             remove_processes(
@@ -149,7 +149,7 @@ impl Dispatcher<'_> {
             });
             return;
         }
-        written(presenter.open(&CommandName::Init.invocation()));
+        written(presenter.open(CommandName::Init.invocation()));
         match self.choose_and_add(presenter, &Offer {
             store: store.as_ref(),
             root,

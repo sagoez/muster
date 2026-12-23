@@ -19,7 +19,7 @@ use muster_protocol::{
     holder::read_log_stream,
     service::{ProcessStatus, ProjectStatus},
 };
-use muster_terminal::coloring::Coloring;
+use muster_terminal::{coloring::Coloring, log_renderer::dropped_lines};
 
 use crate::cli::{
     failure::error::CliError,
@@ -29,7 +29,6 @@ use crate::cli::{
     },
     present::presenter::Presenter,
     rows::report::print_note,
-    status::output,
 };
 
 /// Pause between reads of a followed log.
@@ -105,12 +104,13 @@ fn follow(
 }
 
 /// Warns on stderr that rendering dropped `count` lines of `name`'s log,
-/// when it dropped any; returns whether it warned.
+/// when it dropped any, such as `api: 2 line(s) of output could not be
+/// rendered and were dropped`; returns whether it warned.
 pub fn warn_unrendered(name: &ProcessName, count: usize) -> bool {
     if count == 0 {
         return false;
     }
-    print_note(&output::unrendered_lines(name, count));
+    print_note(&format!("{name}: {}", dropped_lines(count)));
     true
 }
 

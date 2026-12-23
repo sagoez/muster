@@ -27,7 +27,7 @@ use crate::{
         failure::error::CliError,
         project::registration::{registered_row, would_register_row},
         rows::{report::Report, row::Row, row_kind::RowKind},
-        status::output::project_title,
+        status::Title,
         transfer::{imported_run::ImportedRun, stack_path::StackPath, stack_read::StackRead},
     },
     exchange::{EntryError, ExchangeError, read_stack_file},
@@ -398,8 +398,8 @@ pub fn import_rows(view: &ImportView) -> Report {
         rows.push(Row::unlabeled(RowKind::Dim, DRY_RUN));
     }
     let title = match view.project() {
-        Some(project) => project_title(CommandName::Import.as_ref(), project.name()),
-        None => CommandName::Import.invocation(),
+        Some(project) => Title::of_command(CommandName::Import, project.name()),
+        None => Title::without_project(CommandName::Import),
     };
     Report::new(title, rows).with_failure(view.failed())
 }

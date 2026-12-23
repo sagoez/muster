@@ -18,7 +18,7 @@ use crate::cli::{
         wakes::WakesRun, worktrees::WorktreesRun, worktrees_mode::WorktreesMode,
     },
     hook::shell_report::shell_report,
-    status::ps_shape::PsShape,
+    status::PsShape,
     transfer::{export::export, import::import_mode},
 };
 

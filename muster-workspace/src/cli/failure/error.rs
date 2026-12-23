@@ -772,4 +772,27 @@ mod tests {
             CliError::Config(ConfigError::Storage(_))
         ));
     }
+
+    #[test]
+    fn a_refusal_names_what_to_try() {
+        let busy = CliError::from(ClientError::Refused {
+            kind: ServiceErrorKind::Busy,
+            message: "the service is shutting down".to_string(),
+        });
+        assert!(busy.to_string().contains("run the command again"));
+        assert_eq!(busy.kind(), FailureKind::Busy);
+    }
+
+    /// A name with an apostrophe still yields a hint that pastes into a
+    /// shell as that name.
+    #[test]
+    fn a_hint_quotes_a_name_for_the_shell() {
+        let error = CliError::from(ClientError::NotRunning(name("it's")));
+        let message = error.to_string();
+        let command = message.split('`').nth(1).expect("the hint names a command");
+
+        assert_eq!(shlex::split(command).unwrap(), vec![
+            "muster", "start", "it's"
+        ]);
+    }
 }

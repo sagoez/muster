@@ -17,7 +17,7 @@ use crate::cli::{
     project::registration::registered_row,
     rows::{report::Report, row::Row, row_kind::RowKind},
     stack::{add_args::AddArgs, command_words::command_string},
-    status::output::project_title,
+    status::Title,
 };
 
 /// Opens the line naming the added process.
@@ -110,7 +110,7 @@ pub fn add_rows(view: &AddView) -> Report {
     }
     rows.push(Row::unlabeled(RowKind::Dim, start_hint(process)));
     Report::new(
-        project_title(CommandName::Add.as_ref(), view.project().name()),
+        Title::of_command(CommandName::Add, view.project().name()),
         rows,
     )
 }

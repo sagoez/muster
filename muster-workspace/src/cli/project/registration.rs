@@ -5,7 +5,7 @@ use muster_client::ProjectIdentityView;
 
 use crate::cli::{
     rows::{row::Row, row_kind::RowKind},
-    status::output::COLUMN_GAP,
+    status::COLUMN_GAP,
 };
 
 /// Opens the line naming a newly registered project.

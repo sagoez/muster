@@ -4,6 +4,7 @@
 pub(crate) mod emit;
 mod interrupt_flags;
 mod interrupt_guard;
+pub(crate) mod json_text;
 pub(crate) mod next_step;
 pub(crate) mod presenter;
 mod presenter_theme;

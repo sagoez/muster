@@ -27,6 +27,17 @@ impl From<&ExitOutcome> for ExitView {
     }
 }
 
+impl From<&ExitView> for ExitOutcome {
+    fn from(view: &ExitView) -> Self {
+        match (view.status, &view.signal) {
+            (Some(0), _) => Self::Succeeded,
+            (Some(status), _) => Self::Failed(ExitCause::Status(status)),
+            (None, Some(signal)) => Self::Failed(ExitCause::Signal(signal.clone())),
+            (None, None) => Self::FAILED_UNKNOWN,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

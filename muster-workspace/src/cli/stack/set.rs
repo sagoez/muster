@@ -17,7 +17,7 @@ use crate::cli::{
     failure::error::CliError,
     rows::{report::Report, row::Row, row_kind::RowKind},
     stack::{command_words::command_string, process_flags::env_name, set_args::SetArgs},
-    status::output::project_title,
+    status::Title,
 };
 
 /// Opens the line naming the changed process.
@@ -275,7 +275,7 @@ fn change_words(change: &ProcessChange) -> Vec<String> {
 /// takes a change that needs a restart, or that nothing changed.
 pub fn set_rows(view: &SetView) -> Report {
     let name = view.process().name();
-    let title = project_title(CommandName::Set.as_ref(), view.project().name());
+    let title = Title::of_command(CommandName::Set, view.project().name());
     if !view.changed() {
         return Report::new(title, vec![Row::unlabeled(
             RowKind::Ok,

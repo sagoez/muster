@@ -12,8 +12,7 @@ use crate::cli::{
         cli_ports::CliPorts,
     },
     failure::error::CliError,
-    present::emit::emit_line,
-    status::output,
+    present::{emit::emit_line, json_text::JsonText},
 };
 
 /// The flag that asks a command for JSON output.
@@ -32,7 +31,7 @@ impl Args {
             Err(error) => {
                 let failure = CliError::from(&error);
                 if Self::json_requested() {
-                    emit_line(&output::failure_json(&failure));
+                    emit_line(JsonText::of_failure(&failure).as_ref());
                 } else {
                     // Best effort: the exit code still reports the failure.
                     let _ = error.print();

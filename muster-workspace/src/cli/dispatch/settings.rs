@@ -41,7 +41,7 @@ use crate::{
         },
         rows::{report::Report, row::Row, row_kind::RowKind},
         service::{service_command::ServiceCommand, service_stopped::ServiceStopped},
-        status::output,
+        status::{ServiceStop, Title},
     },
     shell::HookShell,
 };
@@ -92,9 +92,7 @@ impl Dispatcher<'_> {
                 MachineWide::Service.refuse_project(self.invocation, json);
                 match self.invocation.service().status() {
                     Ok(status) => {
-                        print_result(json, &status, |status| {
-                            Self::show(&output::service_rows(status))
-                        });
+                        print_result(json, &status, |status| Self::show(&Report::from(status)));
                     },
                     Err(error) => fail_command(json, &error.into()),
                 }
@@ -102,12 +100,14 @@ impl Dispatcher<'_> {
             ServiceCommand::Stop { json } => {
                 MachineWide::Service.refuse_project(self.invocation, json);
                 let presenter = Presenter::detect(json);
-                written(presenter.open(&output::service_title()));
+                written(presenter.open(Title::without_project(CommandName::Service)));
                 match self.invocation.service().stop() {
                     Ok(was_running) => {
                         let stopped = ServiceStopped::builder().stopped(was_running).build();
                         print_result(json, &stopped, |_| {
-                            written(presenter.finish(&output::service_stop_rows(was_running)));
+                            written(
+                                presenter.finish(&Report::from(ServiceStop::from(was_running))),
+                            );
                         });
                     },
                     Err(error) => fail_framed(presenter, json, &error.into()),

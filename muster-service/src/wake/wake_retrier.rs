@@ -74,12 +74,26 @@ impl WakeRetrier {
         }
     }
 
-    /// Adds `arrival` to `pending`, replacing one for the same agent.
+    /// Adds `arrival` to `pending`, replacing one for the same agent. An
+    /// arrival that names no pane keeps the one the replaced arrival named,
+    /// as a send that could not read the agent's pane says nothing against
+    /// the one already known.
     fn take(pending: &mut Vec<Pending>, arrival: MailArrival, window: Duration) {
+        let known = pending
+            .iter()
+            .find(|held| held.arrival.recipient() == arrival.recipient())
+            .and_then(|held| held.arrival.address().clone());
         pending.retain(|held| held.arrival.recipient() != arrival.recipient());
         if pending.len() >= PENDING_MAX {
             return;
         }
+        let arrival = match (arrival.address(), known) {
+            (None, Some(address)) => MailArrival::builder()
+                .recipient(arrival.recipient().clone())
+                .address(Some(address))
+                .build(),
+            _ => arrival,
+        };
         pending.push(Pending {
             arrival,
             until: Instant::now() + window,
@@ -139,6 +153,8 @@ mod tests {
             testing::{FakeMailbox, RecordingWaker},
         },
         port::Mailbox,
+        terminal_workspace::PaneAddress,
+        value::WorkspacePaneId,
     };
     use muster_os::test_wait::wait_until;
 
@@ -245,6 +261,27 @@ mod tests {
         let wakes = mailbox.recent_wakes(usize::MAX).unwrap();
         assert_eq!(wakes.len(), 1);
         assert_eq!(wakes[0].attempt(), WakeAttempt::Retry);
+    }
+
+    /// A retry for an agent whose pane is known is not stripped of it by a
+    /// later one that names none.
+    #[test]
+    fn a_later_arrival_without_a_pane_keeps_the_known_one() {
+        let address = PaneAddress::builder()
+            .pane(WorkspacePaneId::try_new("w3:p1").unwrap())
+            .server("/run/herdr.sock".into())
+            .build();
+        let with_pane = MailArrival::builder()
+            .recipient(AgentId::exactly(AGENT).unwrap())
+            .address(Some(address.clone()))
+            .build();
+        let mut pending = Vec::new();
+
+        WakeRetrier::take(&mut pending, with_pane, AMPLE);
+        WakeRetrier::take(&mut pending, arrival(), AMPLE);
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].arrival.address().as_ref(), Some(&address));
     }
 
     /// An agent that read its mail while busy is never woken for nothing.

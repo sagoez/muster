@@ -46,15 +46,18 @@ impl Ancestor {
 mod tests {
     use super::*;
 
+    /// Any pid a process may have; pid 1 is none.
+    const PID: u32 = 2;
+
     /// A process is a shell by its name, a login shell's leading mark
     /// aside; wrappers and other programs are not.
     #[test]
     fn shells_are_told_by_name() {
         for shell in ["bash", "zsh", "fish", "sh", "dash", "ksh", "-bash", "-zsh"] {
-            assert!(Ancestor::listed(&[(1, shell)])[0].is_shell(), "{shell}");
+            assert!(Ancestor::listed(&[(PID, shell)])[0].is_shell(), "{shell}");
         }
         for other in ["env", "timeout", "mise", "muster", "sudo", ""] {
-            assert!(!Ancestor::listed(&[(1, other)])[0].is_shell(), "{other}");
+            assert!(!Ancestor::listed(&[(PID, other)])[0].is_shell(), "{other}");
         }
     }
 }

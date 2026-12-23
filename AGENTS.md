@@ -60,18 +60,18 @@ muster-service   muster-holder   the two processes muster runs
      |                |
 muster-protocol                  what service, holders and clients exchange
      |
-muster-terminal  muster-store  muster-herdr  muster-application
+muster-terminal  muster-store  muster-herdr  muster-tracker  muster-application
      |
 muster-os                        unix helpers
 muster-domain                    pure model and ports
 ```
 
 The diagram shows layers, not every edge. Exactly (`cargo tree -p <crate> -e
-normal --depth 1`): os, terminal and application use domain; store and herdr
-use domain and os; protocol uses domain, os and terminal; holder and client
+normal --depth 1`): os, terminal and application use domain; store, herdr
+and tracker use domain and os; protocol uses domain, os and terminal; holder and client
 use domain, os, protocol and terminal; service uses those and application;
 mcp uses those, application and client; web uses domain, os, protocol and
-client; `muster-workspace` uses all twelve.
+client; `muster-workspace` uses all thirteen.
 
 | Crate | Holds | Why it is a crate |
 |---|---|---|
@@ -87,6 +87,7 @@ client; `muster-workspace` uses all twelve.
 | `muster-mcp` | the MCP server | tokio, rmcp and schemars stay inside it. |
 | `muster-web` | `muster view`: the floor model, the live hub and its pollers, its HTTP server, gate and token, routes, the embedded page | httparse and the embedded front end stay inside it. |
 | `muster-herdr` | `HerdrWorkspace`, `HerdrMailWaker` | An outside system's adapter that knows only domain ports; stands alone. |
+| `muster-tracker` | `Linear`, the `IssueTracker` over its GraphQL API; `ShellToken`, which runs a token command | The TLS stack stays inside it, and it knows only domain ports. |
 | `muster-workspace` | `main.rs`, the CLI, export/import, stack detection, the shell hook, the agent markers, notifier, the mail notice, metrics, listening ports, git worktrees | It ships. |
 
 **Crate or module?** Default to a module. A new crate needs one of: its
@@ -100,10 +101,11 @@ What each part does:
   (traits the core needs the outside world to fulfil, e.g. `ProcessRunner`,
   `StackStore`, `Notifier`). `LocalState` is the state a driver reads and
   writes, as one handle: projects, stacks, settings, coordination, the
-  agents' mail and the edit log (`ProjectStore`, `StackStore`,
-  `SettingsStore`, `CoordinationStore`, `Mailbox`, `Ledger`, `StackEditLog`).
-  `RunHistory`, `RaisedEdits` and
-  `PendingIdleStops` stay out of it: only the service writes them. Only
+  agents' mail, the ledger with the tracker it is sent to, and the edit log
+  (`ProjectStore`, `StackStore`, `SettingsStore`, `CoordinationStore`,
+  `Mailbox`, `Ledger`, `TrackerStore`, `StackEditLog`).
+  `RunHistory`, `RaisedEdits`,
+  `PendingIdleStops` and `DeliveryQueue` stay out of it: only the service writes them. Only
   `StackStore` registers a project (`add_process`, `import`, `register`); a
   coordination write never does. The domain has no I/O, no framework types
   and no `async`, and is fully unit-testable in isolation.
@@ -205,7 +207,11 @@ What each part does:
   left; through `Mailbox` and `MailWaker`, the `WakeRetrier` thread reads
   whether mail still waits, tries the wake of an agent that was mid-turn
   again and logs the retry that ends the wait (`wake_log`, newest 500), and
-  on start resumes the retries that log shows unfinished; through `ShellRegistry` it deletes the record and notes of each
+  on start resumes the retries that log shows unfinished; through
+  `DeliveryQueue`, `IssueTracker` and `TokenSource`, the `LedgerSender`
+  thread posts what waits in `ledger_deliveries` as comments on the issues
+  todos are linked to, looking for a comment whose answer was lost before it
+  posts it again, and pauses a project whose token is rejected twice; through `ShellRegistry` it deletes the record and notes of each
   shell that has ended. Shell occupancy lives in the loop (`Occupancy`, in
   `muster-domain/src/occupancy`); a `ShellSweeper` thread checks that
   reported shells are alive, deletes the files of the ended ones and posts
@@ -287,6 +293,7 @@ muster-os/src/         # clock, sanitize; process/ (child groups, spawns, signal
 muster-terminal/src/   # parser/ (the bounded vte parser), emulation/ (the VT emulator), snapshot/, keys/ (keyboard tracker), log/ and drawing/ (log line renderer)
 muster-store/src/      # SqliteStore; its row modules in state/, coordination/ and history/
   migrations/          # the numbered schema migrations
+muster-tracker/src/    # IssueTracker via Linear's GraphQL API (linear/), TokenSource via a shell command
 muster-herdr/src/      # TerminalWorkspace and MailWaker via the herdr CLI; the code that runs the herdr binary
 muster-protocol/src/
   wire/                # the DTOs domain values travel as: encoding/ (WireForm, the serde with-modules), coordination/ (the export file's entries), process/, project/, shell/
@@ -299,11 +306,11 @@ muster-holder/src/     # the launcher; serve/ (the holder loop), clients/, child
   pty/                 # ProcessRunner via portable-pty
 muster-service/src/    # the per-user service
   event_loop/          # the runtime loop, its events and deps
-  instance/, events/, notice/, wait/, wake/ (retries the wake of an agent mid-turn when mail arrived), readiness/, output/, recording/, shells/, sampling/
+  instance/, events/, notice/, wait/, wake/ (retries the wake of an agent mid-turn when mail arrived), tracking/ (sends ledgers to their trackers), readiness/, output/, recording/, shells/, sampling/
   supervisor/          # one supervisor per loaded project: adopt/, launch/, run/, stack/, wait/, log_read/, screen/, usage/, testing/
   holder_client/       # the service's side of its holders: connection/, launch/, pool/
 muster-client/src/     # what both drivers share: connect/ (ServiceAccess, the client), startup/, lifecycle/ (process use cases), wait/, logs/, project/ (resolving -p, and the command words a pasted command names a project and a process with), OpenedState (what opening the state read-only found), and each feature's views
-muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/ (who a connection writes as, and the agent it serves), result/, and one folder per tool family (process/, stack/, coordination/, mail/, ledger/, config/, open/)
+muster-mcp/src/        # driving: the MCP server over stdio: runtime/, caller/ (who a connection writes as, and the agent it serves), result/, and one folder per tool family (process/, stack/, coordination/, mail/, ledger/, tracking/, config/, open/)
 muster-web/
   src/                 # driving: `muster view`; ViewDeps, ViewServer, RunningView, ManifestReader and the browser launch at the top
     http/              # access/ (the gate, its token and one-time code), connection/ (the server, request heads), reply/ (whole and streamed answers, StreamOut, the SSE frames, statuses, and the test clients' reply_head)
@@ -318,7 +325,7 @@ muster-workspace/
     main.rs            # composition root: CliPorts, the MCP server, the view, service and holder entry points
     lib.rs             # the library the binary and integration tests link
     error.rs           # MusterError (transparent aggregate of every crate's errors)
-    cli/               # driving: dispatch/ parses the command line (parsing.rs), and its Dispatcher routes each command (route.rs), through its methods in one file per concern, to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; session_start/, the input it reads; inbox/, the mail hook's answer; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, Claude Code's memory files in memory/, the call judged against the database and the refusals at the top; quoted.rs, the quoting both share; hook_agent.rs, who a hook works for; hook_run.rs, the stdin, watchdog and output the guard and the inbox share; hook_event.rs, the events they answer; hook_session.rs, the session id every hook is handed), view/, ...)
+    cli/               # driving: dispatch/ parses the command line (parsing.rs), and its Dispatcher routes each command (route.rs), through its methods in one file per concern, to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, tracker/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; session_start/, the input it reads; inbox/, the mail hook's answer; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, Claude Code's memory files in memory/, the call judged against the database and the refusals at the top; quoted.rs, the quoting both share; hook_agent.rs, who a hook works for; hook_run.rs, the stdin, watchdog and output the guard and the inbox share; hook_event.rs, the events they answer; hook_session.rs, the session id every hook is handed), view/, ...)
     exchange/          # the `muster export` / `muster import` file
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
     agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail; MailImages via one copy per image sent
@@ -367,7 +374,7 @@ Chosen libraries (extend deliberately, same rules apply):
 | Desktop notifications | `notify-rust` |
 | Process usage | `sysinfo` |
 | Listening sockets of a process tree, and who holds a port | `listeners` |
-| Readiness and wait HTTP probes | `ureq` |
+| Readiness and wait HTTP probes; the tracker's API, over `rustls` in `muster-tracker` alone | `ureq` |
 | `muster view`'s request heads, on its own std `TcpListener` server (no async runtime, no HTTP framework) | `httparse` |
 | Opening the view in the default browser | std `Command` over a non-empty `$BROWSER` alone (its failure is reported), and only when it is unset or empty `xdg-open`, `wslview`, `sensible-browser` and `x-www-browser` (`open` on macOS) until one works, in a process group of its own, which no crate offers |
 | Decoding the view's log query values, exactly once | `percent-encoding` |
@@ -692,7 +699,8 @@ pub use state::*;
   other thread (socket acceptor, client readers, PTY reader, timers, the
   view's pollers and connections) only sends events to that loop over a
   `crossbeam-channel`, an ask with a reply channel of its own; none of them
-  touches the state. The one exception is the service's `WakeRetrier`, a
+  touches the state. The exceptions are the service's `LedgerSender`, which
+  works from the stored delivery queue alone, and its `WakeRetrier`, a
   thread with a pending list of its own, fed arrivals over a channel, that
   asks the mailbox and the waker directly and answers no event. The one
   thing the view's pollers read from the hub is its `watched` flag, an
@@ -961,6 +969,12 @@ is done once by hand, as above:
    against the published sha as the split crates' step 7, `muster-web`
    added to the paths. The workflow finds every library at `<v>` and
    publishes only `muster-workspace`.
+
+### First release of muster-tracker
+
+`muster-tracker` is a new crate name too. The first release that includes it
+follows the steps of muster-web's, with `muster-tracker` in its place: it
+needs only `muster-domain` and `muster-os` published at `<v>` before it.
 
 ## Review gate
 

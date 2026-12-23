@@ -119,6 +119,10 @@ Notes are for what should outlast the moment.
   on that todo's thread.
 - `ledger_read` shows what others recorded, narrowed by todo, agent or
   kind; read a todo's thread before taking its work up.
+- The user may have connected the project to an issue tracker
+  (`tracker_status` shows it). A todo linked with `todo_link` has its
+  intents, decisions and handovers posted on the issue, where the user's
+  whole team may read them: write them for that reader, and never a secret.
 
 ## Which tools are loaded
 
@@ -126,6 +130,6 @@ Notes are for what should outlast the moment.
 `process_logs` and `project_list` load at the start of a session. The rest
 (`todo_add`, `todo_claim`, `todo_update`, `lock_acquire`, `lock_release`,
 `process_restart`, `process_wait`, `message_agents`, `ledger_note`,
-`ledger_read`, `kv_read`, `kv_write`,
+`ledger_read`, `todo_link`, `tracker_status`, `kv_read`, `kv_write`,
 ...) load on demand
 through tool search.

@@ -1214,8 +1214,11 @@ starts while `mcp-stack-edits` is `allow`. With `peer` on, keep that
 command behind your agent's permission prompt and set `mcp-stack-edits` to
 `read-only`.
 
-`muster view` shows the newest 50 messages, on every floor; its chip counts
-"50+" when more are kept.
+`muster view` shows the newest 50 messages, on every floor, a broadcast as
+one message naming the agents it reached; its chip counts "50+" when more
+are kept. Beside them its reader shows the notes of the floor on show, drawn
+from their Markdown, and its ledger's newest 100 entries, by todo. The page
+fits a phone's width too.
 
 ### Setup and tools
 

@@ -1,12 +1,16 @@
 import { expect, test } from "@playwright/test";
 
-import { face, floor, letter, snapshot, startFake } from "./fake.mjs";
+import { face, floor, letter, recorded, snapshot, startFake } from "./fake.mjs";
 
 const MARKUP_LINE = "<img src=x onerror=window.__pwned=1>";
 const SIZES = [
   { width: 1280, height: 800 },
   { width: 1024, height: 640 },
+  { width: 820, height: 1100 },
+  { width: 390, height: 844 },
 ];
+/** A phone's screen. */
+const PHONE = { width: 390, height: 844 };
 const BANNERS = {
   loading: "Reading muster's state",
   absent: "The muster service is not running",
@@ -156,7 +160,7 @@ for (const size of SIZES) {
     await expect(page.locator("button.person").first()).toBeVisible();
 
     await page.locator("button#notes-chip").click();
-    await expect(page.locator("article.note").first()).toBeVisible();
+    await expect(page.locator("section#notes .row").first()).toBeVisible();
 
     const overflow = await page.evaluate(() => {
       const root = document.scrollingElement;
@@ -270,8 +274,9 @@ test("the mail panel shows what agents told each other, as text, and follows new
     messages: [letter(2, "carol", "the api is up"), letter(1, "bob", MARKUP_LINE)],
     more: false,
   });
-  await expect(panel.locator("article")).toHaveCount(2);
-  await expect(panel.locator("article").first()).toContainText("the api is up");
+  await expect(panel.locator(".row")).toHaveCount(2);
+  await expect(panel.locator(".row").first()).toContainText("the api is up");
+  await expect(panel.locator("article")).toContainText("the api is up");
   await expect(page.locator("button#mail-chip")).toContainText("2 messages");
 
   fake.send({ kind: "mail", seq: 3, messages: [letter(3, "dave", "and tested"), letter(2, "carol", "the api is up")], more: true });
@@ -279,11 +284,99 @@ test("the mail panel shows what agents told each other, as text, and follows new
 
   const fromCli = { ...letter(4, "erin", "from a terminal"), sender: "human", label: "human" };
   fake.send({ kind: "mail", seq: 4, messages: [fromCli], more: false });
-  await expect(panel.locator("article").first().locator(".meta b")).toHaveText("muster CLI");
+  await expect(panel.locator("article .meta b")).toHaveText("muster CLI");
 
   await page.locator("button#notes-chip").click();
   await expect(panel).toHaveCount(0);
   await expect(page.locator("section#notes")).toBeVisible();
+});
+
+test("a broadcast is one message that names everyone it reached", async ({ page }) => {
+  const sent = { ...letter(2, "bob", "main is broken"), to: ["bob", "carol"], broadcast: true };
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { mail: [sent, letter(1, "dave", "hello")] })];
+  await page.goto(fake.url);
+  await page.locator("button#mail-chip").click();
+  const panel = page.locator("section#mail");
+
+  await expect(panel.locator(".row").first()).toContainText("Claude to 2 agents");
+  await expect(panel.locator(".row").first().locator(".tag")).toHaveText("Broadcast");
+  await expect(panel.locator(".recipients li")).toHaveText(["bob", "carol"]);
+
+  await panel.locator(".row").nth(1).click();
+  await expect(panel.locator("article")).toContainText("to dave");
+  await expect(panel.locator(".recipients")).toHaveCount(0);
+});
+
+test("the ledger reads by thread, follows new entries and filters", async ({ page }) => {
+  const thread = { id: "t1", title: "Port the store", status: "in-progress" };
+  const entries = [
+    recorded(3, "waiting on CI"),
+    recorded(2, "keep SQLite", { thread, entry: "decision" }),
+    recorded(1, MARKUP_LINE, { thread, entry: "intent" }),
+  ];
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { ledgers: { demo: { entries, more: false } } })];
+  await page.goto(fake.url);
+  await expect(page.locator("button#ledger-chip")).toContainText("3 entries");
+  await page.locator("button#ledger-chip").click();
+  const panel = page.locator("section#ledger");
+  await expect(panel.locator(".row b")).toHaveText(["All work", "Outside any todo", "Port the store"]);
+  await expect(panel.locator(".recorded")).toHaveCount(3);
+
+  await panel.locator(".row").nth(2).click();
+  await expect(panel.locator("article h3")).toHaveText("Port the store");
+  await expect(panel.locator(".recorded .tag")).toHaveText(["Decision", "Intent"]);
+  await expect(panel.locator(".recorded").nth(1)).toContainText(MARKUP_LINE);
+  await expect(panel.locator("img")).toHaveCount(0);
+
+  const more = [recorded(4, "ported", { thread, entry: "handover" }), ...entries];
+  fake.send({ kind: "ledger", seq: 2, project: "demo", ledger: { entries: more, more: true } });
+  await expect(panel.locator("article h3")).toHaveText("Port the store");
+  await expect(panel.locator(".recorded .tag")).toHaveText(["Handover", "Decision", "Intent"]);
+  await expect(page.locator("button#ledger-chip")).toContainText("4+ entries");
+
+  await panel.locator("input").fill("waiting");
+  await expect(panel.locator(".row b")).toHaveText(["All work", "Outside any todo"]);
+  await panel.locator("input").fill("no such words");
+  await expect(panel.locator(".list")).toContainText("Nothing matches.");
+});
+
+test("a note is drawn from its Markdown and never as markup", async ({ page }) => {
+  const body = ["# Plan", "Do **this** with `just ci`:", "", "- one", "  - deeper", "", "```", "# kept", "```", "", MARKUP_LINE].join("\n");
+  const note = { key: "plan", body, author: "claude", label: "claude", at: 1 };
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { notes: { demo: [note] } })];
+  await page.goto(fake.url);
+  await page.locator("button#notes-chip").click();
+  const prose = page.locator("section#notes .prose");
+
+  await expect(prose.locator("h4")).toHaveText("Plan");
+  await expect(prose.locator("strong")).toHaveText("this");
+  await expect(prose.locator("p code")).toHaveText("just ci");
+  await expect(prose.locator("li")).toHaveText(["one", "deeper"]);
+  await expect(prose.locator("pre")).toHaveText("# kept");
+  await expect(prose).toContainText(MARKUP_LINE);
+  await expect(prose.locator("img")).toHaveCount(0);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+});
+
+test("a phone shows the list, then the entry picked, and back", async ({ page }) => {
+  const left = (key) => ({ key, body: `body of ${key}`, author: "claude", label: "claude", at: 1 });
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { notes: { demo: [left("plan"), left("trap")] } })];
+  await page.setViewportSize(PHONE);
+  await page.goto(fake.url);
+  await page.locator("button#notes-chip").click();
+  const panel = page.locator("section#notes");
+  await expect(panel.locator(".list")).toBeVisible();
+  await expect(panel.locator(".reading")).toBeHidden();
+
+  await panel.locator(".row", { hasText: "trap" }).first().click();
+  await expect(panel.locator(".list")).toBeHidden();
+  await expect(panel.locator("article h3")).toHaveText("trap");
+
+  await panel.locator("button.back").click();
+  await expect(panel.locator(".list")).toBeVisible();
+  await panel.locator("button.close").click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator("button#notes-chip")).toBeFocused();
 });
 
 test("a removed project's notes do not show on a new project of that name", async ({ page }) => {

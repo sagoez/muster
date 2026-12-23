@@ -31,6 +31,12 @@ WHERE l.project_id = :project AND l.id > :after \
   AND (:agent IS NULL OR l.agent = :agent) \
   AND (:kind IS NULL OR l.kind = :kind) \
 ORDER BY l.id LIMIT :limit";
+/// Selects the entry columns [`EntryRow::read`] reads, of the newest
+/// `:limit` entries of `:project`, newest first.
+const SELECT_LATEST: &str = "\
+SELECT l.id, l.agent, p.root AS project, l.todo_id, l.kind, l.detail, l.at \
+FROM ledger l JOIN projects p ON p.id = l.project_id \
+WHERE l.project_id = :project ORDER BY l.id DESC LIMIT :limit";
 /// Stores an entry, answering its id.
 const INSERT_ENTRY: &str = "\
 INSERT INTO ledger (project_id, agent, todo_id, kind, detail, at) \
@@ -145,6 +151,22 @@ impl Ledger for SqliteStore {
                 )
                 .map_err(db_error)?;
             EntryPosition::try_new(id).map_err(|error| refused(ENTRY_ID, &error))
+        })
+    }
+
+    fn latest_entries(
+        &self,
+        project: &ProjectRoot,
+        limit: usize,
+    ) -> Result<Vec<LedgerEntry>, ConfigError> {
+        self.read(|conn| {
+            let project = require_project(conn, project)?.0;
+            collect(
+                conn,
+                SELECT_LATEST,
+                named_params! { ":project": project, ":limit": count_param(limit) },
+                EntryRow::read,
+            )
         })
     }
 
@@ -278,6 +300,36 @@ mod tests {
             .iter()
             .map(|entry| entry.detail().to_string())
             .collect()
+    }
+
+    /// The latest entries come newest first, at most as many as asked for,
+    /// and only of the project named.
+    #[test]
+    fn the_latest_entries_are_the_newest_of_their_project() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch);
+        for text in ["one", "two", "three"] {
+            store
+                .record(&entry(&root, AGENT, None, LedgerKind::Status, text))
+                .unwrap();
+        }
+        let dir = scratch.path().join("blog");
+        fs::create_dir_all(&dir).unwrap();
+        let other = ProjectRoot::try_new(dir.canonicalize().unwrap()).unwrap();
+        store
+            .add_process(&other, &spec("api", "true"), &Author::human())
+            .unwrap();
+        store
+            .record(&entry(&other, AGENT, None, LedgerKind::Status, "elsewhere"))
+            .unwrap();
+
+        let latest = store.latest_entries(&root, 2).unwrap();
+
+        let read: Vec<String> = latest
+            .iter()
+            .map(|entry| entry.detail().to_string())
+            .collect();
+        assert_eq!(read, ["three", "two"]);
     }
 
     /// An entry reads back whole, in the order written, and a query keeps

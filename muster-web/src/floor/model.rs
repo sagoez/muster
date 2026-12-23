@@ -20,11 +20,13 @@ use super::{
     located_log::LocatedLog,
     message::{FloatKind, FloorMessage, Pin, Sequenced},
     reading::{
-        EventsReading, Health, LogReading, LogWatch, ProjectReading, ProjectsReading, StateTrouble,
-        StatusReading,
+        EventsReading, Health, LedgerReading, LogReading, LogWatch, ProjectReading,
+        ProjectsReading, StateTrouble, StatusReading,
     },
     tenant::Tenant,
-    view::{FloorView, MailView, NoteView, Unconfirmed, VIEW_MAIL_MAX},
+    view::{
+        FloorView, LedgerView, MailView, NoteView, Unconfirmed, VIEW_MAIL_MAX, VIEW_MAIL_READ_MAX,
+    },
 };
 
 /// How long a process speaks after its log last changed.
@@ -138,11 +140,17 @@ impl Floor {
             .iter()
             .map(|tenant| (tenant.project().name().to_string(), tenant.notes().clone()))
             .collect();
+        let ledgers = self
+            .tenants
+            .iter()
+            .map(|tenant| (tenant.project().name().to_string(), tenant.ledger().clone()))
+            .collect();
         let snapshot = FloorMessage::Snapshot {
             health: self.health(),
             here: self.here(),
             projects: self.views(),
             notes,
+            ledgers,
             mail: self.mail.clone(),
             more_mail: self.more_mail,
         };
@@ -152,8 +160,8 @@ impl Floor {
     /// Takes in what reading the projects found: a snapshot when the
     /// state's health changed, which also makes the next status reading a
     /// baseline; else the projects when one was added or removed, a stack or
-    /// an icon changed, or `here` moved, then the notes of each project new
-    /// or newly named: a new one's are none, so a page drops any it kept of
+    /// an icon changed, or `here` moved, then the notes and ledger of each
+    /// project new or newly named: a new one's are none, so a page drops any it kept of
     /// a project of that name before, and a renamed one's are those it
     /// held, which the page keeps by name and dropped with the old. A state
     /// that could not be read this time keeps the projects; any other
@@ -191,10 +199,7 @@ impl Floor {
             here: self.here(),
             projects: self.views(),
         };
-        let notes = named
-            .into_iter()
-            .map(|(project, notes)| FloorMessage::Notes { project, notes });
-        let messages: Vec<FloorMessage> = iter::once(projects).chain(notes).collect();
+        let messages: Vec<FloorMessage> = iter::once(projects).chain(named).collect();
         messages
             .into_iter()
             .map(|message| self.sequenced(message))
@@ -420,19 +425,35 @@ impl Floor {
         vec![self.sequenced(FloorMessage::Notes { project, notes })]
     }
 
+    /// Takes in what reading a project's ledger found: its ledger when it
+    /// changed, nothing for a project not on the floor.
+    pub(crate) fn read_ledger(&mut self, reading: &LedgerReading) -> Vec<Sequenced> {
+        let ledger = LedgerView::from(reading);
+        let Some(tenant) = self
+            .tenants
+            .iter_mut()
+            .find(|tenant| tenant.project().root() == reading.root())
+        else {
+            return Vec::new();
+        };
+        if !tenant.read_ledger(ledger.clone()) {
+            return Vec::new();
+        }
+        let project = tenant.project().name().clone();
+        vec![self.sequenced(FloorMessage::Ledger { project, ledger })]
+    }
+
     /// Takes in the newest messages agents sent each other, newest first,
-    /// read one past [`VIEW_MAIL_MAX`]: the newest of them, and whether
-    /// more are kept, when either changed, else nothing.
+    /// read one past [`VIEW_MAIL_READ_MAX`]: the newest letters they make
+    /// up, and whether more are kept, when either changed, else nothing.
     pub(crate) fn read_mail(&mut self, messages: &[Message]) -> Vec<Sequenced> {
         if self.cleared() {
             return Vec::new();
         }
-        let more = messages.len() > VIEW_MAIL_MAX;
-        let mail: Vec<MailView> = messages
-            .iter()
-            .take(VIEW_MAIL_MAX)
-            .map(MailView::from)
-            .collect();
+        let read = &messages[..messages.len().min(VIEW_MAIL_READ_MAX)];
+        let mut mail = MailView::letters(read);
+        let more = messages.len() > read.len() || mail.len() > VIEW_MAIL_MAX;
+        mail.truncate(VIEW_MAIL_MAX);
         if self.mail == mail && self.more_mail == more {
             return Vec::new();
         }
@@ -530,9 +551,9 @@ impl Floor {
 
     /// Replaces the projects with `projects`, keeping what the floor knew of
     /// each one still there; says whether the page draws them otherwise, and
-    /// names, with its notes, each project that was not there before or was
-    /// there under another name.
-    fn settle(&mut self, projects: &[ProjectReading]) -> (bool, Vec<(ProjectName, Vec<NoteView>)>) {
+    /// gives the notes and the ledger of each project that was not there
+    /// before or was there under another name.
+    fn settle(&mut self, projects: &[ProjectReading]) -> (bool, Vec<FloorMessage>) {
         let changed = self.tenants.len() != projects.len()
             || self
                 .tenants
@@ -553,7 +574,7 @@ impl Floor {
                     .is_none_or(|tenant| tenant.project().name() != reading.project().name());
                 let tenant = Tenant::of(reading, kept);
                 if newly_named {
-                    named.push((tenant.project().name().clone(), tenant.notes().clone()));
+                    named.extend(tenant.written());
                 }
                 tenant
             })
@@ -723,7 +744,8 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Audience, Author, EntryPosition, MessageBody, MessageKind, ScratchpadKey,
+            AgentId, Audience, Author, EntryPosition, LedgerDetail, LedgerEntry, LedgerKind,
+            MessageBody, MessageKind, ScratchpadKey, Todo, TodoId, TodoStatus, TodoTitle,
         },
         process::{ProcessIcon, ProcessState, Readiness},
         project::Project,
@@ -928,7 +950,7 @@ mod tests {
         let next = poll(&mut floor, running());
 
         assert_eq!(kinds(&early), ["snapshot"]);
-        assert_eq!(kinds(&projects), ["projects", "notes"]);
+        assert_eq!(kinds(&projects), ["projects", "notes", "ledger"]);
         assert_eq!(
             json_of(&projects[0])["projects"][0]["processes"][0]["room"],
             "running",
@@ -1284,7 +1306,7 @@ mod tests {
             ProjectReading::unread(&project(BLOG)),
         ]));
 
-        assert_eq!(kinds(&sent), ["projects", "notes"]);
+        assert_eq!(kinds(&sent), ["projects", "notes", "ledger"]);
         let projects = json_of(&sent[0])["projects"].clone();
         assert_eq!(projects[0]["unreadable"], false);
         assert_eq!(projects[0]["processes"][0]["room"], "running");
@@ -1335,7 +1357,8 @@ mod tests {
         assert_eq!(kinds(&sent), ["mail"]);
         let mail = json_of(&sent[0]);
         assert_eq!(mail["messages"][0]["body"], "the api is up");
-        assert_eq!(mail["messages"][0]["to"], "bob");
+        assert_eq!(mail["messages"][0]["to"], json!(["bob"]));
+        assert_eq!(mail["messages"][0]["broadcast"], false);
         assert_eq!(mail["messages"][0]["label"], "claude@alice");
         assert_eq!(mail["more"], false);
         assert!(floor.read_mail(slice::from_ref(&message)).is_empty());
@@ -1406,7 +1429,7 @@ mod tests {
             project_reading(BLOG, &["api"]),
         ]));
 
-        assert_eq!(kinds(&sent), ["projects", "notes"]);
+        assert_eq!(kinds(&sent), ["projects", "notes", "ledger"]);
         let notes = json_of(&sent[1]);
         assert_eq!(notes["project"], BLOG);
         assert_eq!(notes["notes"], json!([]));
@@ -1442,7 +1465,7 @@ mod tests {
         let again = floor.read_projects(read(vec![renamed]));
         let unchanged = floor.read_notes(&root(SHOP), slice::from_ref(&note));
 
-        assert_eq!(kinds(&sent), ["projects", "notes"]);
+        assert_eq!(kinds(&sent), ["projects", "notes", "ledger"]);
         let notes = json_of(&sent[1]);
         assert_eq!(notes["project"], "store");
         assert_eq!(notes["notes"][0]["key"], "plan");
@@ -2072,6 +2095,69 @@ mod tests {
         assert_eq!(snapshot["notes"]["blog"], json!([]));
     }
 
+    /// A ledger change sends only its project's ledger, once, each entry's
+    /// thread named by its todo, or by nothing once that is deleted; and a
+    /// page connecting later gets it in its snapshot.
+    #[test]
+    fn a_ledger_sends_only_the_changed_project() {
+        let mut floor = floor();
+        floor.read_projects(read(vec![
+            project_reading(SHOP, &["web"]),
+            project_reading(BLOG, &["api"]),
+        ]));
+        let todo = Todo::builder()
+            .id(TodoId::generate().unwrap())
+            .title(TodoTitle::try_new("port the store").unwrap())
+            .status(TodoStatus::InProgress)
+            .deps(Vec::new())
+            .claim(None)
+            .author(Author::human())
+            .updated_at(EpochSeconds::new(90))
+            .build();
+        let gone = TodoId::generate().unwrap();
+        let reading = LedgerReading::builder()
+            .root(root(SHOP))
+            .entries(vec![
+                recorded(3, None),
+                recorded(2, Some(gone)),
+                recorded(1, Some(todo.id().clone())),
+            ])
+            .todos(vec![todo])
+            .build();
+
+        let sent = floor.read_ledger(&reading);
+        let same = floor.read_ledger(&reading);
+        let snapshot = json_of(&floor.snapshot());
+
+        assert_eq!(kinds(&sent), ["ledger"]);
+        let message = json_of(&sent[0]);
+        assert_eq!(message["project"], SHOP);
+        let entries = &message["ledger"]["entries"];
+        assert_eq!(entries[0]["thread"], Value::Null);
+        assert_eq!(entries[0]["entry"], "decision");
+        assert_eq!(entries[0]["author"], "claude");
+        assert_eq!(entries[1]["thread"]["title"], Value::Null);
+        assert_eq!(entries[2]["thread"]["title"], "port the store");
+        assert_eq!(entries[2]["thread"]["status"], "in-progress");
+        assert_eq!(message["ledger"]["more"], false);
+        assert!(same.is_empty(), "{same:?}");
+        assert_eq!(snapshot["ledgers"][SHOP], message["ledger"]);
+        assert_eq!(snapshot["ledgers"][BLOG]["entries"], json!([]));
+    }
+
+    /// The ledger entry at `position` of shop's thread `todo`.
+    fn recorded(position: i64, todo: Option<TodoId>) -> LedgerEntry {
+        LedgerEntry::builder()
+            .position(EntryPosition::try_new(position).unwrap())
+            .at(EpochSeconds::new(100))
+            .agent(AgentId::parse("claude-builder").unwrap())
+            .project(root(SHOP))
+            .todo(todo)
+            .kind(LedgerKind::Decision)
+            .detail(LedgerDetail::try_new("keep SQLite").unwrap())
+            .build()
+    }
+
     /// A removed project leaves the floor, and its logs can no longer be
     /// found; a log is found only for a process on the floor, named as its
     /// stack names it.
@@ -2123,7 +2209,7 @@ mod tests {
             ProcessIcon::Rust,
         )]));
 
-        assert_eq!(kinds(&first), ["projects", "notes"]);
+        assert_eq!(kinds(&first), ["projects", "notes", "ledger"]);
         assert_eq!(json_of(&first[0])["here"], "shop");
         assert!(same.is_empty(), "{same:?}");
         assert_eq!(kinds(&icon), ["projects"]);
@@ -2177,7 +2263,7 @@ mod tests {
 
         let seqs: Vec<u64> = sent.iter().map(Sequenced::seq).collect();
         assert_eq!(kinds(&sent), [
-            "projects", "notes", "snapshot", "snapshot", "process", "pin"
+            "projects", "notes", "ledger", "snapshot", "snapshot", "process", "pin"
         ]);
         assert_eq!(seqs, [1, 2, 3, 4, 5, 6]);
     }

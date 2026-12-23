@@ -156,6 +156,7 @@ impl Hub {
                 pins
             },
             HubEvent::Notes { root, notes } => self.floor.read_notes(&root, &notes),
+            HubEvent::Ledger(reading) => self.floor.read_ledger(&reading),
             HubEvent::Mail(messages) => self.floor.read_mail(&messages),
             HubEvent::Logs { now, readings } => self.floor.read_logs(now, &readings),
             HubEvent::Subscribe(reply) => {

@@ -2,6 +2,7 @@
 // next. It sits beside the face it belongs to.
 import { useEffect, useLayoutEffect, useRef, useState } from "./vendor/preact/hooks.mjs";
 import { Face } from "./floor.js";
+import { focusLost } from "./focus.js";
 import { ago, counted, lasting, memory } from "./format.js";
 import { Icon, MARK_WORDS, ROOM, html, line } from "./marks.js";
 import { now } from "./stream.js";
@@ -95,12 +96,6 @@ function useLogTail(project, name) {
     };
   }, [project, name]);
   return lines;
-}
-
-/** Whether focus has nowhere to be: on the page itself, or inside `card` as it goes. */
-function focusLost(card) {
-  const active = document.activeElement;
-  return !active || active === document.body || Boolean(card?.contains(active));
 }
 
 /** Places `card` beside the face of `name`, inside the window, by the width it is drawn at. */

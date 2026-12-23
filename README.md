@@ -160,7 +160,7 @@ One entry serves every project. Over MCP an agent can:
 - message another agent on the machine, in any project, with
   `message_send`. The plugin's hooks show an agent its mail on its next
   tool call, prompt or stop, and `muster view` shows what agents are
-  telling each other;
+  telling each other, beside their notes and ledger;
 - open a process in a new herdr pane beside its own, without taking focus.
 
 Crashes and readiness timeouts ride along on every result as `alerts`, so an

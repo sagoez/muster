@@ -10,9 +10,10 @@ use muster_domain::{
 };
 use muster_os::clock::epoch_now;
 use serde_json::json;
+use typed_builder::TypedBuilder;
 
 use crate::cli::{
-    coordination::{page_cursor::parse_cursor, todo_command::TodoCommand},
+    coordination::{page_cursor::PageCursor, todo_command::TodoCommand},
     failure::error::CliError,
     rows::{answer::Answer, report::attribution, row::Row, row_kind::RowKind},
 };
@@ -34,216 +35,211 @@ const ID: &str = "id";
 /// The JSON key of whether a delete found something.
 const DELETED: &str = "deleted";
 
-/// Runs a `muster todo` action against `store` for `project`, returning what
-/// to print. Absent a subcommand, lists one page of `limit` todos after the
-/// todo `cursor` names.
-///
-/// # Errors
-/// Returns [`CliError`] when a title, id or cursor is invalid, a status
-/// targets an unknown todo or one an agent holds, or the store cannot be read
-/// or written.
-pub fn todo(
-    command: Option<TodoCommand>,
-    limit: PageSize,
-    cursor: Option<&str>,
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    author: &Author,
-) -> Result<Answer, CliError> {
-    match command {
-        None => list(store, project, limit, cursor, epoch_now()),
-        Some(TodoCommand::Add { title, deps }) => add(store, project, author, &title, &deps),
-        Some(TodoCommand::Status { id, status, force }) => {
-            set_status(store, project, author, &id, status, force)
-        },
-        Some(TodoCommand::Rm { id }) => remove(store, project, &id),
+/// The todos of a project, as `muster todo` reads and changes them.
+#[derive(Clone, Copy, TypedBuilder)]
+pub struct Todos<'a> {
+    /// Where they are kept.
+    store: &'a dyn CoordinationStore,
+    /// The project.
+    project: &'a ProjectRoot,
+    /// Who a change is credited to.
+    author: &'a Author,
+}
+
+impl Todos<'_> {
+    /// Runs a `muster todo` action, returning what to print. Absent a
+    /// subcommand, lists one page of `limit` todos after the todo `cursor`
+    /// names.
+    ///
+    /// # Errors
+    /// Returns [`CliError`] when a title, id or cursor is invalid, a status
+    /// targets an unknown todo or one an agent holds, or the store cannot be read
+    /// or written.
+    pub fn run(
+        &self,
+        command: Option<TodoCommand>,
+        limit: PageSize,
+        cursor: Option<&str>,
+    ) -> Result<Answer, CliError> {
+        match command {
+            None => self.list(limit, cursor, epoch_now()),
+            Some(TodoCommand::Add { title, deps }) => self.add(&title, &deps),
+            Some(TodoCommand::Status { id, status, force }) => self.set_status(&id, status, force),
+            Some(TodoCommand::Rm { id }) => self.remove(&id),
+        }
     }
-}
 
-/// Parses a user-supplied id into a validated [`TodoId`].
-///
-/// # Errors
-/// Returns [`CliError::InvalidTodoId`] when the id is blank or whitespace-only,
-/// or [`CliError::TooLong`] past [`TODO_ID_MAX_CHARS`].
-fn parse_id(id: &str) -> Result<TodoId, CliError> {
-    TodoId::try_new(id).map_err(|error| match error {
-        TodoIdError::LenCharMaxViolated => CliError::TooLong {
-            what: TODO_ID,
-            max: TODO_ID_MAX_CHARS,
-            found: id.chars().count(),
-        },
-        TodoIdError::NotEmptyViolated => CliError::InvalidTodoId(id.to_string()),
-    })
-}
-
-/// Lists one page of `limit` todos for `project`, after the position
-/// `cursor` names, as aligned `id  status  title`, one per line, with who
-/// holds it and for how long at `now` (Unix seconds), and how to read on
-/// when more follow.
-///
-/// # Errors
-/// Returns [`CliError::InvalidCursor`] for a cursor no page printed, or a
-/// store read failure.
-fn list(
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    limit: PageSize,
-    cursor: Option<&str>,
-    now: EpochSeconds,
-) -> Result<Answer, CliError> {
-    let after = cursor.map(parse_cursor).transpose()?;
-    let todos = store.positioned_todos(project)?;
-    let listed = &todos[TodoPage::resume(&todos, after)..];
-    let page = TodoPage::of(
-        listed
-            .iter()
-            .map(|(position, todo)| (*position, TodoView::at(todo, now))),
-        limit,
-    );
-    let mut rows: Vec<Row> = listed
-        .iter()
-        .take(page.todos().len())
-        .map(|(_, todo)| {
-            Row::stated(
-                RowKind::Plain,
-                todo.id().as_ref(),
-                todo.effective_status(now).to_string(),
-                format!(
-                    "{title}{claim}{attribution}",
-                    title = todo.title().as_ref(),
-                    claim = claim_note(todo, now),
-                    attribution = attribution(todo.author()),
-                ),
-            )
+    /// Parses a user-supplied id into a validated [`TodoId`].
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidTodoId`] when the id is blank or whitespace-only,
+    /// or [`CliError::TooLong`] past [`TODO_ID_MAX_CHARS`].
+    fn id(id: &str) -> Result<TodoId, CliError> {
+        TodoId::try_new(id).map_err(|error| match error {
+            TodoIdError::LenCharMaxViolated => CliError::TooLong {
+                what: TODO_ID,
+                max: TODO_ID_MAX_CHARS,
+                found: id.chars().count(),
+            },
+            TodoIdError::NotEmptyViolated => CliError::InvalidTodoId(id.to_string()),
         })
-        .collect();
-    if todos.is_empty() {
-        rows.push(Row::unlabeled(RowKind::Hint, EMPTY_NOTE));
     }
-    if let Some(next) = page.cursor() {
-        rows.push(Row::unlabeled(RowKind::Hint, format!("{MORE_NOTE}{next}`")));
+
+    /// Lists one page of `limit` todos, after the position
+    /// `cursor` names, as aligned `id  status  title`, one per line, with who
+    /// holds it and for how long at `now` (Unix seconds), and how to read on
+    /// when more follow.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidCursor`] for a cursor no page printed, or a
+    /// store read failure.
+    fn list(
+        &self,
+        limit: PageSize,
+        cursor: Option<&str>,
+        now: EpochSeconds,
+    ) -> Result<Answer, CliError> {
+        let after = cursor.map(|raw| PageCursor(raw).position()).transpose()?;
+        let todos = self.store.positioned_todos(self.project)?;
+        let listed = &todos[TodoPage::resume(&todos, after)..];
+        let page = TodoPage::of(
+            listed
+                .iter()
+                .map(|(position, todo)| (*position, TodoView::at(todo, now))),
+            limit,
+        );
+        let mut rows: Vec<Row> = listed
+            .iter()
+            .take(page.todos().len())
+            .map(|(_, todo)| {
+                Row::stated(
+                    RowKind::Plain,
+                    todo.id().as_ref(),
+                    todo.effective_status(now).to_string(),
+                    format!(
+                        "{title}{claim}{attribution}",
+                        title = todo.title().as_ref(),
+                        claim = Self::claim_note(todo, now),
+                        attribution = attribution(todo.author()),
+                    ),
+                )
+            })
+            .collect();
+        if todos.is_empty() {
+            rows.push(Row::unlabeled(RowKind::Hint, EMPTY_NOTE));
+        }
+        if let Some(next) = page.cursor() {
+            rows.push(Row::unlabeled(RowKind::Hint, format!("{MORE_NOTE}{next}`")));
+        }
+        Answer::of(rows, &page)
     }
-    Answer::of(rows, &page)
-}
 
-/// Who holds `todo` at `now`, as a suffix for its listed line: the holder and
-/// what its lease has left, or whose lease ran out.
-fn claim_note(todo: &Todo, now: EpochSeconds) -> String {
-    match todo.claim_state(now) {
-        ClaimState::Unclaimed => String::new(),
-        ClaimState::Held { owner, expires_in } => format!(
-            "{FIELD_GAP}[claimed by {owner}, {} left]",
-            humantime::format_duration(expires_in)
-        ),
-        ClaimState::Stale { owner } => format!("{FIELD_GAP}[{owner}'s claim lapsed]"),
+    /// Who holds `todo` at `now`, as a suffix for its listed line: the holder and
+    /// what its lease has left, or whose lease ran out.
+    fn claim_note(todo: &Todo, now: EpochSeconds) -> String {
+        match todo.claim_state(now) {
+            ClaimState::Unclaimed => String::new(),
+            ClaimState::Held { owner, expires_in } => format!(
+                "{FIELD_GAP}[claimed by {owner}, {} left]",
+                humantime::format_duration(expires_in)
+            ),
+            ClaimState::Stale { owner } => format!("{FIELD_GAP}[{owner}'s claim lapsed]"),
+        }
     }
-}
 
-/// Adds a new pending todo with `title` and `deps`, printing its generated id.
-///
-/// # Errors
-/// Returns [`CliError::InvalidTodoTitle`] for a blank title,
-/// [`CliError::TooLong`] for one past [`TODO_TITLE_MAX_CHARS`],
-/// [`CliError::InvalidTodoId`] for a blank dependency id,
-/// [`CliError::TooMany`] for more than [`TODO_DEPS_MAX`] dependencies, or a
-/// store failure.
-fn add(
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    author: &Author,
-    title: &str,
-    deps: &[String],
-) -> Result<Answer, CliError> {
-    let title = NewTodoTitle::try_new(title).map_err(|error| match error {
-        NewTodoTitleError::TooLong => CliError::TooLong {
-            what: TODO_TITLE,
-            max: TODO_TITLE_MAX_CHARS,
-            found: title.chars().count(),
-        },
-        NewTodoTitleError::Blank => CliError::InvalidTodoTitle(title.to_string()),
-    })?;
-    let ids = deps
-        .iter()
-        .map(|dep| parse_id(dep))
-        .collect::<Result<Vec<_>, _>>()?;
-    let deps = TodoDeps::try_new(ids).map_err(|_| CliError::TooMany {
-        what: TODO_DEPS,
-        max: TODO_DEPS_MAX,
-        found: deps.len(),
-    })?;
-    let created = store.add_todo(project, author, &title, &deps)?;
-    Answer::of(
-        vec![Row::unlabeled(
-            RowKind::Ok,
-            created.id().as_ref().to_string(),
-        )],
-        &TodoView::at(&created, epoch_now()),
-    )
-}
-
-/// Sets the status of the todo identified by `id`; `force` overrides an
-/// agent's live claim.
-///
-/// # Errors
-/// Returns [`CliError::InvalidTodoId`] for a blank id, [`CliError::UnknownTodo`]
-/// when no todo has that id, [`CliError::HeldByOther`] when an agent holds it
-/// and `force` is off, or a store failure.
-fn set_status(
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    author: &Author,
-    id: &str,
-    status: TodoStatus,
-    force: bool,
-) -> Result<Answer, CliError> {
-    let parsed = parse_id(id)?;
-    let change = TodoChange::builder()
-        .title(None)
-        .status(Some(status))
-        .force(force)
-        .build();
-    match store
-        .update_todo(project, author, &parsed, &change)?
-        .outcome()
-        .clone()
-    {
-        TodoUpdate::Updated(updated) => Answer::of(
-            vec![Row::unlabeled(RowKind::Ok, format!("{parsed} is {status}"))],
-            &TodoView::at(&updated, epoch_now()),
-        ),
-        TodoUpdate::HeldBy { owner, expires_in } => Err(CliError::HeldByOther {
-            what: format!("todo '{parsed}'"),
-            owner,
-            expires_in,
-        }),
-        TodoUpdate::Missing => Err(CliError::UnknownTodo(id.to_string())),
+    /// Adds a new pending todo with `title` and `deps`, printing its generated id.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidTodoTitle`] for a blank title,
+    /// [`CliError::TooLong`] for one past [`TODO_TITLE_MAX_CHARS`],
+    /// [`CliError::InvalidTodoId`] for a blank dependency id,
+    /// [`CliError::TooMany`] for more than [`TODO_DEPS_MAX`] dependencies, or a
+    /// store failure.
+    fn add(&self, title: &str, deps: &[String]) -> Result<Answer, CliError> {
+        let title = NewTodoTitle::try_new(title).map_err(|error| match error {
+            NewTodoTitleError::TooLong => CliError::TooLong {
+                what: TODO_TITLE,
+                max: TODO_TITLE_MAX_CHARS,
+                found: title.chars().count(),
+            },
+            NewTodoTitleError::Blank => CliError::InvalidTodoTitle(title.to_string()),
+        })?;
+        let ids = deps
+            .iter()
+            .map(|dep| Self::id(dep))
+            .collect::<Result<Vec<_>, _>>()?;
+        let deps = TodoDeps::try_new(ids).map_err(|_| CliError::TooMany {
+            what: TODO_DEPS,
+            max: TODO_DEPS_MAX,
+            found: deps.len(),
+        })?;
+        let created = self
+            .store
+            .add_todo(self.project, self.author, &title, &deps)?;
+        Answer::of(
+            vec![Row::unlabeled(
+                RowKind::Ok,
+                created.id().as_ref().to_string(),
+            )],
+            &TodoView::at(&created, epoch_now()),
+        )
     }
-}
 
-/// Deletes the todo identified by `id`. Deleting an absent todo is not an error.
-///
-/// # Errors
-/// Returns [`CliError::InvalidTodoId`] for a blank id, or a store failure.
-fn remove(
-    store: &dyn CoordinationStore,
-    project: &ProjectRoot,
-    id: &str,
-) -> Result<Answer, CliError> {
-    let parsed = parse_id(id)?;
-    let deleted = *store
-        .delete_todo(project, &Author::human(), &parsed)?
-        .outcome();
-    let row = if deleted {
-        Row::unlabeled(RowKind::Ok, format!("removed '{parsed}'"))
-    } else {
-        Row::unlabeled(RowKind::Hint, format!("no todo '{parsed}' to remove"))
-    };
-    Answer::of(vec![row], &json!({ ID: parsed.as_ref(), DELETED: deleted }))
+    /// Sets the status of the todo identified by `id`; `force` overrides an
+    /// agent's live claim.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidTodoId`] for a blank id, [`CliError::UnknownTodo`]
+    /// when no todo has that id, [`CliError::HeldByOther`] when an agent holds it
+    /// and `force` is off, or a store failure.
+    fn set_status(&self, id: &str, status: TodoStatus, force: bool) -> Result<Answer, CliError> {
+        let parsed = Self::id(id)?;
+        let change = TodoChange::builder()
+            .title(None)
+            .status(Some(status))
+            .force(force)
+            .build();
+        match self
+            .store
+            .update_todo(self.project, self.author, &parsed, &change)?
+            .outcome()
+            .clone()
+        {
+            TodoUpdate::Updated(updated) => Answer::of(
+                vec![Row::unlabeled(RowKind::Ok, format!("{parsed} is {status}"))],
+                &TodoView::at(&updated, epoch_now()),
+            ),
+            TodoUpdate::HeldBy { owner, expires_in } => Err(CliError::HeldByOther {
+                what: format!("todo '{parsed}'"),
+                owner,
+                expires_in,
+            }),
+            TodoUpdate::Missing => Err(CliError::UnknownTodo(id.to_string())),
+        }
+    }
+
+    /// Deletes the todo identified by `id`. Deleting an absent todo is not an error.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidTodoId`] for a blank id, or a store failure.
+    fn remove(&self, id: &str) -> Result<Answer, CliError> {
+        let parsed = Self::id(id)?;
+        let deleted = *self
+            .store
+            .delete_todo(self.project, &Author::human(), &parsed)?
+            .outcome();
+        let row = if deleted {
+            Row::unlabeled(RowKind::Ok, format!("removed '{parsed}'"))
+        } else {
+            Row::unlabeled(RowKind::Hint, format!("no todo '{parsed}' to remove"))
+        };
+        Answer::of(vec![row], &json!({ ID: parsed.as_ref(), DELETED: deleted }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, time::Duration};
+    use std::{fs, sync::LazyLock, time::Duration};
 
     use muster_domain::{
         coordination::{Claim, TodoLease},
@@ -256,6 +252,16 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// The todos of a project, `project`, changed by the human.
+    fn todos<'a>(store: &'a dyn CoordinationStore, project: &'a ProjectRoot) -> Todos<'a> {
+        static HUMAN: LazyLock<Author> = LazyLock::new(Author::human);
+        Todos::builder()
+            .store(store)
+            .project(project)
+            .author(&HUMAN)
+            .build()
+    }
 
     /// A store with one registered project, and the scratch folder holding
     /// both.
@@ -272,9 +278,7 @@ mod tests {
 
     /// The added id is the row detail, so a script can capture it directly.
     fn added_id(store: &SqliteStore, root: &ProjectRoot, title: &str) -> String {
-        add(store, root, &Author::human(), title, &[])
-            .unwrap()
-            .rows()[0]
+        todos(store, root).add(title, &[]).unwrap().rows()[0]
             .detail()
             .clone()
     }
@@ -285,7 +289,7 @@ mod tests {
             .claim_todo(
                 root,
                 &Author::agent(agent),
-                Some(&parse_id(id).unwrap()),
+                Some(&Todos::id(id).unwrap()),
                 TodoLease::DEFAULT,
             )
             .unwrap();
@@ -306,7 +310,9 @@ mod tests {
         let (store, root, _scratch) = fixture();
         let id = added_id(&store, &root, "wire the store");
 
-        let listed = list(&store, &root, PageSize::default(), None, now()).unwrap();
+        let listed = todos(&store, &root)
+            .list(PageSize::default(), None, now())
+            .unwrap();
         assert_eq!(listed.rows().len(), 1);
         assert_eq!(listed.shown(), format!("{id}  pending  wire the store"));
         assert_eq!(listed.json()["todos"][0]["id"], id.as_str());
@@ -322,14 +328,13 @@ mod tests {
         let todo = claim(&store, &root, "claude", &id);
         let until = *todo.claim().as_ref().unwrap().claimed_until();
 
-        let held = list(
-            &store,
-            &root,
-            PageSize::default(),
-            None,
-            EpochSeconds::new(until.into_inner() - 90),
-        )
-        .unwrap();
+        let held = todos(&store, &root)
+            .list(
+                PageSize::default(),
+                None,
+                EpochSeconds::new(until.into_inner() - 90),
+            )
+            .unwrap();
         assert_eq!(
             held.shown(),
             format!(
@@ -337,14 +342,13 @@ mod tests {
                 humantime::format_duration(Duration::from_secs(90))
             )
         );
-        let lapsed = list(
-            &store,
-            &root,
-            PageSize::default(),
-            None,
-            until.after(Duration::from_secs(1)),
-        )
-        .unwrap();
+        let lapsed = todos(&store, &root)
+            .list(
+                PageSize::default(),
+                None,
+                until.after(Duration::from_secs(1)),
+            )
+            .unwrap();
         assert_eq!(
             lapsed.shown(),
             format!("{id}  pending  task  [claude's claim lapsed]  (by claude)")
@@ -357,19 +361,14 @@ mod tests {
         let (store, root, _scratch) = fixture();
         let id = added_id(&store, &root, "task");
 
-        let ok = set_status(
-            &store,
-            &root,
-            &Author::human(),
-            &id,
-            TodoStatus::Done,
-            false,
-        )
-        .unwrap();
+        let ok = todos(&store, &root)
+            .set_status(&id, TodoStatus::Done, false)
+            .unwrap();
         assert_eq!(ok.rows()[0].kind(), RowKind::Ok);
         assert_eq!(ok.json()["status"], "done");
         assert!(
-            list(&store, &root, PageSize::default(), None, now())
+            todos(&store, &root)
+                .list(PageSize::default(), None, now())
                 .unwrap()
                 .shown()
                 .contains("done")
@@ -377,14 +376,7 @@ mod tests {
 
         let unknown = TodoId::generate().unwrap();
         assert!(matches!(
-            set_status(
-                &store,
-                &root,
-                &Author::human(),
-                unknown.as_ref(),
-                TodoStatus::Done,
-                false
-            ),
+            todos(&store, &root).set_status(unknown.as_ref(), TodoStatus::Done, false),
             Err(CliError::UnknownTodo(_))
         ));
     }
@@ -397,23 +389,19 @@ mod tests {
         let id = added_id(&store, &root, "task");
         claim(&store, &root, "claude", &id);
 
-        let refused = set_status(
-            &store,
-            &root,
-            &Author::human(),
-            &id,
-            TodoStatus::Done,
-            false,
-        );
+        let refused = todos(&store, &root).set_status(&id, TodoStatus::Done, false);
         assert!(matches!(
             refused,
             Err(CliError::HeldByOther { ref owner, .. }) if owner == &Author::agent("claude")
         ));
         assert!(refused.unwrap_err().to_string().contains("--force"));
 
-        set_status(&store, &root, &Author::human(), &id, TodoStatus::Done, true).unwrap();
+        todos(&store, &root)
+            .set_status(&id, TodoStatus::Done, true)
+            .unwrap();
         assert!(
-            list(&store, &root, PageSize::default(), None, now())
+            todos(&store, &root)
+                .list(PageSize::default(), None, now())
                 .unwrap()
                 .shown()
                 .contains("done")
@@ -426,17 +414,13 @@ mod tests {
         let (store, root, _scratch) = fixture();
         let started = added_id(&store, &root, "started");
         let waiting = added_id(&store, &root, "waiting");
-        set_status(
-            &store,
-            &root,
-            &Author::human(),
-            &started,
-            TodoStatus::InProgress,
-            false,
-        )
-        .unwrap();
+        todos(&store, &root)
+            .set_status(&started, TodoStatus::InProgress, false)
+            .unwrap();
 
-        let listed = list(&store, &root, PageSize::default(), None, now()).unwrap();
+        let listed = todos(&store, &root)
+            .list(PageSize::default(), None, now())
+            .unwrap();
         let lines: Vec<String> = listed.shown().lines().map(str::to_string).collect();
         assert!(
             lines[0].starts_with(&format!("{started}  in-progress  started  [claimed by")),
@@ -451,11 +435,11 @@ mod tests {
         let (store, root, _scratch) = fixture();
         let id = added_id(&store, &root, "task");
 
-        let first = remove(&store, &root, &id).unwrap();
+        let first = todos(&store, &root).remove(&id).unwrap();
         assert_eq!(first.rows()[0].kind(), RowKind::Ok);
         assert_eq!(first.json()["deleted"], true);
         assert_eq!(
-            remove(&store, &root, &id).unwrap().rows()[0].kind(),
+            todos(&store, &root).remove(&id).unwrap().rows()[0].kind(),
             RowKind::Hint
         );
     }
@@ -465,28 +449,22 @@ mod tests {
     fn blank_inputs_are_rejected() {
         let (store, root, _scratch) = fixture();
         assert!(matches!(
-            add(&store, &root, &Author::human(), "   ", &[]),
+            todos(&store, &root).add("   ", &[]),
             Err(CliError::InvalidTodoTitle(_))
         ));
         assert!(matches!(
-            add(
-                &store,
-                &root,
-                &Author::human(),
-                &"x".repeat(TODO_TITLE_MAX_CHARS + 1),
-                &[]
-            ),
+            todos(&store, &root).add(&"x".repeat(TODO_TITLE_MAX_CHARS + 1), &[]),
             Err(CliError::TooLong {
                 max: TODO_TITLE_MAX_CHARS,
                 ..
             })
         ));
         assert!(matches!(
-            add(&store, &root, &Author::human(), "task", &["  ".to_string()]),
+            todos(&store, &root).add("task", &["  ".to_string()]),
             Err(CliError::InvalidTodoId(_))
         ));
         assert!(matches!(
-            remove(&store, &root, "  "),
+            todos(&store, &root).remove("  "),
             Err(CliError::InvalidTodoId(_))
         ));
     }
@@ -503,7 +481,7 @@ mod tests {
             .collect();
         let two = PageSize::try_new(2).unwrap();
 
-        let first = list(&store, &root, two, None, now()).unwrap();
+        let first = todos(&store, &root).list(two, None, now()).unwrap();
         assert_eq!(first.json()["todos"].as_array().unwrap().len(), 2);
         assert_eq!(first.json()["more"], true);
         let cursor = first.json()["cursor"].as_str().unwrap().to_string();
@@ -522,14 +500,16 @@ mod tests {
                 .outcome()
         );
 
-        let rest = list(&store, &root, two, Some(&cursor), now()).unwrap();
+        let rest = todos(&store, &root)
+            .list(two, Some(&cursor), now())
+            .unwrap();
         assert_eq!(rest.json()["todos"][0]["id"], ids[2].as_str());
         assert_eq!(rest.json()["more"], false);
         assert!(rest.json().get("cursor").is_none());
         assert_eq!(rest.rows().len(), 1);
 
         assert!(matches!(
-            list(&store, &root, two, Some(&ids[0]), now()),
+            todos(&store, &root).list(two, Some(&ids[0]), now()),
             Err(CliError::InvalidCursor(_))
         ));
     }
@@ -539,7 +519,8 @@ mod tests {
     fn list_reports_empty() {
         let (store, root, _scratch) = fixture();
         assert_eq!(
-            list(&store, &root, PageSize::default(), None, now())
+            todos(&store, &root)
+                .list(PageSize::default(), None, now())
                 .unwrap()
                 .rows()[0]
                 .detail(),

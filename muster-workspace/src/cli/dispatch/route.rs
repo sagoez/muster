@@ -14,7 +14,7 @@ use crate::cli::{
         CommandName, args::Args, cli_ports::CliPorts, command::Command, invocation::Invocation,
     },
     coordination::{
-        kv::kv, ledger::LedgerRun, lock::lock, message::MessageRun, note::note, todo::todo,
+        kv::Values, ledger::LedgerRun, lock::Locks, message::MessageRun, note::Notes, todo::Todos,
         wakes::WakesRun, worktrees::WorktreesRun, worktrees_mode::WorktreesMode,
     },
     hook::shell_report::shell_report,
@@ -115,14 +115,12 @@ impl Dispatcher<'_> {
                 cursor,
                 json,
             }) => self.with_root(json, CommandName::Note, |store, root| {
-                note(
-                    command,
-                    limit,
-                    cursor.as_deref(),
-                    store,
-                    root,
-                    &Author::human(),
-                )
+                Notes::builder()
+                    .store(store)
+                    .project(root)
+                    .author(&Author::human())
+                    .build()
+                    .run(command, limit, cursor.as_deref())
             }),
             Some(Command::Todo {
                 command,
@@ -130,14 +128,12 @@ impl Dispatcher<'_> {
                 cursor,
                 json,
             }) => self.with_root(json, CommandName::Todo, |store, root| {
-                todo(
-                    command,
-                    limit,
-                    cursor.as_deref(),
-                    store,
-                    root,
-                    &Author::human(),
-                )
+                Todos::builder()
+                    .store(store)
+                    .project(root)
+                    .author(&Author::human())
+                    .build()
+                    .run(command, limit, cursor.as_deref())
             }),
             Some(Command::Kv {
                 command,
@@ -145,18 +141,20 @@ impl Dispatcher<'_> {
                 cursor,
                 json,
             }) => self.with_root(json, CommandName::Kv, |store, root| {
-                kv(
-                    command,
-                    limit,
-                    cursor.as_deref(),
-                    store,
-                    root,
-                    &Author::human(),
-                )
+                Values::builder()
+                    .store(store)
+                    .project(root)
+                    .author(&Author::human())
+                    .build()
+                    .run(command, limit, cursor.as_deref())
             }),
             Some(Command::Lock { command, json }) => {
                 self.with_root(json, CommandName::Lock, |store, root| {
-                    lock(command, store, root)
+                    Locks::builder()
+                        .store(store)
+                        .project(root)
+                        .build()
+                        .run(command)
                 })
             },
             Some(Command::Message {

@@ -11,7 +11,7 @@ use strum::IntoEnumIterator;
 use typed_builder::TypedBuilder;
 
 use crate::cli::{
-    coordination::{ledger_words::LedgerWords, page_cursor::parse_cursor},
+    coordination::{ledger_words::LedgerWords, page_cursor::PageCursor},
     failure::error::CliError,
     rows::{answer::Answer, row::Row, row_kind::RowKind},
 };
@@ -51,7 +51,10 @@ impl LedgerRun<'_> {
             .agent(self.agent.map(Self::parse_agent).transpose()?)
             .kind(self.kind.map(Self::parse_kind).transpose()?)
             .build();
-        let after = self.cursor.map(parse_cursor).transpose()?;
+        let after = self
+            .cursor
+            .map(|raw| PageCursor(raw).position())
+            .transpose()?;
         let page = self
             .ledger
             .entries(&query, after, self.limit.into_inner())?;

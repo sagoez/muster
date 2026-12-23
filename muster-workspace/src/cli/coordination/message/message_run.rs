@@ -1,4 +1,4 @@
-use std::{iter, path::Path};
+use std::path::Path;
 
 use getset::CopyGetters;
 use muster_application::{Enclosure, MailRoom};
@@ -8,20 +8,21 @@ use muster_client::{
 };
 use muster_domain::{
     coordination::{
-        AGENT_AROUND_WINDOW, AgentId, Audience, Author, BROADCAST_MAX, Broadcast, BroadcastCopy,
-        BroadcastSent, MESSAGE_RETENTION, Message, MessageBody, Outgoing, Reach,
+        AGENT_AROUND_WINDOW, AgentId, Audience, Author, Broadcast, MessageBody, Outgoing,
     },
     port::{LocalState, MailFlags, MailImages, MailWaker},
-    value::{ONE_DAY, whole},
 };
 use muster_os::clock::epoch_now;
-use muster_protocol::wire::WireForm;
 use serde_json::json;
 use typed_builder::TypedBuilder;
 
 use crate::cli::{
     coordination::{
-        message_command::MessageCommand, message_words::MessageWords, page_cursor::parse_cursor,
+        message::{
+            broadcast_lines::BroadcastLines, message_command::MessageCommand,
+            message_lines::MessageLines, message_words::MessageWords, reach_line::ReachLine,
+        },
+        page_cursor::PageCursor,
     },
     failure::error::CliError,
     rows::{answer::Answer, row::Row, row_kind::RowKind},
@@ -29,17 +30,6 @@ use crate::cli::{
 
 /// The JSON key of the agents listing.
 const AGENTS: &str = "agents";
-
-/// The long help of `muster message`: its summary, then how far messages
-/// reach and how long they are kept, from [`MESSAGE_RETENTION`].
-pub fn message_long_help() -> String {
-    format!(
-        "List the messages agents sent each other, or send one.\n\n{} {} {}",
-        MessageWords::Reach,
-        whole(MESSAGE_RETENTION, ONE_DAY),
-        MessageWords::Days
-    )
-}
 
 /// One `muster message` run: the action, the listing's recipient and page,
 /// the state it reads, and the flags it raises and the waker it wakes with.
@@ -99,13 +89,13 @@ impl MessageRun<'_> {
         match &self.command {
             None => self.list(),
             Some(MessageCommand::Send { to, body, image }) => {
-                let recipient = recipient(to)?;
-                let body = message_body(body)?;
+                let recipient = Self::recipient(to)?;
+                let body = Self::body(body)?;
                 let enclosure = Enclosure::of(self.images(), body, image.as_deref())?;
                 self.send(&recipient, enclosure)
             },
             Some(MessageCommand::Broadcast { body, image }) => {
-                let body = message_body(body)?;
+                let body = Self::body(body)?;
                 let image = image.clone();
                 self.broadcast(body, image.as_deref())
             },
@@ -119,12 +109,19 @@ impl MessageRun<'_> {
     /// # Errors
     /// Returns what [`Self::run`] returns for a listing.
     fn list(&self) -> Result<Answer, CliError> {
-        let recipient = self.to().map(recipient).transpose()?;
-        let after = self.cursor().map(parse_cursor).transpose()?;
+        let recipient = self.to().map(Self::recipient).transpose()?;
+        let after = self
+            .cursor()
+            .map(|raw| PageCursor(raw).position())
+            .transpose()?;
         let page = self
             .state()
             .messages(recipient.as_ref(), after, self.page().into_inner())?;
-        let mut rows: Vec<Row> = page.entries().iter().flat_map(message_rows).collect();
+        let mut rows: Vec<Row> = page
+            .entries()
+            .iter()
+            .flat_map(|message| MessageLines(message).rows())
+            .collect();
         if page.entries().is_empty() && after.is_none() {
             rows.push(Row::unlabeled(
                 RowKind::Hint,
@@ -186,8 +183,8 @@ impl MessageRun<'_> {
             format!("{} {recipient}", MessageWords::SentTo),
         )];
         rows.push(Row::unlabeled(
-            reach_kind(dispatched.reach()),
-            reach_text(dispatched.reach()),
+            ReachLine(dispatched.reach()).kind(),
+            ReachLine(dispatched.reach()).to_string(),
         ));
         if !dispatched.sent().recipient_seen() {
             rows.push(Row::unlabeled(
@@ -228,7 +225,7 @@ impl MessageRun<'_> {
             enclosure.stored();
         }
         let report = BroadcastReport::from(&sent);
-        let answer = Answer::of(broadcast_rows(&sent), &report)?;
+        let answer = Answer::of(BroadcastLines(&sent).rows(), &report)?;
         Ok(if report.missed_any() {
             answer.failing()
         } else {
@@ -269,122 +266,22 @@ impl MessageRun<'_> {
         let entries: Vec<AgentEntry> = seen.iter().map(AgentEntry::from).collect();
         Answer::of(rows, &json!({ AGENTS: entries }))
     }
-}
 
-/// The agent `raw` names, exactly as typed.
-///
-/// # Errors
-/// Returns [`CliError::InvalidRecipient`] for a name no agent could have.
-fn recipient(raw: &str) -> Result<AgentId, CliError> {
-    AgentId::exactly(raw).ok_or_else(|| CliError::InvalidRecipient(raw.to_string()))
-}
-
-/// How far a send got, and why the user was told instead of the agent when
-/// that is so.
-fn reach_text(reach: Reach) -> String {
-    match reach.reason() {
-        Some(reason) => format!(
-            "{} {reach} {} {}",
-            MessageWords::Reached,
-            MessageWords::Because,
-            reason.text()
-        ),
-        None => format!("{} {reach}", MessageWords::Reached),
+    /// The agent `raw` names, exactly as typed.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidRecipient`] for a name no agent could have.
+    fn recipient(raw: &str) -> Result<AgentId, CliError> {
+        AgentId::exactly(raw).ok_or_else(|| CliError::InvalidRecipient(raw.to_string()))
     }
-}
 
-/// The kind of row that says a send got as far as `reach`.
-fn reach_kind(reach: Reach) -> RowKind {
-    match reach {
-        Reach::NotifiedUser(_) | Reach::Unreachable => RowKind::Hint,
-        Reach::Queued | Reach::Prompted | Reach::MidTurn => RowKind::Ok,
+    /// The message `text` makes.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidMessage`] for one out of form.
+    fn body(text: &str) -> Result<MessageBody, CliError> {
+        MessageBody::try_new(text).map_err(CliError::InvalidMessage)
     }
-}
-
-/// A broadcast as rows: each agent's copy, the agents not tried, and whether
-/// some were left out or none was there.
-fn broadcast_rows(sent: &BroadcastSent) -> Vec<Row> {
-    let mut rows: Vec<Row> = sent
-        .copies()
-        .iter()
-        .map(copy_row)
-        .chain(sent.not_tried().iter().map(not_sent_row))
-        .collect();
-    if rows.is_empty() {
-        rows.push(Row::unlabeled(
-            RowKind::Hint,
-            MessageWords::NoAgentsHere.to_string(),
-        ));
-    }
-    if sent.more() {
-        rows.push(Row::unlabeled(
-            RowKind::Hint,
-            format!("{} {BROADCAST_MAX}", MessageWords::LeftOut),
-        ));
-    }
-    rows
-}
-
-/// The row of one agent's copy: how far it got, or why it was refused.
-fn copy_row(copy: &BroadcastCopy) -> Row {
-    match copy.outcome() {
-        Ok(dispatched) => Row::labeled(
-            reach_kind(dispatched.reach()),
-            format!("{} {}", MessageWords::SentTo, copy.recipient()),
-            reach_text(dispatched.reach()),
-        ),
-        Err(error) => not_sent_row(copy.recipient()).with_note(error.to_string()),
-    }
-}
-
-/// The row of an agent that has no copy of a broadcast.
-fn not_sent_row(recipient: &AgentId) -> Row {
-    Row::labeled(
-        RowKind::Fail,
-        recipient.to_string(),
-        MessageWords::NotSent.to_string(),
-    )
-}
-
-/// A message as rows: who sent it to whom and when, marked when it is a copy
-/// of a broadcast, then each line of its
-/// body.
-fn message_rows(message: &Message) -> Vec<Row> {
-    let from = sender(message.sender());
-    let sent_at = message.sent_at().to_wire();
-    let head = Row::labeled(
-        RowKind::Plain,
-        format!("{from} {} {}", MessageWords::To, message.recipient()),
-        match message.audience() {
-            Audience::One => sent_at,
-            Audience::Project => format!("{sent_at} {}", MessageWords::Broadcast),
-        },
-    );
-    iter::once(head)
-        .chain(
-            message
-                .body()
-                .lines()
-                .map(|line| Row::unlabeled(RowKind::Plain, line.to_string())),
-        )
-        .collect()
-}
-
-/// How a sender is shown: the CLI by name, an agent by its label.
-fn sender(author: &Author) -> String {
-    if author.is_human() {
-        MessageWords::ViaCli.to_string()
-    } else {
-        author.label().to_string()
-    }
-}
-
-/// The message `text` makes.
-///
-/// # Errors
-/// Returns [`CliError::InvalidMessage`] for one out of form.
-fn message_body(text: &str) -> Result<MessageBody, CliError> {
-    MessageBody::try_new(text).map_err(CliError::InvalidMessage)
 }
 
 #[cfg(test)]
@@ -725,7 +622,7 @@ mod tests {
     /// project option does not narrow them.
     #[test]
     fn the_long_help_names_the_retention() {
-        let help = message_long_help();
+        let help = MessageCommand::long_help();
 
         assert!(help.contains("kept for 7 days."), "{help}");
         assert!(help.contains("only `broadcast` takes --project"), "{help}");

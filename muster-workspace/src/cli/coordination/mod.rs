@@ -10,8 +10,6 @@ pub(crate) mod lock_command;
 #[cfg(test)]
 mod memory_coordination;
 pub(crate) mod message;
-pub(crate) mod message_command;
-mod message_words;
 pub(crate) mod note;
 pub(crate) mod note_command;
 mod page_cursor;
@@ -26,6 +24,6 @@ mod worktrees_words;
 
 pub use kv_command::*;
 pub use lock_command::*;
-pub use message_command::*;
+pub use message::MessageCommand;
 pub use note_command::*;
 pub use todo_command::*;

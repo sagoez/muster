@@ -1,9 +1,10 @@
 //! What the floor is told: the projects, the service's status and events,
-//! the notes and the logs' stats, each read by someone else, and the health
+//! the notes, the ledgers and the logs' stats, each read by someone else, and the health
 //! of the sources they were read from.
 
 mod events_reading;
 mod health;
+mod ledger_reading;
 mod log_reading;
 mod log_stat;
 mod log_watch;
@@ -16,6 +17,7 @@ mod status_reading;
 
 pub(crate) use events_reading::*;
 pub(crate) use health::*;
+pub(crate) use ledger_reading::*;
 pub(crate) use log_reading::*;
 pub(crate) use log_stat::*;
 pub(crate) use log_watch::*;

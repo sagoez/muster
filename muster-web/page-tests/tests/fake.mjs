@@ -155,6 +155,7 @@ export function snapshot(seq, projects, extra = {}) {
     here: projects[0]?.name ?? null,
     projects,
     notes: {},
+    ledgers: {},
     mail: [],
     more_mail: false,
     ...extra,
@@ -163,5 +164,10 @@ export function snapshot(seq, projects, extra = {}) {
 
 /** A message numbered `id` from a Claude agent to `to`, saying `body`. */
 export function letter(id, to, body) {
-  return { id, sender: "claude", label: "claude@alice", to, project: "/work/demo", body, at: 1 };
+  return { id, sender: "claude", label: "claude@alice", to: [to], broadcast: false, project: "/work/demo", body, at: 1 };
+}
+
+/** A ledger entry numbered `id` saying `body`, with `fields` over a loose status. */
+export function recorded(id, body, fields = {}) {
+  return { id, author: "claude", label: "claude-builder", thread: null, entry: "status", body, at: id, ...fields };
 }

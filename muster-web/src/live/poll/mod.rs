@@ -4,8 +4,9 @@
 
 pub(crate) mod events_poll;
 mod file_identity;
+pub(crate) mod ledger_poll;
 pub(crate) mod logs_poll;
-pub(crate) mod mail_poll;
+mod mail_poll;
 mod manifest_stamps;
 pub(crate) mod notes_poll;
 pub(crate) mod pollers;

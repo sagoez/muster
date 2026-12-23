@@ -5,6 +5,7 @@ use std::{
 
 use muster_domain::{
     config::{Environment, ProcessSpec},
+    coordination::TodoId,
     process::{RestartPolicy, StopPolicy, StopSignal},
     value::{CommandLine, MAX_STOP_GRACE, ProcessName, ProjectRoot, StopGrace},
 };
@@ -40,6 +41,17 @@ pub fn corrupt_processes(database: &Path, root: &ProjectRoot) {
         "no process of {} to corrupt",
         root.as_ref().display()
     );
+}
+
+/// Blanks the title of the todo `id` in the database at `path`, so its row no
+/// longer reads.
+pub fn corrupt_todo(path: &Path, id: &TodoId) {
+    Connection::open(path)
+        .unwrap()
+        .execute("UPDATE todos SET title = '' WHERE id = ?1", params![
+            id.as_ref()
+        ])
+        .unwrap();
 }
 
 /// Where [`fresh_store`] keeps its database inside `scratch`.

@@ -42,12 +42,18 @@ export function memory(bytes) {
   return `${shown} ${MEMORY_UNITS[unit]}`;
 }
 
-/** `count` of `noun`, with an `s` unless it is one. */
-export function counted(count, noun) {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+/** `count` of a thing named `one`, or `many` unless it is one. */
+export function counted(count, { one, many }) {
+  return `${count} ${count === 1 ? one : many}`;
 }
 
-/** At least `count` of `noun`, for a count that stops short of them all. */
-export function atLeast(count, noun) {
-  return `${count}+ ${noun}s`;
+/**
+ * How many there are, as a number and in words: `count`, or at least that
+ * when `more` are kept than it counts. None when there are none.
+ */
+export function tally(count, more, noun) {
+  if (!count) return null;
+  return more
+    ? { number: `${count}+`, words: `${count}+ ${noun.many}` }
+    : { number: `${count}`, words: counted(count, noun) };
 }

@@ -1,14 +1,12 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    time::Instant,
 };
 
 use getset::Getters;
 use typed_builder::TypedBuilder;
 
 use crate::holder::launch::{
-    bounds::REBIND_WAIT,
     id::HolderId,
     record::{HolderRecord, read_records},
 };
@@ -32,15 +30,12 @@ pub struct RecordScan {
 
 impl RecordScan {
     /// Reads every record in `dir` once and probes each one's holder. A
-    /// missing folder holds no records. Sockets that are missing share one
-    /// [`REBIND_WAIT`], so many holders that never bind again hold a service
-    /// start no longer than one does.
+    /// missing folder holds no records.
     pub fn read(dir: &Path) -> Self {
-        let deadline = Instant::now() + REBIND_WAIT;
         let mut scan = Self::default();
         for (path, record) in read_records(dir) {
             match record {
-                Some(record) if record.is_serving_by(deadline) => scan.serving.push(record),
+                Some(record) if record.is_serving() => scan.serving.push(record),
                 Some(record) => scan.unserved.push(record),
                 None => scan.unreadable.push(path),
             }

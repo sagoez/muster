@@ -14,5 +14,3 @@ pub const ABANDON_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a holder looks whether its socket is still there, and so about
 /// the longest a deleted one stays missing.
 pub const SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// Longest a probe waits for a running holder to bind a deleted socket again.
-pub(super) const REBIND_WAIT: Duration = SOCKET_CHECK_INTERVAL.saturating_mul(3);

@@ -744,9 +744,9 @@ pub use state::*;
   an earlier muster started never binds again.
 - Service start reads the holder records once, as a `RecordScan`, and
   judges every holder by it with the adoption rule (`is_serving`: pid alive
-  and socket accepts, a missing socket waited for while the child runs on,
-  since its holder binds it again, one bounded wait shared by the whole
-  scan); adoption and both sweeps share that one reading.
+  and socket accepts); adoption and both sweeps share that one reading. An
+  unserved holder whose child runs on is adopted too, on a thread of its
+  own, which waits a few seconds for a deleted socket to be bound again.
   Every sweep keeps the socket of a holder whose record cannot be read,
   named by the record file's stem, since that holder may well be running;
   such a holder is reported as unreadable, never as running.

@@ -12,13 +12,15 @@ use muster_domain::{
     pty::{PtyError, SpawnRequest},
     value::{OutputCursor, Pid, PositiveDuration, ProcessName, ProjectRoot},
 };
-use muster_os::spawn::ensure_working_dir;
+use muster_os::{
+    process_identity::LocalProcessIdentity, signal_target::SignalTarget, spawn::ensure_working_dir,
+};
 use muster_protocol::{
     holder::{
         ABANDON_TIMEOUT, ClientMessage, ClientRole, HOLDER_READY_TIMEOUT, HolderConfig,
         HolderControl, HolderDirs, HolderError, HolderId, HolderLauncher, HolderMessage,
         HolderRecord, LegacyEntry, LineMatcher, LogLines, LogScan, LogTail, ProcessLog, RecordScan,
-        is_handover_file, is_socket_file, socket_folder_entries,
+        SOCKET_CHECK_INTERVAL, is_handover_file, is_socket_file, socket_folder_entries,
     },
     ipc,
 };
@@ -35,6 +37,9 @@ use crate::holder_client::{
 const SUPERVISOR_DEADLINE_FACTOR: u32 = 2;
 /// Interval between attempts to reach a launching holder's socket.
 const READY_POLL: Duration = Duration::from_millis(10);
+/// Longest an adoption waits for a running holder to bind its deleted socket
+/// again.
+const REBIND_WAIT: Duration = SOCKET_CHECK_INTERVAL.saturating_mul(3);
 /// Most bytes of a log's end read back for a process no supervisor saw run.
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
 
@@ -79,7 +84,8 @@ impl HolderRunner {
     /// Becomes the supervisor of the running holder `record` describes,
     /// forwarding its screen and then its output and exit to `sink`, with the
     /// output it logged after `since`, or since its run began, replayed to the
-    /// sink first once the backlog is taken.
+    /// sink first once the backlog is taken. A holder whose socket was deleted
+    /// binds it again, so a running one is waited for, up to [`REBIND_WAIT`].
     ///
     /// # Errors
     /// Returns a [`PtyError`] when the holder cannot be reached or sends no
@@ -90,7 +96,7 @@ impl HolderRunner {
         since: Option<OutputCursor>,
         sink: Box<dyn OutputSink>,
     ) -> Result<Box<dyn ProcessHandle>, PtyError> {
-        let stream = ipc::connect(record.socket())?;
+        let stream = connect_running(record, Instant::now() + REBIND_WAIT)?;
         let handle = HolderHandle::supervise_replaying(
             stream,
             record.socket(),
@@ -112,7 +118,7 @@ impl HolderRunner {
             .filter(|record| record.child_pid() == child_pid)
             .collect();
         let live = candidates.iter().position(HolderRecord::is_serving);
-        let surviving = || candidates.iter().position(HolderRecord::child_runs);
+        let surviving = || candidates.iter().position(child_runs);
         live.or_else(surviving)
             .and_then(|index| candidates.into_iter().nth(index))
     }
@@ -204,7 +210,7 @@ impl HolderPool for HolderRunner {
     /// every other such record is deleted.
     fn scan_records(&self) -> RecordScan {
         RecordScan::read(self.dirs.records()).retaining_unserved(|record| {
-            let kept = record.child_runs();
+            let kept = child_runs(record);
             if !kept {
                 let _ = record.remove(self.dirs.records());
             }
@@ -462,6 +468,34 @@ fn collect_exit(
     ClientMessage::CollectExit.write_to(stream)
 }
 
+/// Connects to the holder `record` names, trying again until `deadline` while
+/// that holder runs and its socket is missing or not yet accepting.
+///
+/// # Errors
+/// Returns the I/O error of the last attempt.
+fn connect_running(record: &HolderRecord, deadline: Instant) -> io::Result<UnixStream> {
+    loop {
+        match ipc::connect(record.socket()) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && Instant::now() < deadline
+                    && SignalTarget::Process(record.holder_pid()).is_alive() =>
+            {
+                thread::sleep(READY_POLL);
+            },
+            connected => return connected,
+        }
+    }
+}
+
+/// Whether the child `record` names still runs as the same process, as one
+/// that ignores the hangup does after its holder died.
+fn child_runs(record: &HolderRecord) -> bool {
+    LocalProcessIdentity::is_same_process(record.child_pid(), record.child_start_token())
+}
+
 /// Whether the file at `path` was last modified before `instant`. One whose
 /// time cannot be read counts as recent, so it is kept.
 fn modified_before(path: &Path, instant: SystemTime) -> bool {
@@ -548,14 +582,12 @@ mod tests {
     };
     use muster_os::{
         private_dir::PRIVATE_DIR_MODE,
-        process_identity::LocalProcessIdentity,
         signal_target::SignalTarget,
         test_scratch::SHARED_DIR_MODE,
         test_wait::{POLL, WAIT, wait_until},
     };
     use muster_protocol::holder::{
-        LineMatcher, RECORD_EXTENSION, SOCKET_CHECK_INTERVAL, SOCKET_EXTENSION, SPEC_EXTENSION,
-        ServedScreen,
+        LineMatcher, RECORD_EXTENSION, SOCKET_EXTENSION, SPEC_EXTENSION, ServedScreen,
         client::{greet, screen_text},
         ensure_socket_folder, error_path_beside,
     };
@@ -723,6 +755,30 @@ mod tests {
         assert_eq!(watch.exit(), Some(ExitOutcome::Succeeded));
         adopted.acknowledge_exit().unwrap();
         wait_until("the holder to finish once the exit is acknowledged", || {
+            fixture.record_files().is_empty()
+        });
+    }
+
+    /// A holder whose socket was deleted while no supervisor was connected is
+    /// adopted once it has bound the socket again.
+    #[test]
+    fn a_holder_whose_socket_was_deleted_is_adopted() {
+        let fixture = Fixture::new();
+        let runner = fixture.runner();
+        let (sink, _watch) = Watch::new();
+        let handle = runner.spawn(fixture.request("read x"), sink).unwrap();
+        let record = runner.locate(handle.process_id().unwrap()).unwrap();
+        drop(handle);
+        fs::remove_file(record.socket()).unwrap();
+
+        let (sink, mut watch) = Watch::new();
+        let mut adopted = runner.adopt(&record, None, sink).unwrap();
+
+        watch.connected(&mut adopted);
+        adopted.write_input(b"\n").unwrap();
+        watch.until("the child's exit", |watch| watch.exit().is_some());
+        adopted.acknowledge_exit().unwrap();
+        wait_until("the holder to finish once the exit is collected", || {
             fixture.record_files().is_empty()
         });
     }
@@ -1192,58 +1248,6 @@ mod tests {
 
         assert_eq!(probed.recv_timeout(WAIT), Ok(true));
         assert_eq!(fixture.runner().live_records(), vec![record]);
-        forget_records(&fixture);
-    }
-
-    /// A holder whose socket was deleted counts as serving once it has bound
-    /// it again, and its record is kept.
-    #[test]
-    fn a_deleted_socket_is_waited_for_while_the_child_runs() {
-        let fixture = Fixture::new();
-        fixture.dirs().prepare_sockets().unwrap();
-        let record = save_reused_pid_record(&fixture, own_pid(), own_start_token());
-        let socket = record.socket().clone();
-        let rebinding = thread::spawn(move || {
-            thread::sleep(SOCKET_CHECK_INTERVAL);
-            UnixListener::bind(socket).unwrap()
-        });
-
-        assert!(record.is_serving());
-
-        let _serving = rebinding.join().unwrap();
-        forget_records(&fixture);
-    }
-
-    /// A missing socket is not waited for once the child is gone, so a stale
-    /// record whose holder's pid was reused holds up no start.
-    #[test]
-    fn a_missing_socket_is_not_waited_for_without_the_child() {
-        let fixture = Fixture::new();
-        let record = save_reused_pid_record(&fixture, own_pid(), foreign_start_token());
-        let asked = Instant::now();
-
-        assert!(!record.is_serving());
-
-        assert!(asked.elapsed() < SOCKET_CHECK_INTERVAL);
-        forget_records(&fixture);
-    }
-
-    /// Holders that never bind again hold a scan up together, not one after
-    /// another, so a service start stays bounded however many there are.
-    #[test]
-    fn missing_sockets_share_one_wait() {
-        let fixture = Fixture::new();
-        for _ in 0..STALE_RECORDS {
-            save_reused_pid_record(&fixture, own_pid(), own_start_token());
-        }
-        let asked = Instant::now();
-        let alone = fixture.runner().live_records().remove(0);
-        let together = asked.elapsed();
-        let asked = Instant::now();
-
-        assert!(!alone.is_serving());
-
-        assert!(together < asked.elapsed() * 2, "took {together:?}");
         forget_records(&fixture);
     }
 

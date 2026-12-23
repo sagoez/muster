@@ -59,8 +59,8 @@ or an administrator removes it, or a reboot clears `/tmp`, and no holder can
 start until then. Every path in a suggested command is quoted for the shell.
 
 If something deletes a running holder's socket, by hand or a tmp cleaner, the
-holder makes it again within about a second, its folders too. A file put in
-the socket's place is left alone while the holder runs, and so is a folder that
+holder makes it again within about a second, its folders too; until then
+`muster attach` cannot reach it, so try again. A file put in the socket's place is left alone while the holder runs, and so is a folder that
 is not yours with mode 0700: the holder is out of reach until you remove it. A
 holder an earlier muster started never makes its socket again: `muster stop`
 its process, then `muster start` it. The old holder stays until you kill it or

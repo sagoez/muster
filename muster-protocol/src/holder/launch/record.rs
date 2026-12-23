@@ -3,8 +3,7 @@ use std::{
     fs, io,
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use atomic_write_file::{AtomicWriteFile, unix::OpenOptionsExt as _};
@@ -14,17 +13,14 @@ use muster_domain::{
     pty::SpawnHistory,
     value::{CommandLine, Pid, ProcessName, ProjectRoot, StartToken},
 };
-use muster_os::{
-    private_dir::create_private_dir_all, process_identity::LocalProcessIdentity,
-    signal_target::SignalTarget,
-};
+use muster_os::{private_dir::create_private_dir_all, signal_target::SignalTarget};
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
 use crate::{
     holder::{
         error::HolderError,
-        launch::{bounds::REBIND_WAIT, config::PRIVATE_FILE_MODE, id::HolderId},
+        launch::{config::PRIVATE_FILE_MODE, id::HolderId},
     },
     ipc,
 };
@@ -33,8 +29,6 @@ use crate::{
 pub const RECORD_EXTENSION: &str = "json";
 /// Longest a probe of whether a holder still accepts connections waits.
 const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Pause between looks for a deleted socket to be bound again.
-const REBIND_POLL: Duration = Duration::from_millis(50);
 
 /// What a running holder persists so a later service can find and adopt it,
 /// and stop it even once its process is no longer in the project.
@@ -121,38 +115,11 @@ impl HolderRecord {
     /// and its socket accepts a connection, the rule adoption goes by. A
     /// reused pid fails the second test. A probe that times out finds a
     /// listener too busy to accept, which is a running holder, never a stale
-    /// one. A socket that is missing while the child runs on was deleted, and
-    /// a running holder binds it again, so it is waited for, up to
-    /// [`REBIND_WAIT`].
+    /// one.
     pub fn is_serving(&self) -> bool {
-        self.is_serving_by(Instant::now() + REBIND_WAIT)
-    }
-
-    /// Whether the holder this record names still serves, as
-    /// [`Self::is_serving`] tells, waiting for a missing socket no later than
-    /// `deadline`.
-    pub(super) fn is_serving_by(&self, deadline: Instant) -> bool {
-        while SignalTarget::Process(self.holder_pid).is_alive() {
-            match ipc::connect_within(&self.socket, LIVENESS_PROBE_TIMEOUT) {
-                Ok(_) => return true,
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => return true,
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound
-                        && Instant::now() < deadline
-                        && self.child_runs() =>
-                {
-                    thread::sleep(REBIND_POLL);
-                },
-                Err(_) => return false,
-            }
-        }
-        false
-    }
-
-    /// Whether the child this record names still runs as the same process, as
-    /// one that ignores the hangup does after its holder died.
-    pub fn child_runs(&self) -> bool {
-        LocalProcessIdentity::is_same_process(self.child_pid, self.child_start_token)
+        SignalTarget::Process(self.holder_pid).is_alive()
+            && ipc::connect_within(&self.socket, LIVENESS_PROBE_TIMEOUT)
+                .map_or_else(|error| error.kind() == io::ErrorKind::TimedOut, |_| true)
     }
 
     /// Deletes this record from `dir`; an already-absent record is not an error.

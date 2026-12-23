@@ -332,14 +332,19 @@ fn not_sent_row(recipient: &AgentId) -> Row {
     )
 }
 
-/// A message as rows: who sent it to whom and when, then each line of its
+/// A message as rows: who sent it to whom and when, marked when it is a copy
+/// of a broadcast, then each line of its
 /// body.
 fn message_rows(message: &Message) -> Vec<Row> {
     let from = sender(message.sender());
+    let sent_at = message.sent_at().to_wire();
     let head = Row::labeled(
         RowKind::Plain,
         format!("{from} {} {}", MessageWords::To, message.recipient()),
-        message.sent_at().to_wire(),
+        match message.audience() {
+            Audience::One => sent_at,
+            Audience::Project => format!("{sent_at} {}", MessageWords::Broadcast),
+        },
     );
     iter::once(head)
         .chain(
@@ -523,6 +528,11 @@ mod tests {
         assert_eq!(answer.json()["sent"].as_array().unwrap().len(), 1);
         assert_eq!(answer.json()["sent"][0]["sent_to"], BOB);
         assert!(!answer.failed());
+        let listed = run_of(None, None, None, &store, &flags, &waker)
+            .run()
+            .unwrap();
+        let marker = MessageWords::Broadcast.to_string();
+        assert!(listed.shown().contains(&marker), "{}", listed.shown());
         let command = MessageCommand::Broadcast {
             body: "main is red".to_string(),
         };

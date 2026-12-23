@@ -95,13 +95,12 @@ impl FakeMailbox {
         Ok(())
     }
 
-    /// Records `agent` as last seen in `project`, or in none.
+    /// Records `agent` as last seen in `project`; one seen in none keeps the
+    /// project it was seen in before, as the store keeps it.
     fn place(&self, agent: &AgentId, project: Option<&ProjectRoot>) {
-        let mut projects = lock(&self.projects);
-        match project {
-            Some(project) => projects.insert(agent.clone(), project.clone()),
-            None => projects.remove(agent),
-        };
+        if let Some(project) = project {
+            lock(&self.projects).insert(agent.clone(), project.clone());
+        }
     }
 
     /// The messages for `recipient` past its delivered mark, oldest first.

@@ -32,6 +32,9 @@ pub(crate) enum MessageWords {
     /// Between a message's sender and its recipient.
     #[strum(serialize = "->")]
     To,
+    /// Follows the time of a copy of a broadcast.
+    #[strum(serialize = "(broadcast)")]
+    Broadcast,
     /// Credits a message sent through the CLI.
     #[strum(serialize = "muster CLI")]
     ViaCli,

@@ -7,6 +7,7 @@ pub(crate) mod json_log_lines;
 mod kept_bytes;
 pub(crate) mod log_filter_args;
 pub(crate) mod log_follower;
+pub(crate) mod omitted_lines;
 pub(crate) mod project_log_slice;
 pub(crate) mod rendered_log;
 pub(crate) mod terminal_safe;

@@ -11,10 +11,10 @@ use muster_os::path::home_dir;
 
 use super::dispatcher::Dispatcher;
 use crate::cli::{
-    command_line::cli_exit::CliExit,
+    command_line::{CommandName, cli_exit::CliExit},
     control::process::running_named_or_chosen,
     failure::error::CliError,
-    pane::{open::open_here, open_args::OpenArgs},
+    pane::{open::open_here, open_args::OpenArgs, opened_line::OpenedLine},
     present::{
         emit::{fail_command, fail_framed, print_result, set_exit_code, written},
         presenter::Presenter,
@@ -25,7 +25,7 @@ use crate::cli::{
         pump::{announce::Announce, attach_end::AttachEnd},
     },
     stack::{run::RunPlan, run_args::RunArgs},
-    status::output,
+    status::{ActionRows, Title},
 };
 
 impl Dispatcher<'_> {
@@ -61,7 +61,7 @@ impl Dispatcher<'_> {
             Ok(prepared) => prepared,
             Err(error) => fail_command(json, &error),
         };
-        written(presenter.open(&output::attach_title(project.name())));
+        written(presenter.open(Title::of_command(CommandName::Attach, project.name())));
         let result = self.invocation.connect().and_then(|client| {
             let name = running_named_or_chosen(&client, &project, name, presenter)?;
             attach_named(
@@ -100,7 +100,7 @@ impl Dispatcher<'_> {
         if failed {
             set_exit_code(CliExit::ActionFailed);
         }
-        if let Some(line) = output::attach_end_line(project.root(), name, read_only, end) {
+        if let Some(line) = end.closing_line(project.root(), name, read_only) {
             written(presenter.conclude(&line));
         }
         match end {
@@ -138,7 +138,7 @@ impl Dispatcher<'_> {
             Ok(project) => project,
             Err(error) => fail_command(json, &error),
         };
-        written(presenter.open(&output::open_title(project.name())));
+        written(presenter.open(Title::of_command(CommandName::Open, project.name())));
         let result = self.invocation.connect().and_then(|client| {
             open_here(
                 &client,
@@ -151,7 +151,7 @@ impl Dispatcher<'_> {
         });
         match result {
             Ok(view) => print_result(json, &view, |view| {
-                written(presenter.conclude(&output::opened_line(view)));
+                written(presenter.conclude(&OpenedLine(view).to_string()));
             }),
             Err(error) => fail_framed(presenter, json, &error),
         }
@@ -179,7 +179,7 @@ impl Dispatcher<'_> {
             Err(error) => fail_command(json, &error),
         };
         if let Some(name) = plan.project_name() {
-            written(presenter.open(&output::action_title(Action::Run, &name)));
+            written(presenter.open(Title::of_action(Action::Run, &name)));
         }
         let name = plan.draft().name().clone();
         let mut spinners = presenter.spinners();
@@ -199,13 +199,19 @@ impl Dispatcher<'_> {
         let reasons = if json {
             Vec::new()
         } else {
-            Self::crashed_runs_reasons(&client, &project, &report, presenter.reason_width())
+            Self::crashed_runs_reasons(&client, &project, &report, presenter.reason_fit())
         };
         let named = self.project_to_name(&project);
         let Some((terminal, detach)) = attach.filter(|_| !report.failed()) else {
             return Self::finish_action(presenter, json, named, Ok((report, reasons)));
         };
-        let rows = output::action_rows(&report, &reasons, named, home_dir().as_deref());
+        let rows = ActionRows::builder()
+            .done(&report)
+            .reasons(&reasons)
+            .project(named)
+            .home(home_dir().as_deref())
+            .build()
+            .report();
         written(presenter.body(&rows));
         match attach_named(
             client,

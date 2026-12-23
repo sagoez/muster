@@ -29,7 +29,7 @@ use crate::cli::{
         project_removal::ProjectRemoval, registration::registered_row,
     },
     rows::{report::Report, row::Row, row_kind::RowKind},
-    status::output::{COLUMN_GAP, action_rows, table_lines},
+    status::{ActionRows, COLUMN_GAP, TextTable},
 };
 
 /// Marks the project containing the current folder.
@@ -201,7 +201,7 @@ pub fn list_rows(listings: &[ProjectListing]) -> Report {
         .collect();
     let rows = listings
         .iter()
-        .zip(table_lines(&cells))
+        .zip(TextTable::new(cells).lines())
         .map(|(listing, line)| {
             let marker = if listing.current() {
                 CURRENT_MARKER
@@ -393,7 +393,15 @@ pub fn remove_unreadable(
 pub fn removal_rows(removal: &ProjectRemoval, home: Option<&Path>) -> Report {
     let mut rows: Vec<Row> = removal.stopped().as_ref().map_or_else(
         || vec![Row::unlabeled(RowKind::Hint, NOTHING_STOPPED)],
-        |stopped| action_rows(stopped, &[], None, home).rows().clone(),
+        |stopped| {
+            ActionRows::builder()
+                .done(stopped)
+                .home(home)
+                .build()
+                .report()
+                .rows()
+                .clone()
+        },
     );
     rows.push(Row::unlabeled(
         RowKind::Ok,

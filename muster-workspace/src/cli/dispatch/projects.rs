@@ -20,7 +20,7 @@ use crate::cli::{
         },
         projects_command::ProjectsCommand,
     },
-    status::output,
+    status::Title,
 };
 
 /// How `projects rm` ends when the person declined.
@@ -159,10 +159,10 @@ impl Dispatcher<'_> {
             Err(error) => fail_command(json, &error),
         };
         let title = match &target {
-            Ok(project) => output::project_title(PROJECTS_RM_WORDS, project.name()),
-            Err(root) => output::folder_title(PROJECTS_RM_WORDS, root),
+            Ok(project) => Title::of_words(PROJECTS_RM_WORDS, project.name()),
+            Err(root) => Title::of_folder(PROJECTS_RM_WORDS, root),
         };
-        written(presenter.open(&title));
+        written(presenter.open(title));
         if !yes {
             match presenter.confirm(REMOVE_QUESTION, false, REMOVE_ASKED, YES_FLAG) {
                 Ok(true) => {},

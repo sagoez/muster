@@ -1,0 +1,7 @@
+---
+source: muster-workspace/src/cli/status/report/action_rows.rs
+expression: "plain(&action_rows(&report, &[]))"
+---
+/home/me/shop
+■ dev server  still stopping  pid 4123
+  the wait ended first; `muster ps` shows how it ends

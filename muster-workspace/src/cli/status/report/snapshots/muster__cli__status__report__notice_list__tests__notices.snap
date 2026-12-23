@@ -1,0 +1,7 @@
+---
+source: muster-workspace/src/cli/status/report/notice_list.rs
+expression: "plain(&notices_rows(&shop_project(), &notices, now))"
+---
+/home/me/shop
+■ api      failed          exit 1 · 1m 15s ago
+▲ project  stopped worker  removed from the project · 1m 15s ago

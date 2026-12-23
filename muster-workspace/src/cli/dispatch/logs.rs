@@ -14,17 +14,19 @@ use muster_terminal::coloring::Coloring;
 
 use super::dispatcher::Dispatcher;
 use crate::cli::{
+    command_line::CommandName,
     control::process::{follow_logs, named_or_chosen, warn_unrendered},
     failure::error::CliError,
     logs::{
         followed_output::FollowedOutput, log_filter_args::LogFilterArgs,
-        project_log_slice::ProjectLogSlice, rendered_log::RenderedLog, terminal_safe::TerminalSafe,
+        omitted_lines::OmittedLines, project_log_slice::ProjectLogSlice, rendered_log::RenderedLog,
+        terminal_safe::TerminalSafe,
     },
     present::{
         emit::{emit_bytes, emit_line, fail_command, fail_framed, print_result, written},
         presenter::Presenter,
     },
-    status::output,
+    status::Title,
 };
 
 /// Ends a log printed on a terminal that did not end its last line.
@@ -47,7 +49,7 @@ impl Dispatcher<'_> {
         );
         let project = self.project_or_fail(json);
         if asking {
-            written(presenter.open(&output::logs_title(project.name())));
+            written(presenter.open(Title::of_command(CommandName::Logs, project.name())));
         }
         let frame_open = Cell::new(asking);
         let pick = |status: &ProjectStatus| {
@@ -163,7 +165,7 @@ impl Dispatcher<'_> {
                 print_result(json, &report, |report| {
                     let view = report.slice();
                     if view.omitted_lines() > 0 {
-                        emit_line(&output::omitted_lines(view.omitted_lines()));
+                        emit_line(&OmittedLines(view.omitted_lines()).to_string());
                     }
                     if !view.text().is_empty() {
                         emit_line(&printable_lines(view.text()));

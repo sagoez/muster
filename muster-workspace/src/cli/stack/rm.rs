@@ -23,7 +23,7 @@ use typed_builder::TypedBuilder;
 use crate::cli::{
     failure::error::CliError,
     rows::{report::Report, row::Row, row_kind::RowKind},
-    status::output::action_title,
+    status::Title,
 };
 
 /// Opens the line naming a removed process.
@@ -196,8 +196,11 @@ pub fn rm_rows(view: &RmView) -> Report {
         };
         Row::unlabeled(kind, line)
     }));
-    Report::new(action_title(Action::Remove, view.project().name()), rows)
-        .with_failure(view.failed())
+    Report::new(
+        Title::of_action(Action::Remove, view.project().name()),
+        rows,
+    )
+    .with_failure(view.failed())
 }
 
 #[cfg(test)]

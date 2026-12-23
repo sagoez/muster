@@ -1,13 +1,10 @@
 //! `muster wait` and `--wait`: waiting on the service for a process's output,
 //! port, URL, state or readiness, without the bound an agent's call has.
 
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use muster_client::{ClientError, ElapsedSeconds};
-use muster_domain::{process::PatternKind, project::Project, value::OutputCursor};
+use muster_domain::{process::PatternKind, value::OutputCursor};
 use muster_protocol::{
     holder::LineMatcher,
     service::{WAIT_KIND_PROPERTY, WaitCondition, WaitOutcome, WaitSpec, WaitStatus},
@@ -18,9 +15,9 @@ use crate::cli::{
     command_line::CommandName,
     control::wait_args::WaitArgs,
     failure::error::CliError,
-    present::next_step::{keep_waiting, see_output, see_why, see_why_not_ready, start_it},
+    present::next_step::NextSteps,
     rows::{report::Report, row::Row, row_kind::RowKind},
-    status::reason_read::fitted,
+    status::LineFit,
 };
 
 /// Longest one wait request asks the service for; a longer wait is a series
@@ -99,16 +96,9 @@ pub fn wait_through(
 
 /// How a wait ended, for a person: a `◇` match, a `▲` wait that ran out of
 /// time or a `■` failure, what was waited for and for how long, with the
-/// matched line or the run's last lines dimmed under it, the cursor, and
-/// what to run next, naming `project` when given, by its folder written
-/// from `~` under `home` when its name reads as one. Each line under the
-/// mark is cut to `width` display columns.
-pub fn wait_rows(
-    outcome: &WaitOutcome,
-    project: Option<&Project>,
-    home: Option<&Path>,
-    width: usize,
-) -> Report {
+/// matched line or the run's last lines dimmed under it, each cut to `fit`,
+/// the cursor, and what to run next, from `steps`.
+pub fn wait_rows(outcome: &WaitOutcome, steps: NextSteps<'_>, fit: LineFit) -> Report {
     let elapsed = ElapsedSeconds::from(outcome.elapsed());
     let status = outcome.status();
     let row = Row::stated(
@@ -122,17 +112,17 @@ pub fn wait_rows(
         .iter()
         .map(|matched| matched.line().clone())
         .chain(outcome.tail().iter().cloned())
-        .map(|line| fitted(&line, width))
+        .map(|line| fit.fitted(&line))
         .fold(row, Row::with_note);
     let cursor = outcome.cursor();
     let name = outcome.process();
     let next_step = match status {
         WaitStatus::Matched | WaitStatus::Stopped => None,
-        WaitStatus::Waiting => keep_waiting(name, project, home, outcome.until(), *cursor),
-        WaitStatus::NotRunning => start_it(name, project, home),
-        WaitStatus::Exited => see_output(name, project, home),
-        WaitStatus::Crashed => see_why(name, project, home),
-        WaitStatus::ReadyTimeout => see_why_not_ready(name, project, home),
+        WaitStatus::Waiting => steps.keep_waiting(name, outcome.until(), *cursor),
+        WaitStatus::NotRunning => steps.start_it(name),
+        WaitStatus::Exited => steps.see_output(name),
+        WaitStatus::Crashed => steps.see_why(name),
+        WaitStatus::ReadyTimeout => steps.see_why_not_ready(name),
     };
     Report::new(CommandName::Wait.invocation(), vec![
         row,
@@ -145,7 +135,10 @@ pub fn wait_rows(
 mod tests {
     use std::{cell::Cell, path::PathBuf, thread};
 
-    use muster_domain::value::{ProcessName, ProjectName, ProjectRoot};
+    use muster_domain::{
+        project::Project,
+        value::{ProcessName, ProjectName, ProjectRoot},
+    };
     use muster_protocol::service::{MatchedLine, StateGoal};
 
     use super::*;
@@ -257,19 +250,39 @@ mod tests {
 
         insta::assert_snapshot!(format!(
             "{}\n---\n{}\n---\n{}",
-            plain(&wait_rows(&crashed, None, None, WIDE)),
-            plain(&wait_rows(&matched, None, None, WIDE)),
-            plain(&wait_rows(&timed_out, Some(&shop), None, WIDE))
+            plain(&wait_rows(
+                &crashed,
+                NextSteps::new(None, None),
+                LineFit::of_width(WIDE)
+            )),
+            plain(&wait_rows(
+                &matched,
+                NextSteps::new(None, None),
+                LineFit::of_width(WIDE)
+            )),
+            plain(&wait_rows(
+                &timed_out,
+                NextSteps::new(Some(&shop), None),
+                LineFit::of_width(WIDE)
+            ))
         ));
         assert!(
-            plain(&wait_rows(&crashed, Some(&shop), None, WIDE))
-                .ends_with("Run muster logs -p shop api to see why it failed.")
+            plain(&wait_rows(
+                &crashed,
+                NextSteps::new(Some(&shop), None),
+                LineFit::of_width(WIDE)
+            ))
+            .ends_with("Run muster logs -p shop api to see why it failed.")
         );
         let last = |status| {
-            plain(&wait_rows(&outcome(status, 0), None, None, WIDE))
-                .lines()
-                .last()
-                .map(str::to_string)
+            plain(&wait_rows(
+                &outcome(status, 0),
+                NextSteps::new(None, None),
+                LineFit::of_width(WIDE),
+            ))
+            .lines()
+            .last()
+            .map(str::to_string)
         };
         assert_eq!(
             last(WaitStatus::NotRunning).as_deref(),
@@ -284,10 +297,14 @@ mod tests {
             Some("Run muster logs api to see why it is not ready.")
         );
         assert!(
-            plain(&wait_rows(&crashed, None, None, NARROW))
-                .lines()
-                .filter(|line| line.starts_with(NOTE_INDENT))
-                .all(|line| line.chars().count() <= NARROW + NOTE_INDENT.len()),
+            plain(&wait_rows(
+                &crashed,
+                NextSteps::new(None, None),
+                LineFit::of_width(NARROW)
+            ))
+            .lines()
+            .filter(|line| line.starts_with(NOTE_INDENT))
+            .all(|line| line.chars().count() <= NARROW + NOTE_INDENT.len()),
             "a tail line is cut to the width"
         );
     }

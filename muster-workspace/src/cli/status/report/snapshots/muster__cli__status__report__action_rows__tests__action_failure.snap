@@ -1,0 +1,10 @@
+---
+source: muster-workspace/src/cli/status/report/action_rows.rs
+expression: rendered
+---
+/home/me/shop
+■ infra  failed  exit 1
+  Conflict. The container name "/pubsub-emulator" is already in use by…
+other notices, about processes this command did not touch:
+▲ cron   failed  signal SIGKILL
+Run muster logs infra to see why it failed.

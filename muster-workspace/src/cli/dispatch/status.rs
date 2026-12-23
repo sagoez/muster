@@ -18,12 +18,7 @@ use crate::cli::{
         report::{NOTE_INDENT, print_note},
     },
     status::{
-        failure_reason::FailureReason,
-        output,
-        ps_context::PsContext,
-        ps_lines::render_lines,
-        ps_shape::PsShape,
-        reason_read::{failure_reasons, reason_width},
+        FailureReason, LineFit, NoticeList, PsContext, PsLines, PsShape, PsTable, ReasonReader,
     },
 };
 
@@ -84,13 +79,15 @@ impl Dispatcher<'_> {
                 let views: Vec<ProjectView> = statuses.iter().map(ProjectView::from).collect();
                 print_result(json, &views, |_| {
                     if shape.wide() {
-                        emit_line(&output::render_wide(
-                            &statuses,
-                            shape.all(),
-                            &stacks,
-                            &unread,
-                            shape.commands(),
-                        ));
+                        emit_line(
+                            &PsTable::builder()
+                                .statuses(&statuses)
+                                .shape(shape)
+                                .stacks(&stacks)
+                                .unread(&unread)
+                                .build()
+                                .render(),
+                        );
                         return;
                     }
                     let context = PsContext::builder()
@@ -102,7 +99,7 @@ impl Dispatcher<'_> {
                         .home(BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
                         .now(SystemTime::now())
                         .build();
-                    emit_line(&render_lines(&statuses, &context));
+                    emit_line(&PsLines::new(&statuses, &context).render());
                 });
             },
             Err(error) => fail_command(json, &error),
@@ -147,7 +144,7 @@ impl Dispatcher<'_> {
         client: &ServiceClient,
         statuses: &[ProjectStatus],
     ) -> Vec<FailureReason> {
-        let width = reason_width(&Term::stdout(), NOTE_INDENT.len());
+        let fit = LineFit::on_terminal(&Term::stdout(), NOTE_INDENT.len());
         statuses
             .iter()
             .flat_map(|status| {
@@ -155,7 +152,12 @@ impl Dispatcher<'_> {
                     .processes()
                     .iter()
                     .filter(|process| Health::of_process(process) == Health::Failed);
-                failure_reasons(client, status.project(), failed, width)
+                ReasonReader::builder()
+                    .client(client)
+                    .project(status.project())
+                    .fit(fit)
+                    .build()
+                    .reasons(failed)
             })
             .collect()
     }
@@ -208,11 +210,14 @@ impl Dispatcher<'_> {
                     .map(|notice| NoticeView::for_project(notice, &project))
                     .collect();
                 print_result(json, &views, |_| {
-                    Self::show(&output::notices_rows(
-                        &project,
-                        log.notices(),
-                        SystemTime::now(),
-                    ));
+                    Self::show(
+                        &NoticeList::builder()
+                            .project(&project)
+                            .notices(log.notices())
+                            .now(SystemTime::now())
+                            .build()
+                            .report(),
+                    );
                 });
                 if !log.service_running() {
                     print_note(NO_SERVICE_NOTICES);

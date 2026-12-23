@@ -12,7 +12,10 @@ use typed_builder::TypedBuilder;
 use crate::service::{
     batch::state_goal::QUICK_EXIT_WINDOW,
     ports::port_block::PortBlock,
-    status::{last_exit::LastExit, process_usage::ProcessUsage, stack_url::StackUrl},
+    status::{
+        exit_reason::ExitReason, last_exit::LastExit, process_usage::ProcessUsage,
+        stack_url::StackUrl,
+    },
 };
 
 /// What `ps` shows for one supervised process.
@@ -72,5 +75,12 @@ impl ProcessStatus {
     pub fn in_quick_exit_window(&self) -> bool {
         self.state == ProcessState::Running
             && self.uptime.is_some_and(|uptime| uptime < QUICK_EXIT_WINDOW)
+    }
+
+    /// Whether its last run never launched, so it logged nothing.
+    pub fn never_launched(&self) -> bool {
+        self.last_exit
+            .as_ref()
+            .is_some_and(|exit| exit.reason() == ExitReason::FailedToStart)
     }
 }

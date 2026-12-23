@@ -10,8 +10,9 @@ use super::guarded::lock;
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Delivery, EntryPage, EntryPosition, Message, MessageKind, Outgoing, Reach,
-        SeenAgent, Sent, SentMessage, WAKE_CLAIM_LIFETIME, WakeAttempt, WakeRecord,
+        AgentId, Audience, Author, Delivery, EntryPage, EntryPosition, Message, MessageKind,
+        Outgoing, Reach, SeenAgent, Sent, SentMessage, WAKE_CLAIM_LIFETIME, WakeAttempt,
+        WakeRecord,
     },
     port::Mailbox,
     terminal_workspace::PaneAddress,
@@ -258,9 +259,13 @@ impl Mailbox for FakeMailbox {
             .build())
     }
 
-    fn has_unread(&self, recipient: &AgentId) -> Result<bool, ConfigError> {
+    fn unread_audience(&self, recipient: &AgentId) -> Result<Option<Audience>, ConfigError> {
         self.refusal()?;
-        Ok(!self.undelivered(recipient).is_empty())
+        Ok(self
+            .undelivered(recipient)
+            .iter()
+            .map(|message| *message.audience())
+            .min())
     }
 
     fn acknowledge(

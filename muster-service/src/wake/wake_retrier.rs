@@ -5,7 +5,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use muster_domain::{
-    coordination::{AgentId, MailArrival, Reach, WakeAttempt, WakeRecord, Woken},
+    coordination::{AgentId, Audience, MailArrival, Reach, WakeAttempt, WakeRecord, Woken},
     port::Mailbox,
     value::EpochSeconds,
 };
@@ -68,7 +68,7 @@ impl WakeRetrier {
             .into_iter()
             .filter(|wake| wake.reach() == Reach::MidTurn)
             .filter(|wake| wake.at().after(window) >= now)
-            .filter(|wake| Self::mail_waits_for(deps.mailbox.as_ref(), wake.recipient()))
+            .filter(|wake| Self::unread(deps.mailbox.as_ref(), wake.recipient()).is_some())
             .map(|wake| {
                 MailArrival::builder()
                     .recipient(wake.recipient().clone())
@@ -152,16 +152,20 @@ impl WakeRetrier {
     /// Tries `held` once; whether it is to be tried again.
     fn tried_again(held: &Pending, deps: &WakeDeps) -> bool {
         Instant::now() < held.until
-            && Self::mail_waits(deps.mailbox.as_ref(), &held.arrival)
-            && Self::retried(held, deps) == Woken::Busy
+            && Self::unread(deps.mailbox.as_ref(), held.arrival.recipient())
+                .is_some_and(|audience| Self::retried(held, audience, deps) == Woken::Busy)
     }
 
-    /// Wakes `held`'s agent again and logs how far it got unless it is still
+    /// Wakes `held`'s agent again for mail to `audience`, telling the user
+    /// when it cannot be prompted only for mail to it alone, and logs how far it got unless it is still
     /// mid-turn, which the send already logged, so a long wait fills the log
     /// with nothing new; a log that cannot be written leaves the wake as it
     /// was.
-    fn retried(held: &Pending, deps: &WakeDeps) -> Woken {
-        let woken = deps.waker.wake(&held.arrival);
+    fn retried(held: &Pending, audience: Audience, deps: &WakeDeps) -> Woken {
+        let woken = match audience {
+            Audience::One => deps.waker.wake(&held.arrival),
+            Audience::Project => deps.waker.prompt(&held.arrival),
+        };
         if woken != Woken::Busy {
             let _ = deps.mailbox.record_wake(
                 held.arrival.recipient(),
@@ -172,17 +176,11 @@ impl WakeRetrier {
         woken
     }
 
-    /// Whether `arrival`'s agent still has mail it has not read. A mailbox
-    /// that cannot be read counts as none, so a failing store ends the
-    /// retry.
-    fn mail_waits(mailbox: &dyn Mailbox, arrival: &MailArrival) -> bool {
-        Self::mail_waits_for(mailbox, arrival.recipient())
-    }
-
-    /// Whether `agent` has mail it has not read; a mailbox that cannot be
-    /// read counts as none.
-    fn mail_waits_for(mailbox: &dyn Mailbox, agent: &AgentId) -> bool {
-        mailbox.has_unread(agent).unwrap_or(false)
+    /// Who the mail `agent` has not read is for, none when it read it all. A
+    /// mailbox that cannot be read counts as none, so a failing store ends
+    /// the retry.
+    fn unread(mailbox: &dyn Mailbox, agent: &AgentId) -> Option<Audience> {
+        mailbox.unread_audience(agent).unwrap_or_default()
     }
 }
 
@@ -224,19 +222,46 @@ mod tests {
     fn mailbox(waiting: bool) -> Arc<FakeMailbox> {
         let mailbox = Arc::new(FakeMailbox::default());
         if waiting {
-            mailbox
-                .send(
-                    &Outgoing::builder()
-                        .sender(Author::human())
-                        .recipient(AgentId::exactly(AGENT).unwrap())
-                        .project(None)
-                        .body(MessageBody::try_new("hello").unwrap())
-                        .audience(Audience::One)
-                        .build(),
-                )
-                .unwrap();
+            mailbox.send(&outgoing(Audience::One)).unwrap();
         }
         mailbox
+    }
+
+    /// A message for [`AGENT`], written to `audience`.
+    fn outgoing(audience: Audience) -> Outgoing {
+        Outgoing::builder()
+            .sender(Author::human())
+            .recipient(AgentId::exactly(AGENT).unwrap())
+            .project(None)
+            .body(MessageBody::try_new("hello").unwrap())
+            .audience(audience)
+            .build()
+    }
+
+    /// While only a broadcast waits, a retry prompts the agent and never
+    /// tells the user; once a message to it alone waits too, it is a wake
+    /// like any other.
+    #[test]
+    fn a_retry_for_a_broadcast_alone_never_tells_the_user() {
+        let waker = Arc::new(RecordingWaker::default());
+        waker.reach(Woken::Busy);
+        let mailbox = mailbox(false);
+        mailbox.send(&outgoing(Audience::Project)).unwrap();
+        let deps = WakeDeps::builder()
+            .waker(waker.clone())
+            .mailbox(mailbox.clone())
+            .build();
+        let mut pending = Vec::new();
+        WakeRetrier::take(&mut pending, arrival(), AMPLE);
+
+        WakeRetrier::try_all(&mut pending, &deps);
+        assert_eq!(waker.prompted(), [arrival()]);
+        assert!(waker.woken().is_empty());
+
+        mailbox.send(&outgoing(Audience::One)).unwrap();
+        WakeRetrier::try_all(&mut pending, &deps);
+        assert_eq!(waker.prompted().len(), 1);
+        assert_eq!(waker.woken(), [arrival()]);
     }
 
     /// A retrier over `waker` and `mailbox`, trying every [`TICK`] for

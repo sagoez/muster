@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use muster_domain::{
-    coordination::{AgentId, SentMessage},
+    coordination::{AgentId, Audience, SentMessage},
     port::Mailbox,
     value::{EpochSeconds, ONE_HOUR},
 };
@@ -63,12 +63,15 @@ impl UnreadSent {
         Self::of(&sent, now)
     }
 
-    /// The recipients among `sent` still unread past [`UNREAD_AFTER`].
+    /// The recipients among `sent` still unread past [`UNREAD_AFTER`]. A
+    /// broadcast's copies are left out: many go to sessions already ended,
+    /// and naming those would crowd out an agent written to alone.
     fn of(sent: &[SentMessage], now: EpochSeconds) -> Self {
         Self {
             recipients: sent
                 .iter()
                 .filter(|message| !message.read())
+                .filter(|message| *message.message().audience() == Audience::One)
                 .filter(|message| message.message().sent_at().after(UNREAD_AFTER) <= now)
                 .map(|message| message.message().recipient().to_string())
                 .collect(),
@@ -97,7 +100,7 @@ impl UnreadSent {
 
 #[cfg(test)]
 mod tests {
-    use muster_domain::coordination::{Audience, MessageBody, Outgoing, testing::FakeMailbox};
+    use muster_domain::coordination::{MessageBody, Outgoing, testing::FakeMailbox};
 
     use super::*;
 
@@ -119,15 +122,37 @@ mod tests {
         mailbox
     }
 
-    /// A message from [`SENDER`] to the agent `to`.
+    /// A message from [`SENDER`] to the agent `to` alone.
     fn outgoing(to: &str) -> Outgoing {
+        addressed(to, Audience::One)
+    }
+
+    /// A message from [`SENDER`] to the agent `to`, sent to `audience`.
+    fn addressed(to: &str, audience: Audience) -> Outgoing {
         Outgoing::builder()
             .sender(sender().author())
             .recipient(AgentId::exactly(to).unwrap())
             .project(None)
             .body(MessageBody::try_new("hello").unwrap())
-            .audience(Audience::One)
+            .audience(audience)
             .build()
+    }
+
+    /// Unread copies of a broadcast name no one, so they never hide an agent
+    /// written to alone.
+    #[test]
+    fn a_broadcast_left_unread_names_no_one() {
+        let mailbox = sent_one();
+        for copy in 0..NAMED_MAX {
+            let ended = format!("agent-{copy}");
+            mailbox.send(&addressed(&ended, Audience::Project)).unwrap();
+        }
+        let old = EpochSeconds::new(UNREAD_AFTER.as_secs());
+
+        let note = UnreadSent::found(&mailbox, &sender(), old).note().unwrap();
+
+        assert!(note.contains(RECIPIENT), "{note}");
+        assert!(!note.contains("agent-"), "{note}");
     }
 
     /// A sender with more messages than one page still has an unread one

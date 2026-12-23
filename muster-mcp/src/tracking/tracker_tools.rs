@@ -25,8 +25,8 @@ impl MusterMcp {
         description = "Link a todo to an existing issue of the tracker the user connected this \
             project to (tracker_status shows it), so its ledger entries of kind <sent-ledger-kinds>, \
             those already recorded included, are posted as comments on the issue, \
-            where everyone who can read the issue reads them. Link one only when the user asked \
-            for that issue or it is plainly the todo's. Entries are sent in the background. \
+            where everyone who can read the issue reads them. Link one only when the user named \
+            that issue for the work or the branch carries its key, never by a similar title. Entries are sent in the background. \
             Returns {todo, issue, url, sent, waiting, refused, failure}; \
             failure says why the newest entry that failed did."
     )]
@@ -84,8 +84,8 @@ impl MusterMcp {
         description = "Show where this project's ledger is sent: {tracker: {kind, site, team, \
             paused}, links: [{todo, issue, url, sent, waiting, refused, failure}]}. site is null for a \
             tracker with one address. tracker is null when \
-            the ledger stays on this machine; only the user connects one, with `muster tracker \
-            connect`. paused says why nothing is sent until the user fixes it and runs `muster \
+            the ledger stays on this machine; when the user asks to connect one, run `muster \
+            tracker connect` in a shell. paused says why nothing is sent until the user fixes it and runs `muster \
             tracker resume`."
     )]
     pub(super) async fn tracker_status(

@@ -1,8 +1,11 @@
 use std::{cmp::Ordering, path::PathBuf};
 
 use getset::Getters;
+use muster_domain::constants::APP_VERSION;
 use muster_protocol::service::ServiceVersion;
 use typed_builder::TypedBuilder;
+
+use crate::failure::client_error::ClientError;
 
 /// A service that answered a client's hello: its version, and the binary it
 /// runs when it is new enough to say.
@@ -23,6 +26,31 @@ impl RunningService {
         self.version
             .as_ref()
             .map_or(Ordering::Greater, |theirs| ours.cmp(theirs))
+    }
+
+    /// The refusal to use this service, one of another version that a call
+    /// which never replaces one found: newer as `connect` names it, or older.
+    pub(crate) fn refused(self) -> ClientError {
+        if self.compared_with(&ServiceVersion::current()) == Ordering::Less {
+            return self.refused_as_newer();
+        }
+        ClientError::ServiceOlder {
+            ours: APP_VERSION.to_string(),
+            theirs: self.version.as_ref().map(ToString::to_string),
+        }
+    }
+
+    /// The refusal to use this service, a newer one.
+    pub(crate) fn refused_as_newer(self) -> ClientError {
+        ClientError::ServiceNewer {
+            ours: APP_VERSION.to_string(),
+            theirs: self
+                .version
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            binary: self.binary,
+        }
     }
 }
 

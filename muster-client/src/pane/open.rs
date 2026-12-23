@@ -14,11 +14,7 @@ use muster_protocol::service::{ServiceRequest, ServiceResponse};
 use shlex::Quoter;
 
 use crate::{
-    connect::{
-        asked::Asked,
-        service_access::ServiceAccess,
-        service_client::{ServiceClient, other_version},
-    },
+    connect::{asked::Asked, service_access::ServiceAccess, service_client::ServiceClient},
     failure::client_error::ClientError,
     pane::{open_request::OpenRequest, open_view::OpenView},
     startup::this_binary::runnable,
@@ -128,7 +124,7 @@ pub fn unopenable_here(
     match service.ask_if_running(&request) {
         Ok(Asked::Answered(ServiceResponse::Located(_))) => ClientError::NoWorkspace,
         Ok(Asked::Answered(other)) => ClientError::unexpected(other, project, Some(name)),
-        Ok(Asked::OtherVersion(running)) => other_version(running),
+        Ok(Asked::OtherVersion(running)) => running.refused(),
         Ok(Asked::Starting | Asked::Absent) => ClientError::NotRunning(name.clone()),
         Err(error) => error,
     }

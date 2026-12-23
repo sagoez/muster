@@ -18,6 +18,12 @@ pub enum WorktreeVerdict {
     /// It has commits no remote holds.
     #[strum(message = "has commits no remote holds")]
     Unpushed,
+    /// Git holds it locked, so it refuses to remove it.
+    #[strum(message = "git has it locked")]
+    Locked,
+    /// Its folder is gone, which `git worktree prune` clears.
+    #[strum(message = "its folder is gone; git worktree prune clears it")]
+    Missing,
     /// Clean and pushed, but a process runs inside it, such as an agent
     /// working there.
     #[strum(message = "a process runs inside it")]

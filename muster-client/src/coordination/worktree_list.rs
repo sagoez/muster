@@ -14,7 +14,7 @@ pub struct WorktreeEntry {
     /// The branch it has checked out, none when detached.
     #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<String>,
-    /// main, safe, dirty, unpushed or in-use.
+    /// main, safe, dirty, unpushed, locked, missing or in-use.
     verdict: String,
 }
 
@@ -26,11 +26,24 @@ pub struct WorktreeList {
     worktrees: Vec<WorktreeEntry>,
     /// The worktrees this run removed.
     removed: Vec<PathBuf>,
+    /// The worktrees this run could not remove, with git's reason.
+    failed: Vec<RemovalFailure>,
+}
+
+/// A worktree git refused to remove.
+#[derive(Debug, Serialize, Getters, TypedBuilder)]
+#[getset(get = "pub")]
+pub struct RemovalFailure {
+    /// Where it is checked out.
+    path: PathBuf,
+    /// What git said.
+    error: String,
 }
 
 impl WorktreeList {
-    /// The list `worktrees` make, after `removed` were removed.
-    pub fn of(worktrees: &[Worktree], removed: Vec<PathBuf>) -> Self {
+    /// The list `worktrees` make, after `removed` were removed and `failed`
+    /// could not be.
+    pub fn of(worktrees: &[Worktree], removed: Vec<PathBuf>, failed: Vec<RemovalFailure>) -> Self {
         Self::builder()
             .worktrees(
                 worktrees
@@ -45,6 +58,7 @@ impl WorktreeList {
                     .collect(),
             )
             .removed(removed)
+            .failed(failed)
             .build()
     }
 }

@@ -5,7 +5,7 @@ use strum::EnumMessage;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumIter, EnumMessage)]
 pub(super) enum GitCall {
     /// Lists every worktree of the repository.
-    #[strum(message = "worktree list --porcelain")]
+    #[strum(message = "worktree list --porcelain -z")]
     List,
     /// Lists what a worktree has changed or not tracked.
     #[strum(message = "status --porcelain")]

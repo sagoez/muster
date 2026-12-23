@@ -9,6 +9,9 @@ use crate::{
     worktree::{Worktree, WorktreeError},
 };
 
+/// What the fake says when it refuses a removal.
+const REFUSAL: &str = "refused";
+
 /// A [`Worktrees`] that lists the worktrees it was given, whatever the
 /// project, and remembers the removals asked of it.
 #[derive(Debug, Default)]
@@ -17,6 +20,8 @@ pub struct FakeWorktrees {
     worktrees: Vec<Worktree>,
     /// The paths removed, oldest first.
     removed: Mutex<Vec<PathBuf>>,
+    /// The paths whose removal is refused.
+    refusing: Vec<PathBuf>,
 }
 
 impl FakeWorktrees {
@@ -25,7 +30,15 @@ impl FakeWorktrees {
         Self {
             worktrees,
             removed: Mutex::default(),
+            refusing: Vec::new(),
         }
+    }
+
+    /// This fake, refusing to remove `path` as git refuses a locked one.
+    #[must_use]
+    pub fn refusing(mut self, path: PathBuf) -> Self {
+        self.refusing.push(path);
+        self
     }
 
     /// The paths removed so far, oldest first.
@@ -43,6 +56,9 @@ impl Worktrees for FakeWorktrees {
     }
 
     fn remove(&self, _root: &ProjectRoot, path: &Path) -> Result<(), WorktreeError> {
+        if self.refusing.iter().any(|refused| refused == path) {
+            return Err(WorktreeError::Git(REFUSAL.to_string()));
+        }
         self.removed
             .lock()
             .map_err(|error| WorktreeError::Git(error.to_string()))?

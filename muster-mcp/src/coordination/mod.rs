@@ -5,4 +5,4 @@ mod entries;
 mod locks;
 mod todos;
 
-pub(crate) use coordination_tools::{todo_id_in, unknown_todo};
+pub(crate) use coordination_tools::unknown_todo;

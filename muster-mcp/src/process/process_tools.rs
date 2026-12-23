@@ -9,14 +9,10 @@ use muster_client::{
 };
 use muster_domain::{
     config::ConfigError,
-    process::PatternKind,
     project::Project,
-    value::{OutputCursor, ProcessName, ProcessRef, refused_name},
+    value::{ProcessName, ProcessRef, refused_name},
 };
 use muster_protocol::{
-    holder::{
-        ByteLimit, LineFilter, LineLimit, LineMatcher, LogQuery, MAX_LOG_BYTES, MAX_LOG_LINES,
-    },
     service::{ProcessAction, ServiceRequest, WaitOutcome, WaitSpec},
     workspace_request::WorkspaceRequest,
 };
@@ -28,11 +24,8 @@ use serde::Serialize;
 use crate::{
     process::{
         definition::{
-            added_view::AddedView,
-            changed_view::ChangedView,
-            process_add_arg::ProcessAddArg,
-            process_fields::{invalid, process_name},
-            process_set_arg::ProcessSetArg,
+            added_view::AddedView, changed_view::ChangedView, process_add_arg::ProcessAddArg,
+            process_fields::process_name, process_set_arg::ProcessSetArg,
             removal_view::RemovalView,
         },
         io::{
@@ -49,30 +42,28 @@ use crate::{
         name_arg::NameArg,
     },
     result::{
-        alerted::Alerted, registered::Registered, tool_error::ToolError, tool_result::ToolResult,
+        alerted::Alerted,
+        registered::Registered,
+        standing::Standing,
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
     },
     runtime::{
         ToolName,
         arg_field::ArgField,
-        bounds::{CALL_BOUND, DEFAULT_WAIT, wait_bound},
+        bounds::{CALL_BOUND, DEFAULT_WAIT},
         progress::with_progress,
-        server::{MusterMcp, rendered, structured, unheard},
+        server::MusterMcp,
     },
     stack::events::alerts_view::AlertsView,
 };
 
 /// Carriage return that submits a line typed into a terminal.
 const ENTER: char = '\r';
-/// What `regex` needs beside it.
-const REGEX_NEEDS_GREP: &str = "regex only together with grep";
-/// What `grep` cannot be combined with.
-const GREP_OR_ERRORS: &str = "grep or errors_only, not both";
 /// How a removal whose report names no process is described.
 const REMOVAL_UNREPORTED: &str = "a removal report naming no process";
 /// How a control answer carrying neither a report nor a wait is described.
 const CONTROL_UNREPORTED: &str = "a control answer with no report";
-/// The form a line or byte limit is written in, followed by its maximum.
-const LIMIT_FORM: &str = "a number from 1 to ";
 
 /// The process reference an agent typed as `name`.
 ///
@@ -83,16 +74,6 @@ pub(crate) fn reference(name: &str) -> Result<ProcessRef, ToolError> {
         name: refused_name(name),
         problem: error.into(),
     })
-}
-
-/// The output cursor an agent typed as `raw`, refused as the field `field`.
-///
-/// # Errors
-/// Returns the caller's mistake for a malformed cursor.
-fn output_cursor(field: ArgField, raw: Option<&str>) -> Result<Option<OutputCursor>, ToolError> {
-    raw.map(str::parse::<OutputCursor>)
-        .transpose()
-        .map_err(|reason| ToolError::InvalidField { field, reason })
 }
 
 /// The process of `project` an agent named `name`.
@@ -116,9 +97,9 @@ pub(crate) fn resolved(
 fn waited<View: Serialize>(view: View, outcome: &WaitOutcome, alerts: &AlertsView) -> ToolResult {
     let failed = outcome.status().is_failure();
     if failed && !outcome.tail().is_empty() {
-        return rendered(tail_text(outcome), view, alerts, failed);
+        return Alerted::of(view, alerts).rendered(tail_text(outcome), Standing::from(failed));
     }
-    structured(&Alerted::of(view, alerts), failed)
+    Alerted::of(view, alerts).flagged(Standing::from(failed))
 }
 
 #[tool_router(router = process_router, vis = "pub(crate)")]
@@ -218,7 +199,7 @@ impl MusterMcp {
         Parameters(arg): Parameters<ProcessLogsArg>,
     ) -> ToolResult {
         let name = reference(arg.name())?;
-        let query = log_query(&arg)?;
+        let query = arg.query()?;
         let (view, alerts) = self
             .ask(arg.project().clone(), move |client, project| {
                 client
@@ -226,7 +207,7 @@ impl MusterMcp {
                     .log_slice(ProcessNames::pick(project, &name), &query)
             })
             .await?;
-        rendered(log_text(&view), &view, &alerts, false)
+        Alerted::of(&view, &alerts).rendered(log_text(&view), Standing::Answered)
     }
 
     /// Reads a process's visible screen.
@@ -249,7 +230,7 @@ impl MusterMcp {
             .process(read.name().clone())
             .screen(screen.clone())
             .build();
-        rendered(screen, view, &alerts, false)
+        Alerted::of(view, &alerts).rendered(screen, Standing::Answered)
     }
 
     /// Types text into a process's terminal.
@@ -286,10 +267,10 @@ impl MusterMcp {
                     .expect_ok(client.send(&request)?, Some(&name))?)
             })
             .await?;
-        structured(
-            &Alerted::of(SentView::builder().sent(true).build(), &alerts),
-            false,
-        )
+        structured(&Alerted::of(
+            SentView::builder().sent(true).build(),
+            &alerts,
+        ))
     }
 
     /// Adds a process to a project's stack.
@@ -343,10 +324,10 @@ impl MusterMcp {
             .project(ProjectIdentityView::from(project))
             .process(DefinitionView::for_agent(&spec))
             .build();
-        structured(
-            &Registered::of(view, registration.newly_registered().then_some(project)),
-            false,
-        )
+        structured(&Registered::of(
+            view,
+            registration.newly_registered().then_some(project),
+        ))
     }
 
     /// Changes fields of a process in a project's stack.
@@ -400,7 +381,7 @@ impl MusterMcp {
             .changed(applied.changed())
             .running(running)
             .build();
-        structured(&view, false)
+        structured(&view)
     }
 
     /// Removes a process from a project's stack.
@@ -450,7 +431,7 @@ impl MusterMcp {
                         .ok_or(ToolError::Client(ClientError::UnexpectedAnswer(
                             REMOVAL_UNREPORTED,
                         )))?;
-                let heard = unheard(&alerts, &client, &project);
+                let heard = alerts.unheard(&client, &project);
                 Ok((project, removed, heard))
             })
             .await?;
@@ -458,7 +439,7 @@ impl MusterMcp {
             .project(ProjectIdentityView::from(&project))
             .removed(removed)
             .build();
-        structured(&Alerted::of(view, &heard), false)
+        structured(&Alerted::of(view, &heard))
     }
 }
 
@@ -471,7 +452,7 @@ impl MusterMcp {
     /// fault of a service that cannot be reached.
     pub(super) async fn control(&self, arg: ControlArg, action: ProcessAction) -> ToolResult {
         let name = reference(arg.name())?;
-        let bound = wait_bound(ArgField::TimeoutS, arg.timeout_s(), DEFAULT_WAIT)?;
+        let bound = ArgField::TimeoutS.wait_bound(arg.timeout_s(), DEFAULT_WAIT)?;
         let wait: Option<WaitSpec> = arg
             .wait()
             .as_ref()
@@ -511,10 +492,7 @@ impl MusterMcp {
         let report = report.ok_or(ToolError::Client(ClientError::UnexpectedAnswer(
             CONTROL_UNREPORTED,
         )))?;
-        structured(
-            &Alerted::of(ControlView::from(&report), &alerts),
-            report.failed(),
-        )
+        Alerted::of(ControlView::from(&report), &alerts).flagged(Standing::from(report.failed()))
     }
 
     /// What `process_wait` does, without its progress notifications.
@@ -531,12 +509,8 @@ impl MusterMcp {
                     .map(|until: &ConditionArg| until.condition(ArgField::Until))
                     .transpose()?,
             )
-            .since(output_cursor(ArgField::Since, arg.since().as_deref())?)
-            .timeout(wait_bound(
-                ArgField::TimeoutS,
-                arg.timeout_s(),
-                DEFAULT_WAIT,
-            )?)
+            .since(ArgField::Since.output_cursor(arg.since().as_deref())?)
+            .timeout(ArgField::TimeoutS.wait_bound(arg.timeout_s(), DEFAULT_WAIT)?)
             .build();
         let (outcome, alerts) = self
             .ask(arg.project().clone(), move |client, project| {
@@ -545,68 +519,6 @@ impl MusterMcp {
             })
             .await?;
         waited(AgentWaitView::from(&outcome), &outcome, &alerts)
-    }
-}
-
-/// The log read `arg` asks for.
-///
-/// # Errors
-/// Returns the caller's mistake for a malformed cursor, a limit out of
-/// range, or a filter out of form.
-fn log_query(arg: &ProcessLogsArg) -> Result<LogQuery, ToolError> {
-    let lines = arg
-        .lines()
-        .map(|lines| {
-            LineLimit::try_new(lines).map_err(|_| {
-                invalid(
-                    ArgField::Lines,
-                    &format!("{LIMIT_FORM}{MAX_LOG_LINES}"),
-                    &lines.to_string(),
-                )
-            })
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let max_bytes = arg
-        .max_bytes()
-        .map(|bytes| {
-            ByteLimit::try_new(bytes).map_err(|_| {
-                invalid(
-                    ArgField::MaxBytes,
-                    &format!("{LIMIT_FORM}{MAX_LOG_BYTES}"),
-                    &bytes.to_string(),
-                )
-            })
-        })
-        .transpose()?
-        .unwrap_or_default();
-    Ok(LogQuery::builder()
-        .since(output_cursor(ArgField::Since, arg.since().as_deref())?)
-        .lines(lines)
-        .filter(log_filter(arg)?)
-        .max_bytes(max_bytes)
-        .build())
-}
-
-/// The lines `arg` keeps.
-///
-/// # Errors
-/// Returns the caller's mistake for a regex without grep, grep together
-/// with errors_only, or a pattern out of form.
-fn log_filter(arg: &ProcessLogsArg) -> Result<LineFilter, ToolError> {
-    let regex = arg.regex().unwrap_or(false);
-    let errors_only = arg.errors_only().unwrap_or(false);
-    match arg.grep() {
-        Some(grep) if errors_only => Err(invalid(ArgField::Grep, GREP_OR_ERRORS, grep)),
-        Some(grep) => LineMatcher::of_text(grep, PatternKind::of_regex(regex))
-            .map(LineFilter::Grep)
-            .map_err(|source| ToolError::InvalidPattern {
-                field: ArgField::Grep,
-                source,
-            }),
-        None if regex => Err(invalid(ArgField::Regex, REGEX_NEEDS_GREP, "true")),
-        None if errors_only => Ok(LineFilter::ErrorsOnly),
-        None => Ok(LineFilter::All),
     }
 }
 
@@ -619,6 +531,7 @@ mod tests {
         process::ProcessIcon,
         value::{COMMAND_MAX_CHARS, DESCRIPTION_MAX_CHARS, ProcessName},
     };
+    use muster_protocol::holder::LineFilter;
     use rmcp::model::ErrorCode;
     use serde_json::Value;
 
@@ -1282,26 +1195,30 @@ mod tests {
     /// and reads each filter otherwise.
     #[test]
     fn the_log_filter_reads_one_filter() {
-        assert!(log_filter(&logs(serde_json::json!({ "name": "w", "regex": true }))).is_err());
         assert!(
-            log_filter(&logs(
-                serde_json::json!({ "name": "w", "grep": "x", "errors_only": true })
-            ))
-            .is_err()
+            logs(serde_json::json!({ "name": "w", "regex": true }))
+                .filter()
+                .is_err()
+        );
+        assert!(
+            logs(serde_json::json!({ "name": "w", "grep": "x", "errors_only": true }))
+                .filter()
+                .is_err()
         );
         assert!(matches!(
-            log_filter(&logs(
-                serde_json::json!({ "name": "w", "errors_only": true })
-            ))
-            .unwrap(),
+            logs(serde_json::json!({ "name": "w", "errors_only": true }))
+                .filter()
+                .unwrap(),
             LineFilter::ErrorsOnly
         ));
         assert!(matches!(
-            log_filter(&logs(serde_json::json!({ "name": "w", "grep": "GET" }))).unwrap(),
+            logs(serde_json::json!({ "name": "w", "grep": "GET" }))
+                .filter()
+                .unwrap(),
             LineFilter::Grep(_)
         ));
         assert!(matches!(
-            log_filter(&logs(serde_json::json!({ "name": "w" }))).unwrap(),
+            logs(serde_json::json!({ "name": "w" })).filter().unwrap(),
             LineFilter::All
         ));
     }

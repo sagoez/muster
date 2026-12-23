@@ -23,13 +23,15 @@ use crate::{
         message_broadcast_arg::MessageBroadcastArg, message_list_arg::MessageListArg,
         message_send_arg::MessageSendArg,
     },
-    process::definition::process_fields::invalid,
-    result::{tool_error::ToolError, tool_result::ToolResult},
+    result::{
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
+    },
     runtime::{
         arg_field::ArgField,
         bounds::{entry_cursor, page_size},
         mcp_deps::McpDeps,
-        server::{MusterMcp, structured},
+        server::MusterMcp,
     },
 };
 
@@ -39,7 +41,7 @@ use crate::{
 /// # Errors
 /// Returns the caller's mistake for a name no agent could have.
 fn recipient(to: &str) -> Result<AgentId, ToolError> {
-    AgentId::exactly(to).ok_or_else(|| invalid(ArgField::To, &MailForm::Agent.to_string(), to))
+    AgentId::exactly(to).ok_or_else(|| ArgField::To.invalid(&MailForm::Agent.to_string(), to))
 }
 
 /// The message an agent typed as `body`.
@@ -53,17 +55,40 @@ fn message_body(body: &str) -> Result<MessageBody, ToolError> {
             MessageBodyError::Blank => MailForm::Blank.to_string(),
             MessageBodyError::TooLong => MailForm::bytes(body.trim().len()),
         };
-        invalid(ArgField::Body, &MailForm::body_form(), &found)
+        ArgField::Body.invalid(&MailForm::body_form(), &found)
     })
 }
 
-/// The project this server runs in, when it is registered: where a message
-/// is sent from, or an agent seen in. Anything else, a store failure
-/// included, is none, as it only labels the message.
-fn home(deps: &McpDeps) -> Option<ProjectRoot> {
-    deps.project(None)
-        .ok()
-        .map(|project| project.root().clone())
+impl McpDeps {
+    /// The project this server runs in, when it is registered: where a message
+    /// is sent from, or an agent seen in. Anything else, a store failure
+    /// included, is none, as it only labels the message.
+    fn home(&self) -> Option<ProjectRoot> {
+        self.project(None)
+            .ok()
+            .map(|project| project.root().clone())
+    }
+
+    /// `body` carrying the image at `image`, when one is given, until its
+    /// message is stored.
+    ///
+    /// # Errors
+    /// Returns the caller's mistake for a relative path, which would be read
+    /// from this server's folder and not the agent's, a file that is no readable
+    /// image or a body that leaves no room to name it, or a copy that failed.
+    fn enclosed(
+        &self,
+        body: MessageBody,
+        image: Option<&Path>,
+    ) -> Result<Enclosure<'_>, ToolError> {
+        if let Some(relative) = image.filter(|image| !image.is_absolute()) {
+            return Err(ArgField::Image.invalid(
+                &MailForm::AbsolutePath.to_string(),
+                &relative.display().to_string(),
+            ));
+        }
+        Ok(Enclosure::of(self.mail_images().as_ref(), body, image)?)
+    }
 }
 
 #[tool_router(router = mail_router, vis = "pub(crate)")]
@@ -96,11 +121,11 @@ impl MusterMcp {
         let me = self.identity.author();
         let sent = self
             .blocking(move |deps| {
-                let enclosure = enclosed(deps, body, arg.image().as_deref())?;
+                let enclosure = deps.enclosed(body, arg.image().as_deref())?;
                 let message = Outgoing::builder()
                     .sender(me)
                     .recipient(to)
-                    .project(home(deps))
+                    .project(deps.home())
                     .body(enclosure.body().clone())
                     .audience(Audience::One)
                     .build();
@@ -111,7 +136,7 @@ impl MusterMcp {
                 Ok(MessageSent::of(message.recipient(), &sent))
             })
             .await?;
-        structured(&self.introduced(sent), false)
+        structured(&self.introduced(sent))
     }
 
     /// Sends every agent of a project a message.
@@ -136,10 +161,10 @@ impl MusterMcp {
         let report = self
             .blocking(move |deps| {
                 let target = deps.project(arg.project().as_deref())?.root().clone();
-                let enclosure = enclosed(deps, body, arg.image().as_deref())?;
+                let enclosure = deps.enclosed(body, arg.image().as_deref())?;
                 let broadcast = Broadcast::builder()
                     .sender(me)
-                    .origin(home(deps))
+                    .origin(deps.home())
                     .target(target)
                     .body(enclosure.body().clone())
                     .build();
@@ -155,7 +180,7 @@ impl MusterMcp {
                 Ok(BroadcastReport::from(&sent))
             })
             .await?;
-        structured(&self.introduced(report), false)
+        structured(&self.introduced(report))
     }
 
     /// Re-reads the messages sent to this agent.
@@ -181,7 +206,7 @@ impl MusterMcp {
                     .messages(Some(&me), after, limit.into_inner())?)
             })
             .await?;
-        structured(&MessagePage::of(&page), false)
+        structured(&MessagePage::of(&page))
     }
 
     /// Lists the messages this agent sent and whether each was read.
@@ -202,7 +227,7 @@ impl MusterMcp {
         let page = self
             .blocking(move |deps| Ok(deps.mailbox().sent_by(&me, after, limit.into_inner())?))
             .await?;
-        structured(&SentMessagePage::of(&page), false)
+        structured(&SentMessagePage::of(&page))
     }
 
     /// Lists the agents a message can reach.
@@ -226,31 +251,8 @@ impl MusterMcp {
                 .agents(seen.iter().map(AgentEntry::from).collect())
                 .you(self.identity.agent_id().to_string())
                 .build(),
-            false,
         )
     }
-}
-
-/// `body` carrying the image at `image`, when one is given, until its
-/// message is stored.
-///
-/// # Errors
-/// Returns the caller's mistake for a relative path, which would be read
-/// from this server's folder and not the agent's, a file that is no readable
-/// image or a body that leaves no room to name it, or a copy that failed.
-fn enclosed<'a>(
-    deps: &'a McpDeps,
-    body: MessageBody,
-    image: Option<&Path>,
-) -> Result<Enclosure<'a>, ToolError> {
-    if let Some(relative) = image.filter(|image| !image.is_absolute()) {
-        return Err(invalid(
-            ArgField::Image,
-            &MailForm::AbsolutePath.to_string(),
-            &relative.display().to_string(),
-        ));
-    }
-    Ok(Enclosure::of(deps.mail_images().as_ref(), body, image)?)
 }
 
 #[cfg(test)]

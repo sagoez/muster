@@ -1,29 +1,21 @@
 //! Reads the fields an agent passes to the stack-editing tools into domain
 //! values, naming the field and the accepted form on a refusal.
 
-use std::{collections::BTreeMap, fmt::Display, path::PathBuf, str::FromStr};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use muster_client::WorkingDirPlace;
 use muster_domain::{
     config::{ConfigError, DeclaredPorts, Environment, StartAfter},
     value::{
         COMMAND_MAX_CHARS, CommandLine, CommandLineError, DESCRIPTION_MAX_CHARS, Description,
-        DescriptionError, EnvName, EnvValue, LocalPort, MAX_STOP_GRACE, PORT_FORM, ProcessName,
-        ProjectRoot, StopGrace, ValueParseError, parse_choice, refused_name,
+        DescriptionError, EnvName, EnvValue, LocalPort, PORT_FORM, ProcessName, ProjectRoot,
+        refused_name,
     },
 };
 use serde_json::Number;
-use strum::IntoEnumIterator;
 
-use crate::{
-    process::definition::seconds_arg::SecondsArg, result::tool_error::ToolError,
-    runtime::arg_field::ArgField,
-};
+use crate::{result::tool_error::ToolError, runtime::arg_field::ArgField};
 
-/// The form a bounded text is written in, followed by its maximum.
-const LENGTH_FORM: &str = "at most ";
-/// The form a stop grace is written in, followed by its maximum.
-const STOP_GRACE_FORM: &str = "a positive number of seconds in whole milliseconds up to ";
 /// The form a working directory is written in.
 const WORKING_DIR_FORM: &str = "an existing directory inside the project root";
 /// The form a description is written in.
@@ -34,17 +26,6 @@ const AFTER_FORM: &str = "the name of a process in this project";
 const ENV_NAME_FORM: &str = "a non-empty name without '=' that does not start with MUSTER_";
 /// The form an environment variable value is written in.
 const ENV_VALUE_FORM: &str = "text without NUL bytes";
-
-/// The refusal of `found` as the field `field`, which accepts `expected`.
-pub(crate) fn invalid(field: ArgField, expected: &str, found: &str) -> ToolError {
-    ToolError::InvalidField {
-        field,
-        reason: ValueParseError::builder()
-            .expected(expected)
-            .found(found)
-            .build(),
-    }
-}
 
 /// The process name an agent typed as `raw`.
 ///
@@ -58,16 +39,6 @@ pub(crate) fn process_name(raw: &str) -> Result<ProcessName, ToolError> {
     })
 }
 
-/// The refusal of `text`, given as `field`, for running past `max`
-/// characters. Names the length, never echoes the text.
-pub(crate) fn too_long(field: ArgField, max: usize, text: &str) -> ToolError {
-    invalid(
-        field,
-        &format!("{LENGTH_FORM}{max} characters"),
-        &format!("{} characters", text.chars().count()),
-    )
-}
-
 /// The command an agent typed as `raw`.
 ///
 /// # Errors
@@ -77,7 +48,7 @@ pub(super) fn command(raw: &str) -> Result<CommandLine, ToolError> {
     CommandLine::try_new(raw.to_string()).map_err(|error| match error {
         CommandLineError::NotEmptyViolated => ToolError::EmptyCommand,
         CommandLineError::LenCharMaxViolated => {
-            too_long(ArgField::Command, COMMAND_MAX_CHARS, raw.trim())
+            ArgField::Command.too_long(COMMAND_MAX_CHARS, raw.trim())
         },
     })
 }
@@ -89,50 +60,11 @@ pub(super) fn command(raw: &str) -> Result<CommandLine, ToolError> {
 /// [`DESCRIPTION_MAX_CHARS`].
 pub(super) fn description(raw: &str) -> Result<Description, ToolError> {
     Description::try_new(raw.to_string()).map_err(|error| match error {
-        DescriptionError::NotEmptyViolated => invalid(ArgField::Description, DESCRIPTION_FORM, raw),
+        DescriptionError::NotEmptyViolated => ArgField::Description.invalid(DESCRIPTION_FORM, raw),
         DescriptionError::LenCharMaxViolated => {
-            too_long(ArgField::Description, DESCRIPTION_MAX_CHARS, raw.trim())
+            ArgField::Description.too_long(DESCRIPTION_MAX_CHARS, raw.trim())
         },
     })
-}
-
-/// The environment variable name an agent typed as `raw` in `field`.
-///
-/// # Errors
-/// Returns the refusal of a name the environment cannot hold or muster
-/// reserves.
-pub(super) fn env_name(field: ArgField, raw: &str) -> Result<EnvName, ToolError> {
-    EnvName::try_new(raw.to_string()).map_err(|_| invalid(field, ENV_NAME_FORM, raw))
-}
-
-/// The variables an agent passed as `vars` in `field`, in name order. Their
-/// caps are held by the write that stores them, which names the variable.
-///
-/// # Errors
-/// Returns the refusal of the first name or value the environment cannot
-/// hold.
-pub(super) fn env_vars(
-    field: ArgField,
-    vars: &BTreeMap<String, String>,
-) -> Result<Vec<(EnvName, EnvValue)>, ToolError> {
-    vars.iter()
-        .map(|(name, value)| {
-            let value = EnvValue::try_new(value.clone())
-                .map_err(|_| invalid(field, ENV_VALUE_FORM, value))?;
-            Ok((env_name(field, name)?, value))
-        })
-        .collect()
-}
-
-/// The environment an agent passed as `vars` in `field`.
-///
-/// # Errors
-/// Returns the refusals of [`env_vars`].
-pub(super) fn environment(
-    field: ArgField,
-    vars: &BTreeMap<String, String>,
-) -> Result<Environment, ToolError> {
-    Ok(Environment::of(env_vars(field, vars)?))
 }
 
 /// The ports an agent declared as `raw`.
@@ -148,7 +80,7 @@ pub(super) fn ports(raw: &[Number]) -> Result<DeclaredPorts, ToolError> {
                 .as_u64()
                 .and_then(|port| u16::try_from(port).ok())
                 .and_then(|port| LocalPort::try_new(port).ok())
-                .ok_or_else(|| invalid(ArgField::Ports, PORT_FORM, &number.to_string()))
+                .ok_or_else(|| ArgField::Ports.invalid(PORT_FORM, &number.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(DeclaredPorts::listed(ports)?)
@@ -164,39 +96,10 @@ pub(super) fn start_after(raw: &[String]) -> Result<StartAfter, ToolError> {
         .iter()
         .map(|target| {
             ProcessName::try_new(target)
-                .map_err(|_| invalid(ArgField::After, AFTER_FORM, &refused_name(target)))
+                .map_err(|_| ArgField::After.invalid(AFTER_FORM, &refused_name(target)))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(StartAfter::listed(names).map_err(ConfigError::from)?)
-}
-
-/// `raw` read as one of `T`'s kebab-case names in `field`.
-///
-/// # Errors
-/// Returns the refusal listing every accepted name.
-pub(crate) fn choice<T>(field: ArgField, raw: &str) -> Result<T, ToolError>
-where
-    T: FromStr + IntoEnumIterator + Display,
-{
-    parse_choice(raw).map_err(|reason| ToolError::InvalidField { field, reason })
-}
-
-/// The stop grace an agent wrote as `seconds`.
-///
-/// # Errors
-/// Returns the refusal of zero, a negative number, or more than
-/// [`MAX_STOP_GRACE`].
-pub(super) fn stop_grace(seconds: &SecondsArg) -> Result<StopGrace, ToolError> {
-    seconds
-        .duration()
-        .and_then(|grace| StopGrace::try_new(grace).ok())
-        .ok_or_else(|| {
-            invalid(
-                ArgField::StopGrace,
-                &format!("{STOP_GRACE_FORM}{}", MAX_STOP_GRACE.as_secs()),
-                &seconds.written(),
-            )
-        })
 }
 
 /// Where a process of the project at `root` runs when an agent typed `raw`,
@@ -208,7 +111,7 @@ pub(super) fn stop_grace(seconds: &SecondsArg) -> Result<StopGrace, ToolError> {
 /// one outside the project root.
 pub(super) fn working_dir(root: &ProjectRoot, raw: &str) -> Result<Option<PathBuf>, ToolError> {
     let place = WorkingDirPlace::of(root, &root.as_ref().join(raw))
-        .map_err(|_| invalid(ArgField::WorkingDir, WORKING_DIR_FORM, raw))?;
+        .map_err(|_| ArgField::WorkingDir.invalid(WORKING_DIR_FORM, raw))?;
     match place {
         WorkingDirPlace::Outside(dir) => Err(ToolError::WorkingDirOutsideProject {
             dir,
@@ -218,14 +121,56 @@ pub(super) fn working_dir(root: &ProjectRoot, raw: &str) -> Result<Option<PathBu
     }
 }
 
+impl ArgField {
+    /// The environment variable name an agent typed as `raw` in `field`.
+    ///
+    /// # Errors
+    /// Returns the refusal of a name the environment cannot hold or muster
+    /// reserves.
+    pub(crate) fn env_name(self, raw: &str) -> Result<EnvName, ToolError> {
+        EnvName::try_new(raw.to_string()).map_err(|_| self.invalid(ENV_NAME_FORM, raw))
+    }
+
+    /// The variables an agent passed as `vars` in `field`, in name order. Their
+    /// caps are held by the write that stores them, which names the variable.
+    ///
+    /// # Errors
+    /// Returns the refusal of the first name or value the environment cannot
+    /// hold.
+    pub(crate) fn env_vars(
+        self,
+        vars: &BTreeMap<String, String>,
+    ) -> Result<Vec<(EnvName, EnvValue)>, ToolError> {
+        vars.iter()
+            .map(|(name, value)| {
+                let value = EnvValue::try_new(value.clone())
+                    .map_err(|_| self.invalid(ENV_VALUE_FORM, value))?;
+                Ok((self.env_name(name)?, value))
+            })
+            .collect()
+    }
+
+    /// The environment an agent passed as `vars` in `field`.
+    ///
+    /// # Errors
+    /// Returns the refusals of [`env_vars`].
+    pub(crate) fn environment(
+        self,
+        vars: &BTreeMap<String, String>,
+    ) -> Result<Environment, ToolError> {
+        Ok(Environment::of(self.env_vars(vars)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, os::unix::fs::symlink, time::Duration};
 
-    use muster_domain::process::RestartPolicy;
+    use muster_domain::{process::RestartPolicy, value::MAX_STOP_GRACE};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::process::definition::seconds_arg::SecondsArg;
 
     /// The canonical root of a fresh project folder with a `frontend` folder
     /// inside it, held alive by the returned directory.
@@ -286,11 +231,14 @@ mod tests {
     #[test]
     fn a_choice_lists_the_accepted_names() {
         assert_eq!(
-            choice::<RestartPolicy>(ArgField::Restart, "on-failure").unwrap(),
+            ArgField::Restart
+                .choice::<RestartPolicy>("on-failure")
+                .unwrap(),
             RestartPolicy::OnFailure
         );
         assert_eq!(
-            choice::<RestartPolicy>(ArgField::Restart, "sometimes")
+            ArgField::Restart
+                .choice::<RestartPolicy>("sometimes")
                 .unwrap_err()
                 .to_string(),
             "invalid restart: expected never, on-failure, always, got 'sometimes'"
@@ -302,7 +250,8 @@ mod tests {
     fn a_reserved_variable_name_is_refused() {
         let vars = BTreeMap::from([("MUSTER_PROJECT".to_string(), "x".to_string())]);
 
-        let refused = env_vars(ArgField::Environment, &vars)
+        let refused = ArgField::Environment
+            .env_vars(&vars)
             .unwrap_err()
             .to_string();
 
@@ -317,25 +266,30 @@ mod tests {
         let seconds = |json| serde_json::from_value::<SecondsArg>(json).unwrap();
 
         assert_eq!(
-            stop_grace(&seconds(serde_json::json!(10)))
+            seconds(serde_json::json!(10))
+                .stop_grace()
                 .unwrap()
                 .to_string(),
             "10s"
         );
         assert_eq!(
-            stop_grace(&seconds(serde_json::json!(0.5)))
+            seconds(serde_json::json!(0.5))
+                .stop_grace()
                 .unwrap()
                 .to_string(),
             "500ms"
         );
         assert_eq!(
-            stop_grace(&seconds(serde_json::json!(1.001)))
+            seconds(serde_json::json!(1.001))
+                .stop_grace()
                 .unwrap()
                 .into_inner(),
             Duration::from_millis(1_001)
         );
         for refused in [0.0, -1.0, 7200.0, 1e300, 0.0004, 1.0007] {
-            let refused = stop_grace(&seconds(serde_json::json!(refused))).unwrap_err();
+            let refused = seconds(serde_json::json!(refused))
+                .stop_grace()
+                .unwrap_err();
             assert!(
                 matches!(refused, ToolError::InvalidField {
                     field: ArgField::StopGrace,

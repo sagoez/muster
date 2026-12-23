@@ -31,12 +31,57 @@ impl ToolFailure {
     pub fn answer(self) -> Result<CallToolResult, ErrorData> {
         match self {
             Self::Caller(error) => {
-                let message = agent_message(&error);
-                let mut result = CallToolResult::structured_error(failure(&error, &message));
+                let message = error.agent_message();
+                let mut result = CallToolResult::structured_error(error.reported(&message));
                 result.content = vec![ContentBlock::text(message)];
                 Ok(result)
             },
             Self::Server(error) => Err(error),
+        }
+    }
+}
+
+impl ToolError {
+    /// This error as the JSON object a failure is reported as, with `message`.
+    fn reported(&self, message: &str) -> Value {
+        FailureView::builder()
+            .kind(self.kind())
+            .message(message.to_string())
+            .candidates(self.candidates())
+            .build()
+            .to_json()
+    }
+
+    /// This error worded for an agent: what to do names a tool to call, never a
+    /// command line, and a version skew asks for the MCP server to be restarted.
+    pub(crate) fn agent_message(&self) -> String {
+        match self {
+            ToolError::Client(client) => client_message(client),
+            ToolError::Config(config) => config_message(config),
+            ToolError::UnknownNote { .. } => format!("{self}; {}", AgentHint::ListNotes),
+            ToolError::UnknownTodo { .. } => format!("{self}; {}", AgentHint::ListTodos),
+            ToolError::UnknownValue { .. } => format!("{self}; {}", AgentHint::ListValues),
+            ToolError::UnknownProject { .. } => format!("{self}; {}", AgentHint::PassProject),
+            ToolError::Image(_)
+            | ToolError::NoProjectHere { .. }
+            | ToolError::Unregistrable { .. }
+            | ToolError::InvalidProject(_)
+            | ToolError::OutsideBase { .. }
+            | ToolError::ProjectRequired { .. }
+            | ToolError::InvalidName { .. }
+            | ToolError::EmptyCommand
+            | ToolError::InvalidField { .. }
+            | ToolError::InvalidPattern { .. }
+            | ToolError::NothingToChange(_)
+            | ToolError::InvalidNoteKey(_)
+            | ToolError::InvalidTodoTitle(_)
+            | ToolError::InvalidTodoId(_)
+            | ToolError::HeldByOther { .. }
+            | ToolError::InvalidKvKey(_)
+            | ToolError::StackEditsReadOnly(_)
+            | ToolError::SettingNotForAgents(_)
+            | ToolError::WorkingDirOutsideProject { .. }
+            | ToolError::NotOpened { .. } => self.to_string(),
         }
     }
 }
@@ -46,8 +91,8 @@ impl From<ToolError> for ToolFailure {
         if error.answers_as_result() {
             return Self::Caller(error);
         }
-        let message = agent_message(&error);
-        let data = failure(&error, &message);
+        let message = error.agent_message();
+        let data = error.reported(&message);
         Self::Server(ErrorData::internal_error(message, Some(data)))
     }
 }
@@ -75,49 +120,6 @@ impl From<ErrorData> for ToolFailure {
 impl IntoCallToolResult for ToolFailure {
     fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
         self.answer().map(CallToolResponse::from)
-    }
-}
-
-/// `error` as the JSON object a failure is reported as, with `message`.
-fn failure(error: &ToolError, message: &str) -> Value {
-    FailureView::builder()
-        .kind(error.kind())
-        .message(message.to_string())
-        .candidates(error.candidates())
-        .build()
-        .to_json()
-}
-
-/// `error` worded for an agent: what to do names a tool to call, never a
-/// command line, and a version skew asks for the MCP server to be restarted.
-pub fn agent_message(error: &ToolError) -> String {
-    match error {
-        ToolError::Client(client) => client_message(client),
-        ToolError::Config(config) => config_message(config),
-        ToolError::UnknownNote { .. } => format!("{error}; {}", AgentHint::ListNotes),
-        ToolError::UnknownTodo { .. } => format!("{error}; {}", AgentHint::ListTodos),
-        ToolError::UnknownValue { .. } => format!("{error}; {}", AgentHint::ListValues),
-        ToolError::UnknownProject { .. } => format!("{error}; {}", AgentHint::PassProject),
-        ToolError::Image(_)
-        | ToolError::NoProjectHere { .. }
-        | ToolError::Unregistrable { .. }
-        | ToolError::InvalidProject(_)
-        | ToolError::OutsideBase { .. }
-        | ToolError::ProjectRequired { .. }
-        | ToolError::InvalidName { .. }
-        | ToolError::EmptyCommand
-        | ToolError::InvalidField { .. }
-        | ToolError::InvalidPattern { .. }
-        | ToolError::NothingToChange(_)
-        | ToolError::InvalidNoteKey(_)
-        | ToolError::InvalidTodoTitle(_)
-        | ToolError::InvalidTodoId(_)
-        | ToolError::HeldByOther { .. }
-        | ToolError::InvalidKvKey(_)
-        | ToolError::StackEditsReadOnly(_)
-        | ToolError::SettingNotForAgents(_)
-        | ToolError::WorkingDirOutsideProject { .. }
-        | ToolError::NotOpened { .. } => error.to_string(),
     }
 }
 
@@ -261,17 +263,19 @@ mod tests {
     #[test]
     fn agent_messages_name_tools_never_commands() {
         for error in command_naming_failures() {
-            let message = agent_message(&error);
+            let message = error.agent_message();
             assert!(!message.contains("`muster"), "{message}");
             assert!(!message.contains("--"), "{message}");
         }
         let api = ProcessName::try_new("api").unwrap();
         assert!(
-            agent_message(&ClientError::NotRunning(api).into())
+            ToolError::from(ClientError::NotRunning(api))
+                .agent_message()
                 .ends_with("; call process_start to start it")
         );
         assert!(
-            agent_message(&ClientError::UnexpectedAnswer("ok").into())
+            ToolError::from(ClientError::UnexpectedAnswer("ok"))
+                .agent_message()
                 .contains(&AgentHint::RestartServer.to_string()),
             "a version skew is fixed by a restart"
         );
@@ -279,7 +283,7 @@ mod tests {
             root: PathBuf::from("/repo"),
         });
         assert!(
-            agent_message(&outside).contains("call project_register"),
+            outside.agent_message().contains("call project_register"),
             "a folder that is not a project is registered by project_register"
         );
     }

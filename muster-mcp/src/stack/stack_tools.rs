@@ -11,13 +11,18 @@ use rmcp::{
 };
 
 use crate::{
-    process::{definition::process_fields::choice, lifecycle::agent_wait_view::AgentWaitView},
-    result::{alerted::Alerted, tool_error::ToolError, tool_result::ToolResult},
+    process::lifecycle::agent_wait_view::AgentWaitView,
+    result::{
+        alerted::Alerted,
+        standing::Standing,
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
+    },
     runtime::{
         arg_field::ArgField,
-        bounds::{CALL_BOUND, DEFAULT_WAIT, wait_bound},
+        bounds::{CALL_BOUND, DEFAULT_WAIT},
         progress::with_progress,
-        server::{MusterMcp, structured},
+        server::MusterMcp,
     },
     stack::{
         events::{events_view::EventsView, stack_events_arg::StackEventsArg},
@@ -63,7 +68,7 @@ impl MusterMcp {
             })
             .await?;
         let view = self.status_view(&status, &notices, &locks, epoch_now());
-        structured(&Alerted::of(view, &alerts), false)
+        structured(&Alerted::of(view, &alerts))
     }
 
     /// Starts every autostart process of one project.
@@ -152,7 +157,7 @@ impl MusterMcp {
     /// # Errors
     /// Returns the caller's mistake or a fault of muster's.
     pub(super) async fn up(&self, arg: StackUpArg) -> ToolResult {
-        let bound = wait_bound(ArgField::TimeoutS, arg.timeout_s(), DEFAULT_WAIT)?;
+        let bound = ArgField::TimeoutS.wait_bound(arg.timeout_s(), DEFAULT_WAIT)?;
         let wait = arg
             .wait()
             .unwrap_or(false)
@@ -177,7 +182,7 @@ impl MusterMcp {
         let failed = report.failed() || waits.iter().any(|wait| wait.status().is_failure());
         let view =
             UpView::from(&report).with_waits(waits.iter().map(AgentWaitView::from).collect());
-        structured(&Alerted::of(view, &alerts), failed)
+        Alerted::of(view, &alerts).flagged(Standing::from(failed))
     }
 
     /// What `stack_events` does, without its progress notifications.
@@ -199,9 +204,9 @@ impl MusterMcp {
             .kinds()
             .iter()
             .flatten()
-            .map(|raw| choice::<EventKind>(ArgField::Kinds, raw))
+            .map(|raw| ArgField::Kinds.choice::<EventKind>(raw))
             .collect::<Result<Vec<_>, _>>()?;
-        let wait = wait_bound(ArgField::WaitS, arg.wait_s(), Duration::ZERO)?;
+        let wait = ArgField::WaitS.wait_bound(arg.wait_s(), Duration::ZERO)?;
         let project = arg.project().clone();
         let page = self
             .blocking(move |deps| {
@@ -210,7 +215,7 @@ impl MusterMcp {
                 Ok(client.for_project(&project).events(since, &kinds, wait)?)
             })
             .await?;
-        structured(&EventsView::from(&page), false)
+        structured(&EventsView::from(&page))
     }
 }
 

@@ -1,12 +1,17 @@
 //! Every argument a tool refuses by name: the one source of the field names a
 //! refusal states and `process_set` reads by hand.
 
-use std::sync::LazyLock;
+use std::{fmt::Display, str::FromStr, sync::LazyLock};
 
+use muster_domain::value::{ValueParseError, parse_choice};
 use strum::{AsRefStr, Display, EnumIter, EnumProperty, IntoEnumIterator, IntoStaticStr};
+
+use crate::result::tool_error::ToolError;
 
 /// The property marking a field `process_set` takes.
 const PROCESS_SET: &str = "process_set";
+/// The form a bounded text is written in, followed by its maximum.
+const LENGTH_FORM: &str = "at most ";
 
 /// The fields `process_set` takes, in the order a refusal of an unknown
 /// field lists them.
@@ -172,6 +177,42 @@ impl ArgField {
     /// Whether `process_set` takes this field.
     pub(crate) fn taken_by_process_set(self) -> bool {
         self.get_bool(PROCESS_SET).unwrap_or_default()
+    }
+}
+
+impl ArgField {
+    /// The refusal of `found` as the field `field`, which accepts `expected`.
+    pub(crate) fn invalid(self, expected: &str, found: &str) -> ToolError {
+        ToolError::InvalidField {
+            field: self,
+            reason: ValueParseError::builder()
+                .expected(expected)
+                .found(found)
+                .build(),
+        }
+    }
+
+    /// The refusal of `text`, given as `field`, for running past `max`
+    /// characters. Names the length, never echoes the text.
+    pub(crate) fn too_long(self, max: usize, text: &str) -> ToolError {
+        self.invalid(
+            &format!("{LENGTH_FORM}{max} characters"),
+            &format!("{} characters", text.chars().count()),
+        )
+    }
+
+    /// `raw` read as one of `T`'s kebab-case names in `field`.
+    ///
+    /// # Errors
+    /// Returns the refusal listing every accepted name.
+    pub(crate) fn choice<T>(self, raw: &str) -> Result<T, ToolError>
+    where
+        T: FromStr + IntoEnumIterator + Display,
+    {
+        parse_choice(raw).map_err(|reason| ToolError::InvalidField {
+            field: self,
+            reason,
+        })
     }
 }
 

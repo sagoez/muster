@@ -1,4 +1,4 @@
-use std::{env, path::Path, sync::Arc, time::Duration};
+use std::{env, path::Path, sync::Arc};
 
 use muster_client::ServiceClient;
 use muster_domain::{
@@ -8,31 +8,23 @@ use muster_domain::{
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::router::tool::ToolRouter,
-    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    model::{Implementation, ServerCapabilities, ServerConfig},
     service::NotificationContext,
     tool_handler,
     transport::stdio,
 };
-use serde::Serialize;
-use serde_json::Value;
 use tokio::task;
 
 use crate::{
     caller::identity::Identity,
-    result::{
-        alerted::Alerted, introduced::Introduced, tool_error::ToolError, tool_failure::ToolFailure,
-        tool_result::ToolResult,
-    },
+    result::{introduced::Introduced, tool_error::ToolError, tool_failure::ToolFailure},
     runtime::{
         always_load::loaded_up_front,
         described::{described, resolved},
         mcp_deps::McpDeps,
         mcp_error::McpError,
     },
-    stack::events::{
-        alerts::{ALERT_KINDS, Alerts},
-        alerts_view::AlertsView,
-    },
+    stack::events::{alerts::Alerts, alerts_view::AlertsView},
 };
 
 /// Server name reported to connecting agents.
@@ -61,8 +53,6 @@ const MCP_INSTRUCTIONS: &str = "muster runs this project's dev stack (servers, w
     never block more than <call-bound-s> seconds; a wait not finished returns status waiting \
     with a cursor to continue from. Tools default to the project containing your working \
     directory; pass project to reach another.";
-/// Opens each alert line appended to a rendered result's text.
-const ALERT_LINE_PREFIX: &str = "[alert]";
 
 /// The guidance shown to connecting agents, with its bounds resolved.
 pub(super) fn instructions() -> String {
@@ -108,14 +98,8 @@ pub(super) async fn serve_stdio(deps: McpDeps) -> Result<(), McpError> {
         .waiting()
         .await
         .map_err(|error| McpError::Wait(error.to_string()))?;
-    release_session_locks(&deps, &identity);
+    deps.release_session_locks(&identity);
     Ok(())
-}
-
-/// Releases the locks taken through `identity`'s session, and only those,
-/// as its connection ends. They lapse by their TTL when the release fails.
-pub(crate) fn release_session_locks(deps: &McpDeps, identity: &Identity) {
-    let _ = deps.coordination().release_locks_of(identity.session());
 }
 
 /// MCP driving adapter exposing projects' stacks, processes, settings and
@@ -197,7 +181,7 @@ impl MusterMcp {
             let project = deps.project(project.as_deref())?;
             let client = deps.service().connect()?;
             let answer = query(&client, &project)?;
-            Ok((answer, unheard(&alerts, &client, &project)))
+            Ok((answer, alerts.unheard(&client, &project)))
         })
         .await
     }
@@ -210,67 +194,6 @@ impl MusterMcp {
             .you(self.identity.introduce())
             .build()
     }
-}
-
-/// The alerts of `project` this connection has not heard, reading events
-/// without waiting. A failed read leaves them for the next call.
-pub(crate) fn unheard(alerts: &Alerts, client: &ServiceClient, project: &Project) -> AlertsView {
-    let since = alerts.since(project.root());
-    match client
-        .for_project(project)
-        .events(since, &ALERT_KINDS, Duration::ZERO)
-    {
-        Ok(page) => alerts.take(project.root(), since, &page),
-        Err(_) => AlertsView::default(),
-    }
-}
-
-/// `value` serialized, which a tool's views always are.
-///
-/// # Errors
-/// Returns an internal error if the value cannot be serialized.
-fn json<T: Serialize>(value: &T) -> Result<Value, ToolFailure> {
-    serde_json::to_value(value)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None).into())
-}
-
-/// A structured result of `view`, flagged as an error when `failed`.
-///
-/// # Errors
-/// Returns an internal error if the view cannot be serialized.
-pub(crate) fn structured<View: Serialize>(view: &View, failed: bool) -> ToolResult {
-    let value = json(view)?;
-    Ok(if failed {
-        CallToolResult::structured_error(value)
-    } else {
-        CallToolResult::structured(value)
-    })
-}
-
-/// A result whose content is the compact `text` muster wrote, followed by
-/// one line per alert, and whose structured content is `view` with the
-/// alerts beside it.
-///
-/// # Errors
-/// Returns an internal error if the view cannot be serialized.
-pub(crate) fn rendered<View: Serialize>(
-    text: String,
-    view: View,
-    alerts: &AlertsView,
-    failed: bool,
-) -> ToolResult {
-    let mut result = structured(&Alerted::of(view, alerts), failed)?;
-    let mut text = text;
-    for alert in alerts.alerts() {
-        text.push_str(&format!(
-            "\n{ALERT_LINE_PREFIX} {} {} {}",
-            alert.process().as_deref().unwrap_or_default(),
-            alert.kind(),
-            alert.detail()
-        ));
-    }
-    result.content = vec![ContentBlock::text(text)];
-    Ok(result)
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -299,11 +222,14 @@ impl ServerHandler for MusterMcp {
 mod tests {
     use std::{collections::BTreeSet, path::PathBuf};
 
+    use rmcp::model::ContentBlock;
+    use serde_json::Value;
     use strum::IntoEnumIterator;
 
     use super::*;
     use crate::{
         process::io::sent_view::SentView,
+        result::{alerted::Alerted, standing::Standing, tool_result::json},
         runtime::{ToolName, test_support::fixture},
     };
 
@@ -370,13 +296,9 @@ mod tests {
         let merged = json(&Alerted::of(sent(), &AlertsView::default())).unwrap();
         assert_eq!(merged, serde_json::json!({ "sent": true, "alerts": [] }));
 
-        let result = rendered(
-            "api o:0..o:5 (1 lines)\nhi".to_string(),
-            serde_json::json!({}),
-            &AlertsView::default(),
-            false,
-        )
-        .unwrap();
+        let result = Alerted::of(serde_json::json!({}), &AlertsView::default())
+            .rendered("api o:0..o:5 (1 lines)\nhi".to_string(), Standing::Answered)
+            .unwrap();
         let ContentBlock::Text(text) = &result.content[0] else {
             panic!("a text block");
         };

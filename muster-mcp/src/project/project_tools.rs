@@ -9,11 +9,11 @@ use crate::{
         listed_project::ListedProject, project_register_arg::ProjectRegisterArg,
         project_view::ProjectView, projects_view::ProjectsView,
     },
-    result::{registered::Registered, tool_result::ToolResult},
-    runtime::{
-        ToolName,
-        server::{MusterMcp, structured},
+    result::{
+        registered::Registered,
+        tool_result::{ToolResult, structured},
     },
+    runtime::{ToolName, server::MusterMcp},
 };
 
 #[tool_router(router = project_router, vis = "pub(crate)")]
@@ -38,7 +38,7 @@ impl MusterMcp {
                     .collect::<Vec<_>>())
             })
             .await?;
-        structured(&ProjectsView::builder().projects(projects).build(), false)
+        structured(&ProjectsView::builder().projects(projects).build())
     }
 
     /// Registers a folder as a project with no process.
@@ -77,7 +77,7 @@ impl MusterMcp {
         let view = ProjectView::builder()
             .project(ProjectIdentityView::from(&project))
             .build();
-        structured(&Registered::of(view, newly.then_some(&project)), false)
+        structured(&Registered::of(view, newly.then_some(&project)))
     }
 }
 

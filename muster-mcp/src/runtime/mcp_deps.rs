@@ -13,7 +13,7 @@ use muster_domain::{
 use typed_builder::TypedBuilder;
 
 use crate::{
-    caller::{scope::Scope, served_agent::ServedAgent},
+    caller::{identity::Identity, scope::Scope, served_agent::ServedAgent},
     result::tool_error::ToolError,
     runtime::ToolName,
 };
@@ -113,5 +113,11 @@ impl McpDeps {
     pub fn target(&self, project: Option<&str>) -> Result<ProjectTarget, ToolError> {
         self.scope
             .registering_target(project, self.projects.as_ref())
+    }
+
+    /// Releases the locks taken through `identity`'s session, and only those,
+    /// as its connection ends. They lapse by their TTL when the release fails.
+    pub fn release_session_locks(&self, identity: &Identity) {
+        let _ = self.coordination().release_locks_of(identity.session());
     }
 }

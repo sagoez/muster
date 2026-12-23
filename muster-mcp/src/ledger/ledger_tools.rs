@@ -14,12 +14,15 @@ use crate::{
         ledger_form::LedgerForm, ledger_note_arg::LedgerNoteArg, ledger_read_arg::LedgerReadArg,
         recorded_view::RecordedView,
     },
-    result::{tool_error::ToolError, tool_result::ToolResult},
+    result::{
+        tool_error::ToolError,
+        tool_result::{ToolResult, structured},
+    },
     runtime::{
         arg_field::ArgField,
         bounds::{entry_cursor, page_size},
         mcp_deps::McpDeps,
-        server::{MusterMcp, structured},
+        server::MusterMcp,
     },
 };
 
@@ -105,7 +108,7 @@ impl MusterMcp {
                 Ok(deps.ledger().record(&entry)?)
             })
             .await?;
-        structured(&self.introduced(RecordedView::of(id)), false)
+        structured(&self.introduced(RecordedView::of(id)))
     }
 
     /// Reads the project's ledger.
@@ -145,7 +148,7 @@ impl MusterMcp {
                 Ok(deps.ledger().entries(&query, after, limit.into_inner())?)
             })
             .await?;
-        structured(&LedgerPage::of(&page), false)
+        structured(&LedgerPage::of(&page))
     }
 }
 

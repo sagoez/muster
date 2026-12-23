@@ -5,12 +5,9 @@
 use std::time::Duration;
 
 use muster_client::{MAX_LIST_LIMIT, PageSize};
-use muster_domain::coordination::EntryPosition;
+use muster_domain::{coordination::EntryPosition, value::OutputCursor};
 
-use crate::{
-    process::definition::process_fields::invalid, result::tool_error::ToolError,
-    runtime::arg_field::ArgField,
-};
+use crate::{result::tool_error::ToolError, runtime::arg_field::ArgField};
 
 /// Longest any call blocks, under the 60 seconds many MCP clients give one.
 pub const CALL_BOUND: Duration = Duration::from_secs(45);
@@ -25,27 +22,6 @@ const PAGE_FORM: &str = "a number from 1 to ";
 /// The form a listing's cursor is written in.
 const CURSOR_FORM: &str = "the cursor an earlier page returned";
 
-/// The wait a call asked for as `field` in whole seconds, `default` when it
-/// did not.
-///
-/// # Errors
-/// Returns the caller's mistake for a wait past [`CALL_BOUND`].
-pub fn wait_bound(
-    field: ArgField,
-    seconds: Option<u64>,
-    default: Duration,
-) -> Result<Duration, ToolError> {
-    match seconds {
-        None => Ok(default),
-        Some(seconds) if seconds <= CALL_BOUND.as_secs() => Ok(Duration::from_secs(seconds)),
-        Some(seconds) => Err(invalid(
-            field,
-            &format!("{WAIT_FORM}{}", CALL_BOUND.as_secs()),
-            &seconds.to_string(),
-        )),
-    }
-}
-
 /// The page size a call asked for, the default size when it did not.
 ///
 /// # Errors
@@ -53,11 +29,7 @@ pub fn wait_bound(
 pub fn page_size(limit: Option<usize>) -> Result<PageSize, ToolError> {
     limit.map_or(Ok(PageSize::default()), |limit| {
         PageSize::try_new(limit).map_err(|_| {
-            invalid(
-                ArgField::Limit,
-                &format!("{PAGE_FORM}{MAX_LIST_LIMIT}"),
-                &limit.to_string(),
-            )
+            ArgField::Limit.invalid(&format!("{PAGE_FORM}{MAX_LIST_LIMIT}"), &limit.to_string())
         })
     })
 }
@@ -70,7 +42,45 @@ pub fn page_size(limit: Option<usize>) -> Result<PageSize, ToolError> {
 pub fn entry_cursor(cursor: &str) -> Result<EntryPosition, ToolError> {
     cursor
         .parse()
-        .map_err(|_| invalid(ArgField::Cursor, CURSOR_FORM, cursor))
+        .map_err(|_| ArgField::Cursor.invalid(CURSOR_FORM, cursor))
+}
+
+impl ArgField {
+    /// The wait a call asked for as `field` in whole seconds, `default` when it
+    /// did not.
+    ///
+    /// # Errors
+    /// Returns the caller's mistake for a wait past [`CALL_BOUND`].
+    pub(crate) fn wait_bound(
+        self,
+        seconds: Option<u64>,
+        default: Duration,
+    ) -> Result<Duration, ToolError> {
+        match seconds {
+            None => Ok(default),
+            Some(seconds) if seconds <= CALL_BOUND.as_secs() => Ok(Duration::from_secs(seconds)),
+            Some(seconds) => Err(self.invalid(
+                &format!("{WAIT_FORM}{}", CALL_BOUND.as_secs()),
+                &seconds.to_string(),
+            )),
+        }
+    }
+
+    /// The output cursor an agent typed as `raw`, refused as the field `field`.
+    ///
+    /// # Errors
+    /// Returns the caller's mistake for a malformed cursor.
+    pub(crate) fn output_cursor(
+        self,
+        raw: Option<&str>,
+    ) -> Result<Option<OutputCursor>, ToolError> {
+        raw.map(str::parse::<OutputCursor>)
+            .transpose()
+            .map_err(|reason| ToolError::InvalidField {
+                field: self,
+                reason,
+            })
+    }
 }
 
 #[cfg(test)]
@@ -81,18 +91,23 @@ mod tests {
     #[test]
     fn a_wait_defaults_and_past_the_bound_is_refused() {
         assert_eq!(
-            wait_bound(ArgField::TimeoutS, None, DEFAULT_WAIT).unwrap(),
+            ArgField::TimeoutS.wait_bound(None, DEFAULT_WAIT).unwrap(),
             DEFAULT_WAIT
         );
         assert_eq!(
-            wait_bound(ArgField::TimeoutS, Some(3), DEFAULT_WAIT).unwrap(),
+            ArgField::TimeoutS
+                .wait_bound(Some(3), DEFAULT_WAIT)
+                .unwrap(),
             Duration::from_secs(3)
         );
         assert_eq!(
-            wait_bound(ArgField::WaitS, Some(CALL_BOUND.as_secs()), Duration::ZERO).unwrap(),
+            ArgField::WaitS
+                .wait_bound(Some(CALL_BOUND.as_secs()), Duration::ZERO)
+                .unwrap(),
             CALL_BOUND
         );
-        let refused = wait_bound(ArgField::TimeoutS, Some(600), DEFAULT_WAIT)
+        let refused = ArgField::TimeoutS
+            .wait_bound(Some(600), DEFAULT_WAIT)
             .unwrap_err()
             .to_string();
         assert!(

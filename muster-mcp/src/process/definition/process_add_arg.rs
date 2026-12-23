@@ -11,10 +11,7 @@ use serde_json::Number;
 use typed_builder::TypedBuilder;
 
 use super::{
-    process_fields::{
-        choice, command, description, environment, ports, process_name, start_after, stop_grace,
-        working_dir,
-    },
+    process_fields::{command, description, ports, process_name, start_after, working_dir},
     ready_arg::ReadyArg,
     seconds_arg::SecondsArg,
 };
@@ -93,7 +90,7 @@ impl ProcessAddArg {
     /// value.
     pub fn draft(&self, root: &ProjectRoot) -> Result<ProcessDraft, ToolError> {
         let environment = match &self.environment {
-            Some(vars) => environment(ArgField::Environment, vars)?,
+            Some(vars) => ArgField::Environment.environment(vars)?,
             None => Environment::empty(),
         };
         Ok(ProcessDraft::builder()
@@ -107,7 +104,7 @@ impl ProcessAddArg {
             .icon(
                 self.icon
                     .as_deref()
-                    .map(|raw| choice(ArgField::Icon, raw))
+                    .map(|raw| ArgField::Icon.choice(raw))
                     .transpose()?,
             )
             .environment(environment)
@@ -115,16 +112,21 @@ impl ProcessAddArg {
             .restart(
                 self.restart
                     .as_deref()
-                    .map(|raw| choice(ArgField::Restart, raw))
+                    .map(|raw| ArgField::Restart.choice(raw))
                     .transpose()?,
             )
             .stop_signal(
                 self.stop_signal
                     .as_deref()
-                    .map(|raw| choice(ArgField::StopSignal, raw))
+                    .map(|raw| ArgField::StopSignal.choice(raw))
                     .transpose()?,
             )
-            .stop_grace(self.stop_grace.as_ref().map(stop_grace).transpose()?)
+            .stop_grace(
+                self.stop_grace
+                    .as_ref()
+                    .map(SecondsArg::stop_grace)
+                    .transpose()?,
+            )
             .ready(self.ready.as_ref().map(ReadyArg::check).transpose()?)
             .ports(
                 self.ports

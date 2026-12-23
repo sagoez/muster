@@ -4,26 +4,24 @@ use crossbeam_channel::{Receiver, TryRecvError};
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        ConnectedProject, DeliveryOutcome, DueDelivery, NewComment, PauseReason, TrackerFailure,
-        TrackerToken,
+        DeliveryOutcome, DueDelivery, NewComment, PauseReason, TokenCommand, TrackerConnection,
+        TrackerFailure, TrackerIssueId, TrackerToken,
     },
     value::{EpochSeconds, ProjectRoot},
 };
 use muster_os::locked::Locked;
 use muster_protocol::service::{Notice, NoticeLevel};
-use strum::EnumMessage;
+use typed_builder::TypedBuilder;
 
 use super::{SendSchedule, TrackerDeps};
 use crate::notice::SharedNotices;
 
-/// Leads the notice that a project was paused, before the reason.
+/// Leads the notice that a project was paused, before why and what to do.
 const PAUSED_NOTICE: &str = "the ledger is no longer sent to the tracker";
-/// Closes that notice.
-const PAUSED_NEXT_STEP: &str = "fix it, then `muster tracker resume`";
 
 /// The sending thread's state: what it reached for and what it must not
-/// repeat too soon. A stateful controller, so it has a hand-written
-/// constructor.
+/// repeat too soon.
+#[derive(TypedBuilder)]
 pub(super) struct SendRun {
     /// What it sends through.
     deps: TrackerDeps,
@@ -31,22 +29,34 @@ pub(super) struct SendRun {
     notices: SharedNotices,
     /// How it paces itself.
     schedule: SendSchedule,
+    /// Disconnects once the service ends.
+    ended: Receiver<()>,
     /// The token each project's command last printed, in memory only.
+    #[builder(default, setter(skip))]
     tokens: HashMap<ProjectRoot, HeldToken>,
-    /// Until when each project whose tracker takes no more requests is left
-    /// alone.
-    held: HashMap<ProjectRoot, EpochSeconds>,
+    /// Each project left alone for now.
+    #[builder(default, setter(skip))]
+    holds: HashMap<ProjectRoot, Hold>,
 }
 
 /// A token, and the command that printed it.
 struct HeldToken {
     /// The connection's command, so a changed one is run afresh.
-    command: String,
+    command: TokenCommand,
     /// What it printed.
     token: TrackerToken,
 }
 
-/// Whether a project's next entry is to be tried at once.
+/// A project left alone, as its tracker takes no more requests or it could
+/// not be paused.
+struct Hold {
+    /// The connection it is held under, so a changed one sends at once.
+    connection: TrackerConnection,
+    /// Until when.
+    until: EpochSeconds,
+}
+
+/// Whether a project's next entry is to be tried in this look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next {
     /// It is.
@@ -55,183 +65,250 @@ enum Next {
     Leave,
 }
 
-impl SendRun {
-    /// A run that has sent nothing yet.
-    pub(super) fn new(deps: TrackerDeps, notices: SharedNotices, schedule: SendSchedule) -> Self {
-        Self {
-            deps,
-            notices,
-            schedule,
-            tokens: HashMap::new(),
-            held: HashMap::new(),
-        }
-    }
+/// Why a try put no comment on the issue.
+enum Unsent {
+    /// The tracker did not do it.
+    Failed(TrackerFailure),
+    /// The todo was unlinked, or the connection changed or paused, before
+    /// the comment went out.
+    Unwanted,
+    /// The store cannot be used.
+    Store(ConfigError),
+}
 
-    /// Sends what is due of every connected project by `clock`, stopping
-    /// between two entries once `ended` disconnects. A store that cannot be
-    /// used leaves the rest for the next look.
-    pub(super) fn send_due(&mut self, clock: fn() -> EpochSeconds, ended: &Receiver<()>) {
-        let Ok(projects) = self.deps.queue.sending_projects() else {
+impl From<TrackerFailure> for Unsent {
+    fn from(failure: TrackerFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+impl From<ConfigError> for Unsent {
+    fn from(error: ConfigError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl SendRun {
+    /// Sends what is due of every connected project by `clock`, one entry of
+    /// each in turn so no backlog holds up another project, stopping between
+    /// two entries once the service ends. A store that cannot be used leaves
+    /// the rest for the next look.
+    pub(super) fn send_due(&mut self, clock: fn() -> EpochSeconds) {
+        let Ok(mut projects) = self.deps.queue.sending_projects() else {
             return;
         };
-        self.tokens
-            .retain(|root, _| projects.iter().any(|project| project.root() == root));
-        self.held.retain(|_, until| *until > clock());
-        for project in &projects {
-            while !self.held.contains_key(project.root())
-                && ended.try_recv() != Err(TryRecvError::Disconnected)
-                && matches!(self.send_next(project, clock), Ok(Next::Entry))
-            {}
+        self.tokens.retain(|root, _| projects.contains(root));
+        self.holds
+            .retain(|root, hold| projects.contains(root) && hold.until > clock());
+        while !projects.is_empty() {
+            projects.retain(|project| {
+                !self.has_ended() && matches!(self.send_next(project, clock), Ok(Next::Entry))
+            });
         }
     }
 
-    /// Sends the next due entry of `project`, if any, and records how it
-    /// went.
+    /// Whether the service ends.
+    fn has_ended(&self) -> bool {
+        self.ended.try_recv() == Err(TryRecvError::Disconnected)
+    }
+
+    /// Sends the next due entry of the project at `root`, if any, under the
+    /// connection it has now, and records how it went.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] when the store cannot be used.
     fn send_next(
         &mut self,
-        project: &ConnectedProject,
+        root: &ProjectRoot,
         clock: fn() -> EpochSeconds,
     ) -> Result<Next, ConfigError> {
-        let Some(delivery) = self.deps.queue.due_delivery(project.root(), clock())? else {
+        let Some(delivery) = self.deps.queue.due_delivery(root, clock())? else {
             return Ok(Next::Leave);
         };
-        let Some(token) = self.token(project) else {
-            return self.pause(project, PauseReason::NoToken);
+        if self
+            .holds
+            .get(root)
+            .is_some_and(|hold| hold.connection == *delivery.connection())
+        {
+            return Ok(Next::Leave);
+        }
+        let Some(token) = self.token(&delivery) else {
+            return self.pause(&delivery, PauseReason::NoToken, clock());
         };
         if !self.deps.queue.count_try(&delivery)? {
             return Ok(Next::Entry);
         }
-        let tried = match self.deliver(project, &delivery, &token)? {
-            Err(TrackerFailure::TokenRejected) => {
-                self.tokens.remove(project.root());
-                let Some(token) = self.token(project) else {
-                    return self.pause(project, PauseReason::NoToken);
+        let tried = match self.deliver(&delivery, &token) {
+            Err(Unsent::Failed(TrackerFailure::TokenRejected)) => {
+                self.tokens.remove(root);
+                let Some(token) = self.token(&delivery) else {
+                    return self.pause(&delivery, PauseReason::NoToken, clock());
                 };
-                self.deliver(project, &delivery, &token)?
+                self.deliver(&delivery, &token)
             },
             tried => tried,
         };
-        self.settle(project, &delivery, tried, clock())
+        match tried {
+            Ok(issue) => {
+                let sent = DeliveryOutcome::Sent(issue);
+                self.deps.queue.settle(&delivery, &sent)?;
+                Ok(Next::Entry)
+            },
+            Err(Unsent::Failed(failure)) => self.settle_failure(&delivery, failure, clock()),
+            Err(Unsent::Unwanted) => Ok(Next::Entry),
+            Err(Unsent::Store(error)) => Err(error),
+        }
     }
 
-    /// Records how the try of `delivery` went, and whether the project's
-    /// next entry follows.
+    /// Records that the try of `delivery` failed with `failure`, and whether
+    /// the project's next entry follows.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] when the store cannot be used.
-    fn settle(
+    fn settle_failure(
         &mut self,
-        project: &ConnectedProject,
         delivery: &DueDelivery,
-        tried: Result<(), TrackerFailure>,
+        failure: TrackerFailure,
         now: EpochSeconds,
     ) -> Result<Next, ConfigError> {
-        let (outcome, next) = match tried {
-            Ok(()) => (DeliveryOutcome::Sent, Next::Entry),
-            Err(TrackerFailure::TokenRejected) => {
-                self.tokens.remove(project.root());
-                return self.pause(project, PauseReason::TokenRejected);
+        let why = failure.to_string();
+        let (due, next) = match failure {
+            TrackerFailure::TokenRejected => {
+                self.tokens.remove(delivery.entry().project());
+                return self.pause(delivery, PauseReason::TokenRejected, now);
             },
-            Err(TrackerFailure::RateLimited { retry_after }) => {
-                let until = now.after(retry_after.unwrap_or(self.schedule.rate_limit_pause()));
-                self.held.insert(project.root().clone(), until);
-                (DeliveryOutcome::Again(until), Next::Leave)
+            TrackerFailure::NotAllowed(_) => {
+                let again = DeliveryOutcome::Again { due: now, why };
+                self.deps.queue.settle(delivery, &again)?;
+                return self.pause(delivery, PauseReason::NotAllowed, now);
             },
-            Err(TrackerFailure::Unanswered(_)) => {
-                let wait = self.schedule.retry_after(*delivery.tries());
-                (DeliveryOutcome::Again(now.after(wait)), Next::Leave)
+            TrackerFailure::OtherTeam(_) | TrackerFailure::Refused(_) => {
+                // A connection that changed meanwhile may well take it.
+                if self.deps.queue.is_wanted(delivery)? {
+                    let refused = DeliveryOutcome::Refused(why);
+                    self.deps.queue.settle(delivery, &refused)?;
+                }
+                return Ok(Next::Entry);
             },
-            Err(refusal @ (TrackerFailure::OtherTeam(_) | TrackerFailure::Refused(_))) => {
-                (DeliveryOutcome::Refused(refusal.to_string()), Next::Entry)
+            TrackerFailure::RateLimited { retry_after } => {
+                let until = now.after(self.schedule.rate_limit_wait(retry_after));
+                self.hold(delivery, until);
+                (until, Next::Leave)
             },
+            TrackerFailure::Unanswered(_) => (
+                now.after(self.schedule.retry_after(*delivery.tries())),
+                Next::Leave,
+            ),
         };
-        self.deps.queue.settle(delivery, &outcome)?;
+        let again = DeliveryOutcome::Again { due, why };
+        self.deps.queue.settle(delivery, &again)?;
         Ok(next)
     }
 
     /// Adds `delivery` to its issue, once the issue is seen to still be the
-    /// connected team's. One tried before is looked for first, as its answer
-    /// may have been lost.
+    /// connected team's, and answers the tracker's id of it. One tried before
+    /// is looked for first, as its answer may have been lost, and what the
+    /// issue was sent under an earlier key is not sent again. Whether it is
+    /// still wanted is asked last, so an entry goes out after its todo was
+    /// unlinked only when its request was already on its way.
     ///
     /// # Errors
-    /// Returns a [`ConfigError`] when the store cannot be used; what the
-    /// tracker answered is the value.
+    /// Returns [`Unsent`] when no comment is known to be on the issue.
     fn deliver(
         &self,
-        project: &ConnectedProject,
         delivery: &DueDelivery,
         token: &TrackerToken,
-    ) -> Result<Result<(), TrackerFailure>, ConfigError> {
-        let tracker = &self.deps.tracker;
+    ) -> Result<TrackerIssueId, Unsent> {
+        let (queue, tracker) = (&self.deps.queue, &self.deps.tracker);
         let link = delivery.link();
-        let reference = link.issue_id().as_deref().unwrap_or(link.issue().as_ref());
-        let issue = match tracker.issue(token, reference) {
-            Ok(issue) => issue,
-            Err(failure) => return Ok(Err(failure)),
-        };
-        if issue.team() != project.connection().team() {
-            return Ok(Err(TrackerFailure::OtherTeam(issue.team().clone())));
+        let issue = tracker.issue(token, link.reference())?;
+        let id = issue.found().id();
+        if link.found().as_ref() != Some(issue.found()) {
+            queue.keep_issue(delivery, issue.found())?;
         }
-        if link.issue_id().as_ref() != Some(issue.id()) || link.url().as_ref() != Some(issue.url())
+        if queue.was_sent(delivery, id)?
+            || (*delivery.tries() > 0 && tracker.has_comment(token, delivery.comment())?)
         {
-            self.deps.queue.keep_issue(project.root(), link, &issue)?;
+            return Ok(id.clone());
         }
-        if *delivery.tries() > 0 {
-            match tracker.has_comment(token, delivery.comment()) {
-                Ok(true) => return Ok(Ok(())),
-                Ok(false) => {},
-                Err(failure) => return Ok(Err(failure)),
-            }
+        if issue.team() != delivery.connection().team() {
+            return Err(TrackerFailure::OtherTeam(issue.team().clone()).into());
         }
-        Ok(tracker.comment(
+        if !queue.is_wanted(delivery)? {
+            return Err(Unsent::Unwanted);
+        }
+        tracker.comment(
             token,
             &NewComment::builder()
                 .id(delivery.comment().clone())
-                .issue_id(issue.id().clone())
+                .issue_id(id.clone())
                 .entry(delivery.entry().clone())
                 .build(),
-        ))
+        )?;
+        Ok(id.clone())
     }
 
-    /// The token of `project`, printed by its command unless the same
-    /// command printed it before.
-    fn token(&mut self, project: &ConnectedProject) -> Option<TrackerToken> {
-        let command = project.connection().token_command();
-        if let Some(held) = self.tokens.get(project.root())
-            && held.command == command.as_ref()
+    /// The token `delivery` goes out with, printed by its connection's
+    /// command unless the same command printed it before.
+    fn token(&mut self, delivery: &DueDelivery) -> Option<TrackerToken> {
+        let root = delivery.entry().project();
+        let command = delivery.connection().token_command();
+        if let Some(held) = self.tokens.get(root)
+            && held.command == *command
         {
             return Some(held.token.clone());
         }
         let token = self.deps.tokens.token(command)?;
-        self.tokens.insert(project.root().clone(), HeldToken {
-            command: command.as_ref().to_string(),
+        self.tokens.insert(root.clone(), HeldToken {
+            command: command.clone(),
             token: token.clone(),
         });
         Some(token)
     }
 
-    /// Pauses `project` for `reason` and tells the user, once.
+    /// Leaves the project of `delivery` alone until `until`, unless it is
+    /// connected afresh.
+    fn hold(&mut self, delivery: &DueDelivery, until: EpochSeconds) {
+        self.holds.insert(delivery.entry().project().clone(), Hold {
+            connection: delivery.connection().clone(),
+            until,
+        });
+    }
+
+    /// Pauses the project of `delivery`, whose connection failed for
+    /// `reason`, and tells the user, once. A command the ending service
+    /// killed says nothing of the connection, so that pauses nothing, and a
+    /// pause that cannot be written holds the project instead, so its command
+    /// does not run at every look.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] when the store cannot be used.
-    fn pause(&self, project: &ConnectedProject, reason: PauseReason) -> Result<Next, ConfigError> {
-        if self.deps.queue.pause(project.root(), reason)? {
+    fn pause(
+        &mut self,
+        delivery: &DueDelivery,
+        reason: PauseReason,
+        now: EpochSeconds,
+    ) -> Result<Next, ConfigError> {
+        if self.has_ended() {
+            return Ok(Next::Leave);
+        }
+        let root = delivery.entry().project();
+        let paused = self
+            .deps
+            .queue
+            .pause(root, delivery.connection(), reason)
+            .inspect_err(|_| self.hold(delivery, now.after(self.schedule.max_retry())))?;
+        if paused {
             self.notices.locked().push(
                 Notice::builder()
                     .at(SystemTime::now())
-                    .project(Some(project.root().clone()))
+                    .project(Some(root.clone()))
                     .process(None)
                     .level(NoticeLevel::Error)
-                    .message(format!(
-                        "{PAUSED_NOTICE}: {}; {PAUSED_NEXT_STEP}",
-                        reason.get_message().unwrap_or_default()
-                    ))
+                    .message(format!("{PAUSED_NOTICE}: {}", reason.advice()))
                     .build(),
             );
-            self.deps.pauses.paused(project.root(), reason);
+            self.deps.pauses.paused(root, reason);
         }
         Ok(Next::Leave)
     }
@@ -239,15 +316,18 @@ impl SendRun {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use crossbeam_channel::{Sender, bounded};
-    use muster_domain::coordination::TeamKey;
+    use muster_domain::coordination::{TeamKey, testing::linear_connection};
 
     use super::*;
     use crate::{
         notice::Notices,
-        tracking::testing::{FakeQueue, FakeTokens, FakeTracker, RecordingPauses, TEAM},
+        tracking::testing::{FakeQueue, FakeTokens, FakeTracker, RecordingPauses, TEAM, issue_id},
     };
 
     /// When every test runs.
@@ -267,10 +347,8 @@ mod tests {
         pauses: Arc<RecordingPauses>,
         /// The run.
         run: SendRun,
-        /// Keeps the run from seeing its end.
-        _running: Sender<()>,
-        /// Where the run would see its end.
-        ended: Receiver<()>,
+        /// Dropped to end the service.
+        running: Arc<Mutex<Option<Sender<()>>>>,
     }
 
     impl Fixture {
@@ -293,15 +371,27 @@ mod tests {
                 tracker,
                 tokens,
                 pauses,
-                run: SendRun::new(deps, Notices::shared(None), SendSchedule::service()),
-                _running: running,
-                ended,
+                run: SendRun::builder()
+                    .deps(deps)
+                    .notices(Notices::shared(None))
+                    .schedule(SendSchedule::service())
+                    .ended(ended)
+                    .build(),
+                running: Arc::new(Mutex::new(Some(running))),
             }
         }
 
         /// Looks at the queue once.
         fn look(&mut self) {
-            self.run.send_due(now, &self.ended);
+            self.run.send_due(now);
+        }
+
+        /// When the last settled try is to be made again.
+        fn due_again(&self) -> EpochSeconds {
+            match self.queue.outcomes().last() {
+                Some(DeliveryOutcome::Again { due, .. }) => *due,
+                other => panic!("{other:?}"),
+            }
         }
     }
 
@@ -317,8 +407,8 @@ mod tests {
         fixture.look();
         assert_eq!(fixture.tracker.comments(), ["one", "two"]);
         assert_eq!(fixture.queue.outcomes(), [
-            DeliveryOutcome::Sent,
-            DeliveryOutcome::Sent
+            DeliveryOutcome::Sent(issue_id()),
+            DeliveryOutcome::Sent(issue_id())
         ]);
         assert_eq!(fixture.tokens.asked(), 1);
     }
@@ -331,16 +421,14 @@ mod tests {
         fixture.tracker.lose_answer();
         fixture.look();
         let wait = SendSchedule::service().first_retry();
-        assert_eq!(fixture.queue.outcomes(), [DeliveryOutcome::Again(
-            now().after(wait)
-        )]);
+        assert_eq!(fixture.due_again(), now().after(wait));
 
         fixture.queue.make_due();
         fixture.look();
         assert_eq!(fixture.tracker.comments(), ["one"]);
         assert_eq!(
             fixture.queue.outcomes().last(),
-            Some(&DeliveryOutcome::Sent)
+            Some(&DeliveryOutcome::Sent(issue_id()))
         );
     }
 
@@ -415,9 +503,8 @@ mod tests {
         });
         fixture.look();
         fixture.look();
-        assert_eq!(fixture.queue.outcomes(), [DeliveryOutcome::Again(
-            now().after(pause)
-        )]);
+        assert_eq!(fixture.queue.outcomes().len(), 1);
+        assert_eq!(fixture.due_again(), now().after(pause));
         assert!(fixture.tracker.comments().is_empty());
     }
 
@@ -431,5 +518,148 @@ mod tests {
         assert!(fixture.tracker.comments().is_empty());
         fixture.look();
         assert_eq!(fixture.tracker.comments(), ["two"]);
+    }
+
+    /// A connection changed while its token was printed sends under the new
+    /// one alone.
+    #[test]
+    fn a_connection_changed_meanwhile_is_the_one_used() {
+        let mut fixture = Fixture::new(&[("ENG-1", "old")], &["old", "new"]);
+        fixture.tracker.reject("old");
+        let queue = fixture.queue.clone();
+        fixture.tokens.during_run(Box::new(move || {
+            queue.reconnect(linear_connection(TEAM, "print-new"), ("ENG-2", "new"));
+        }));
+        fixture.look();
+        assert_eq!(fixture.tracker.comments(), ["new"]);
+        assert_eq!(fixture.queue.outcomes(), [
+            DeliveryOutcome::Sent(issue_id())
+        ]);
+        assert_eq!(fixture.tokens.asked(), 2);
+    }
+
+    /// The failure of a connection changed meanwhile pauses no later one.
+    #[test]
+    fn a_failed_command_pauses_no_later_connection() {
+        let mut fixture = Fixture::new(&[("ENG-1", "old")], &[]);
+        let queue = fixture.queue.clone();
+        fixture.tokens.during_run(Box::new(move || {
+            queue.reconnect(linear_connection(TEAM, "print-new"), ("ENG-2", "new"));
+        }));
+        fixture.look();
+        assert!(fixture.pauses.told().is_empty());
+    }
+
+    /// A team read before the project was connected to another refuses
+    /// nothing for good.
+    #[test]
+    fn a_team_changed_during_the_lookup_refuses_nothing() {
+        let mut fixture = Fixture::new(&[("ENG-1", "old")], &["t", "t"]);
+        let queue = fixture.queue.clone();
+        fixture.tracker.move_to(TeamKey::try_new("OPS").unwrap());
+        fixture.tracker.during_lookup(Box::new(move || {
+            queue.reconnect(linear_connection("OPS", "print-token"), ("OPS-1", "new"));
+        }));
+        fixture.look();
+        assert_eq!(fixture.tracker.comments(), ["new"]);
+        assert_eq!(fixture.queue.outcomes(), [
+            DeliveryOutcome::Sent(issue_id())
+        ]);
+    }
+
+    /// Nothing goes out once its todo was unlinked, be it while the issue is
+    /// looked up or while a rejected token is printed again.
+    #[test]
+    fn nothing_goes_out_after_an_unlink() {
+        let mut looked_up = Fixture::new(&[("ENG-1", "one")], &["t"]);
+        let queue = looked_up.queue.clone();
+        looked_up
+            .tracker
+            .during_lookup(Box::new(move || queue.unlink()));
+        looked_up.look();
+        assert!(looked_up.tracker.comments().is_empty());
+
+        let mut printed = Fixture::new(&[("ENG-1", "one"), ("ENG-1", "two")], &["old", "new"]);
+        printed.look();
+        assert_eq!(printed.tracker.comments().len(), 2);
+        printed.queue.add_entry("ENG-1", "three");
+        printed.tracker.reject("old");
+        let queue = printed.queue.clone();
+        printed.tokens.during_run(Box::new(move || queue.unlink()));
+        printed.look();
+        assert_eq!(printed.tokens.asked(), 2);
+        assert_eq!(printed.tracker.comments().len(), 2);
+    }
+
+    /// What the token may not do pauses the project and keeps every entry.
+    #[test]
+    fn a_token_that_may_not_comment_pauses_and_refuses_nothing() {
+        let mut fixture = Fixture::new(&[("ENG-1", "one"), ("ENG-1", "two")], &["t"]);
+        fixture
+            .tracker
+            .fail_next(TrackerFailure::NotAllowed("read only".to_string()));
+        fixture.look();
+        assert_eq!(fixture.pauses.told(), [PauseReason::NotAllowed]);
+        assert!(matches!(fixture.queue.outcomes()[..], [
+            DeliveryOutcome::Again { .. }
+        ]));
+    }
+
+    /// An entry its issue was sent under an earlier key is not sent again.
+    #[test]
+    fn a_renamed_issue_is_not_sent_its_thread_again() {
+        let mut fixture = Fixture::new(&[("OPS-1", "one")], &["t"]);
+        fixture.queue.remember_sent();
+        fixture.look();
+        assert!(fixture.tracker.comments().is_empty());
+        assert_eq!(fixture.queue.outcomes(), [
+            DeliveryOutcome::Sent(issue_id())
+        ]);
+    }
+
+    /// Projects take turns, so no backlog holds up another project.
+    #[test]
+    fn projects_take_turns() {
+        let mut fixture = Fixture::new(&[("ENG-1", "a1"), ("ENG-1", "a2")], &["t", "t"]);
+        fixture
+            .queue
+            .add_project("other", &[("ENG-9", "b1"), ("ENG-9", "b2")]);
+        fixture.look();
+        assert_eq!(fixture.tracker.comments(), ["a1", "b1", "a2", "b2"]);
+    }
+
+    /// A tracker cannot ask to be left alone for good.
+    #[test]
+    fn a_rate_limit_holds_no_longer_than_the_longest_retry() {
+        let mut fixture = Fixture::new(&[("ENG-1", "one")], &["t"]);
+        fixture.tracker.fail_next(TrackerFailure::RateLimited {
+            retry_after: Some(Duration::from_secs(u64::MAX)),
+        });
+        fixture.look();
+        let longest = SendSchedule::service().max_retry();
+        assert_eq!(fixture.due_again(), now().after(longest));
+    }
+
+    /// A pause that cannot be written does not run the command at each look.
+    #[test]
+    fn a_pause_that_fails_holds_the_project() {
+        let mut fixture = Fixture::new(&[("ENG-1", "one")], &[]);
+        fixture.queue.fail_to_pause();
+        fixture.look();
+        fixture.look();
+        assert_eq!(fixture.tokens.asked(), 1);
+    }
+
+    /// A command killed as the service ends pauses nothing.
+    #[test]
+    fn a_command_cut_short_by_the_end_pauses_nothing() {
+        let mut fixture = Fixture::new(&[("ENG-1", "one")], &[]);
+        let running = fixture.running.clone();
+        fixture.tokens.during_run(Box::new(move || {
+            running.locked().take();
+        }));
+        fixture.look();
+        assert_eq!(fixture.tokens.asked(), 1);
+        assert!(fixture.pauses.told().is_empty());
     }
 }

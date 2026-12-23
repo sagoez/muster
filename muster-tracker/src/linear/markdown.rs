@@ -6,7 +6,11 @@ use muster_domain::coordination::LedgerEntry;
 const ESCAPE: char = '\\';
 /// What starts a mention.
 const MENTION: char = '@';
-/// Shows as nothing, and parts a mention's mark from the name after it.
+/// Linear's own address, up to its last dot. Linear turns the address of a
+/// person, an issue or a document into a mention of it.
+const LINEAR_ADDRESS: &str = "linear.";
+/// Shows as nothing, and parts what would mention someone: a mark from the
+/// name after it, Linear's address in two.
 const WORD_JOINER: char = '\u{2060}';
 /// Shows as a space, and indents no line into a code block.
 const HARD_SPACE: char = '\u{a0}';
@@ -27,7 +31,9 @@ pub(super) fn comment_body(entry: &LedgerEntry) -> String {
 /// `text` as Markdown that shows it as it is: no formatting, link, HTML or
 /// mention, each line kept.
 fn plain(text: &str) -> String {
-    text.lines()
+    // Markdown ends a line at a lone carriage return too.
+    text.replace("\r\n", "\n")
+        .split(['\n', '\r'])
         .map(plain_line)
         .collect::<Vec<_>>()
         .join(LINE_BREAK)
@@ -38,12 +44,14 @@ fn plain_line(line: &str) -> String {
     let words = line.trim_start();
     let indent = line.chars().count() - words.chars().count();
     let mut plain: String = iter::repeat_n(HARD_SPACE, indent).collect();
+    let mut shown = String::with_capacity(words.len());
     for char in words.chars() {
         if char.is_ascii_punctuation() {
             plain.push(ESCAPE);
         }
         plain.push(char);
-        if char == MENTION {
+        shown.push(char.to_ascii_lowercase());
+        if char == MENTION || shown.ends_with(LINEAR_ADDRESS) {
             plain.push(WORD_JOINER);
         }
     }
@@ -65,5 +73,17 @@ mod tests {
             plain("a\n    b\n\nc"),
             "a  \n\u{a0}\u{a0}\u{a0}\u{a0}b  \n  \nc"
         );
+        assert_eq!(plain("a\r\r    b"), plain("a\n\n    b"));
+        assert_eq!(plain("a\r\nb"), plain("a\nb"));
+    }
+
+    /// Linear's own address never stays whole, in any case.
+    #[test]
+    fn an_address_of_linear_is_parted() {
+        for address in ["https://linear.app/x/profiles/ana", "Linear.App/x"] {
+            let shown = plain(address).replace(ESCAPE, "").to_lowercase();
+            assert!(!shown.contains("linear.app"), "{shown}");
+            assert!(shown.contains("linear.\u{2060}app"), "{shown}");
+        }
     }
 }

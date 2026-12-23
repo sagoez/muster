@@ -1,7 +1,8 @@
 use strum::EnumString;
 
 /// The type Linear gives an error in `extensions.type`, as its own SDK names
-/// each one muster acts on; any other is a refusal.
+/// each one muster acts on. Any other says nothing of whether the request
+/// would fail again, so it is tried again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString)]
 pub(super) enum LinearErrorType {
     /// The token was not accepted.
@@ -10,13 +11,22 @@ pub(super) enum LinearErrorType {
     /// Too many requests were made.
     #[strum(serialize = "ratelimited")]
     RateLimited,
-    /// Linear failed on its own side.
-    #[strum(serialize = "internal error")]
-    Internal,
-    /// Linear could not reach something it needed.
-    #[strum(serialize = "network error")]
-    Network,
-    /// Linear waited too long on another write.
-    #[strum(serialize = "lock timeout")]
-    LockTimeout,
+    /// The token may not do this.
+    #[strum(serialize = "forbidden")]
+    Forbidden,
+    /// The workspace's plan does not include this.
+    #[strum(serialize = "feature not accessible")]
+    FeatureNotAccessible,
+    /// The workspace used up what its plan allows.
+    #[strum(serialize = "usage limit exceeded")]
+    UsageLimitExceeded,
+    /// What was sent does not do, or names nothing there is.
+    #[strum(serialize = "invalid input")]
+    InvalidInput,
+    /// The request does not do for a reason meant for people.
+    #[strum(serialize = "user error")]
+    UserError,
+    /// The query itself does not do.
+    #[strum(serialize = "graphql error")]
+    GraphQl,
 }

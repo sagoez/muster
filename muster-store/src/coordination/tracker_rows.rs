@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        CommentId, ConnectedProject, DeliveryOutcome, DeliveryState, DueDelivery, IssueKey,
-        IssueLink, LedgerEntry, LedgerKind, LinkedThread, PauseReason, TeamKey, TodoId,
-        TokenCommand, TrackedIssue, TrackerConnection, TrackerKind, TrackerRefusal,
+        CommentId, DeliveryOutcome, DeliveryState, DueDelivery, FoundIssue, IssueKey, IssueLink,
+        IssueUrl, LedgerEntry, LedgerKind, LinkedThread, PauseReason, TeamKey, TodoId,
+        TokenCommand, TrackerConnection, TrackerIssueId, TrackerKind, TrackerRefusal,
     },
     port::{DeliveryQueue, TrackerStore},
     value::{EpochSeconds, ProjectRoot},
@@ -17,18 +17,19 @@ use muster_os::clock::epoch_now;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 use crate::{
+    coordination::ledger_rows::ENTRY_KIND,
     sql::{BindInteger, Field, FromRow, ReadRows},
     sqlite_store::SqliteStore,
-    state::project_rows::{FOLDER_NOT_ABSOLUTE, ProjectRows},
+    state::project_rows::ProjectRows,
     store_error::StoreError,
 };
 
 /// Selects the columns a [`TrackerConnection`] is read from, of `:project`.
 const SELECT_TRACKER: &str = "\
 SELECT kind, team, token_command, paused FROM trackers WHERE project_id = :project";
-/// Selects each project that sends, by its root, with its connection.
+/// Selects the root of each project that sends.
 const SELECT_SENDING: &str = "\
-SELECT p.root AS project, t.kind, t.team, t.token_command, t.paused \
+SELECT p.root \
 FROM trackers t JOIN projects p ON p.id = t.project_id \
 WHERE t.paused IS NULL ORDER BY t.project_id";
 /// Connects `:project`, in place of its earlier connection.
@@ -42,9 +43,11 @@ const DELETE_TRACKER: &str = "DELETE FROM trackers WHERE project_id = :project";
 /// Lets `:project` send again if it is paused.
 const RESUME_TRACKER: &str = "\
 UPDATE trackers SET paused = NULL WHERE project_id = :project AND paused IS NOT NULL";
-/// Pauses `:project` for `:reason` if it is not paused.
+/// Pauses `:project` for `:reason` if it is not paused and still has the
+/// connection given.
 const PAUSE_TRACKER: &str = "\
-UPDATE trackers SET paused = :reason WHERE project_id = :project AND paused IS NULL";
+UPDATE trackers SET paused = :reason WHERE project_id = :project AND paused IS NULL \
+  AND kind = :kind AND team = :team AND token_command = :command";
 /// Whether `:project` links any todo.
 const HAS_LINKS: &str = "SELECT EXISTS (SELECT 1 FROM issue_links WHERE project_id = :project)";
 /// Whether `:project` has the todo `:todo`.
@@ -73,9 +76,11 @@ ORDER BY l.id";
 const INSERT_DELIVERY: &str = "\
 INSERT INTO ledger_deliveries (entry_id, issue, comment, state, due_at) \
 VALUES (:entry, :issue, :comment, :state, :now)";
-/// Drops what of `:project`, or of its `:todo` when not NULL, is in `:state`.
-const DELETE_DELIVERIES: &str = "\
-DELETE FROM ledger_deliveries WHERE state = :state AND entry_id IN (\
+/// Drops what of `:project`, or of its `:todo` when not NULL, was never sent:
+/// what the tracker refused, and what waits and was never tried.
+const DELETE_UNSENT: &str = "\
+DELETE FROM ledger_deliveries \
+WHERE (state = :refused OR (state = :waiting AND tries = 0)) AND entry_id IN (\
     SELECT id FROM ledger WHERE project_id = :project AND (:todo IS NULL OR todo_id = :todo))";
 /// Has everything of `:project` in `:state` tried at `:now`.
 const HASTEN_DELIVERIES: &str = "\
@@ -83,7 +88,8 @@ UPDATE ledger_deliveries SET due_at = :now WHERE state = :state \
   AND entry_id IN (SELECT id FROM ledger WHERE project_id = :project)";
 /// Selects the oldest delivery of `:project` in `:state` due at `:now` whose
 /// link stands, with its entry and link, past any issue an older one still
-/// waits for.
+/// waits for. One never tried is due whatever the clock said when it was
+/// queued.
 const SELECT_DUE: &str = "\
 WITH live AS (\
     SELECT d.entry_id, d.issue, d.comment, d.tries, d.due_at, k.issue_id, k.url \
@@ -94,33 +100,45 @@ WITH live AS (\
 SELECT l.id, l.agent, p.root AS project, l.todo_id, l.kind, l.detail, l.at, \
     live.issue, live.comment, live.tries, live.issue_id, live.url \
 FROM live JOIN ledger l ON l.id = live.entry_id JOIN projects p ON p.id = l.project_id \
-WHERE live.due_at <= :now AND NOT EXISTS (\
+WHERE (live.tries = 0 OR live.due_at <= :now) AND NOT EXISTS (\
     SELECT 1 FROM live older WHERE older.issue = live.issue AND older.entry_id < live.entry_id) \
 ORDER BY l.id LIMIT 1";
-/// Counts a try of the delivery `:comment` names while it is in `:state`.
+/// Whether the delivery `:comment` names is in `:state`, its link stands and
+/// its project sends over the connection given.
+const IS_WANTED: &str = "\
+SELECT EXISTS (SELECT 1 FROM ledger_deliveries d JOIN ledger e ON e.id = d.entry_id \
+    JOIN issue_links k ON k.project_id = e.project_id AND k.todo_id = e.todo_id \
+        AND k.issue = d.issue \
+    JOIN trackers t ON t.project_id = e.project_id \
+    WHERE d.comment = :comment AND d.state = :state AND t.paused IS NULL \
+      AND t.kind = :kind AND t.team = :team AND t.token_command = :command)";
+/// Counts a try of the delivery `:comment` names.
 const COUNT_TRY: &str = "\
-UPDATE ledger_deliveries SET tries = tries + 1 WHERE comment = :comment AND state = :state";
+UPDATE ledger_deliveries SET tries = tries + 1 WHERE comment = :comment";
+/// Whether the entry of the delivery `:comment` names was sent to the issue
+/// the tracker knows as `:id`.
+const WAS_SENT: &str = "\
+SELECT EXISTS (SELECT 1 FROM ledger_deliveries d JOIN ledger_deliveries s \
+    ON s.entry_id = d.entry_id WHERE d.comment = :comment AND s.issue_id = :id)";
 /// Records how a try of the delivery `:comment` names ended.
 const SETTLE: &str = "\
 UPDATE ledger_deliveries \
-SET state = :state, refusal = :refusal, due_at = coalesce(:due, due_at) \
+SET state = :state, issue_id = :id, failure = :failure, due_at = coalesce(:due, due_at) \
 WHERE comment = :comment";
 /// Selects each link of `:project` with how many of its thread's entries
-/// stand in each state, and why its newest refused one was.
+/// stand in each state, and why the newest that failed did.
 const SELECT_THREADS: &str = "\
 SELECT k.todo_id, k.issue, k.issue_id, k.url, \
     count(*) FILTER (WHERE d.state = :waiting) AS waiting, \
     count(*) FILTER (WHERE d.state = :sent) AS sent, \
     count(*) FILTER (WHERE d.state = :refused) AS refused, \
-    (SELECT r.refusal FROM ledger_deliveries r JOIN ledger m ON m.id = r.entry_id \
+    (SELECT r.failure FROM ledger_deliveries r JOIN ledger m ON m.id = r.entry_id \
      WHERE m.project_id = k.project_id AND m.todo_id = k.todo_id AND r.issue = k.issue \
-       AND r.state = :refused ORDER BY m.id DESC LIMIT 1) AS refusal \
+       AND r.failure IS NOT NULL ORDER BY m.id DESC LIMIT 1) AS failure \
 FROM issue_links k \
 LEFT JOIN ledger l ON l.project_id = k.project_id AND l.todo_id = k.todo_id \
 LEFT JOIN ledger_deliveries d ON d.entry_id = l.id AND d.issue = k.issue \
 WHERE k.project_id = :project GROUP BY k.todo_id ORDER BY k.todo_id";
-/// What a stored project root is called in a refusal.
-const PROJECT_ROOT: &str = "project root";
 /// What a stored tracker kind is called in a refusal.
 const TRACKER_KIND: &str = "tracker kind";
 /// What a stored team key is called in a refusal.
@@ -137,8 +155,10 @@ const ISSUE_KEY: &str = "linked issue key";
 const COMMENT_ID: &str = "delivery comment id";
 /// What a stored count is called in a refusal.
 const DELIVERY_COUNT: &str = "delivery count";
-/// What a stored entry kind is called in a refusal.
-const ENTRY_KIND: &str = "ledger entry kind";
+/// What a stored issue id is called in a refusal.
+const ISSUE_ID: &str = "linked issue id";
+/// What a stored issue address is called in a refusal.
+const ISSUE_URL: &str = "linked issue address";
 /// Why a stored value that does not read as its type is refused.
 const OUT_OF_FORM: &str = "it is not in the form muster writes";
 
@@ -284,16 +304,64 @@ impl<'a> TrackerRows<'a> {
             .map_err(StoreError::sqlite)
     }
 
-    /// Drops what still waits of `todo`'s thread, or of the whole project.
+    /// The oldest entry due at `now`, with the connection it goes out under;
+    /// none while the project is paused or connected to nothing.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read or parsed.
+    fn due(&self, now: EpochSeconds) -> Result<Option<DueDelivery>, ConfigError> {
+        let Some(connection) = self
+            .connection()?
+            .filter(|connection| connection.paused().is_none())
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .conn
+            .read_rows(
+                SELECT_DUE,
+                named_params! {
+                    ":project": self.project,
+                    ":state": DeliveryState::Waiting.to_string(),
+                    ":now": now.bound(),
+                },
+                |row| Self::delivery(row, &connection),
+            )?
+            .pop())
+    }
+
+    /// The delivery a [`SELECT_DUE`] row holds, to go out under
+    /// `connection`.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the row does not parse.
+    fn delivery(row: &Row, connection: &TrackerConnection) -> Result<DueDelivery, ConfigError> {
+        let comment: String = row.get("comment").map_err(StoreError::sqlite)?;
+        let tries: i64 = row.get("tries").map_err(StoreError::sqlite)?;
+        Ok(DueDelivery::builder()
+            .entry(LedgerEntry::from_row(row)?)
+            .comment(
+                CommentId::try_new(comment).map_err(|_| Field(COMMENT_ID).corrupt(OUT_OF_FORM))?,
+            )
+            .link(IssueLink::from_row(row)?)
+            .connection(connection.clone())
+            .tries(u32::try_from(tries).map_err(|error| Field(DELIVERY_COUNT).refused(&error))?)
+            .build())
+    }
+
+    /// Drops what of `todo`'s thread, or of the whole project, was never
+    /// sent. An entry that was tried stays with its comment id, since it may
+    /// have arrived.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be written.
-    fn drop_waiting(&self, todo: Option<&TodoId>) -> Result<(), ConfigError> {
+    fn drop_unsent(&self, todo: Option<&TodoId>) -> Result<(), ConfigError> {
         self.conn
-            .execute(DELETE_DELIVERIES, named_params! {
+            .execute(DELETE_UNSENT, named_params! {
                 ":project": self.project,
                 ":todo": todo.map(AsRef::<str>::as_ref),
-                ":state": DeliveryState::Waiting.to_string(),
+                ":refused": DeliveryState::Refused.to_string(),
+                ":waiting": DeliveryState::Waiting.to_string(),
             })
             .map_err(StoreError::sqlite)?;
         Ok(())
@@ -301,7 +369,7 @@ impl<'a> TrackerRows<'a> {
 }
 
 impl FromRow for TrackerConnection {
-    /// Reads a [`SELECT_TRACKER`] or [`SELECT_SENDING`] row.
+    /// Reads a [`SELECT_TRACKER`] row.
     fn from_row(row: &Row) -> Result<Self, ConfigError> {
         let kind: String = row.get("kind").map_err(StoreError::sqlite)?;
         let team: String = row.get("team").map_err(StoreError::sqlite)?;
@@ -327,30 +395,30 @@ impl FromRow for TrackerConnection {
     }
 }
 
-impl FromRow for ConnectedProject {
-    /// Reads a [`SELECT_SENDING`] row.
-    fn from_row(row: &Row) -> Result<Self, ConfigError> {
-        let root: String = row.get("project").map_err(StoreError::sqlite)?;
-        Ok(ConnectedProject::builder()
-            .root(
-                ProjectRoot::try_new(PathBuf::from(root))
-                    .map_err(|_| Field(PROJECT_ROOT).corrupt(FOLDER_NOT_ABSOLUTE))?,
-            )
-            .connection(TrackerConnection::from_row(row)?)
-            .build())
-    }
-}
-
 impl FromRow for IssueLink {
     /// Reads a [`SELECT_THREADS`] or [`SELECT_DUE`] row.
     fn from_row(row: &Row) -> Result<Self, ConfigError> {
         let todo: String = row.get("todo_id").map_err(StoreError::sqlite)?;
         let issue: String = row.get("issue").map_err(StoreError::sqlite)?;
+        let id: Option<String> = row.get("issue_id").map_err(StoreError::sqlite)?;
+        let url: Option<String> = row.get("url").map_err(StoreError::sqlite)?;
+        let found = id
+            .zip(url)
+            .map(|(id, url)| -> Result<FoundIssue, ConfigError> {
+                Ok(FoundIssue::builder()
+                    .id(TrackerIssueId::try_new(id)
+                        .map_err(|_| Field(ISSUE_ID).corrupt(OUT_OF_FORM))?)
+                    .url(
+                        IssueUrl::try_new(url)
+                            .map_err(|_| Field(ISSUE_URL).corrupt(OUT_OF_FORM))?,
+                    )
+                    .build())
+            })
+            .transpose()?;
         Ok(IssueLink::builder()
             .todo(TodoId::try_new(todo).map_err(|error| Field(LINKED_TODO).refused(&error))?)
             .issue(IssueKey::try_new(issue).map_err(|_| Field(ISSUE_KEY).corrupt(OUT_OF_FORM))?)
-            .issue_id(row.get("issue_id").map_err(StoreError::sqlite)?)
-            .url(row.get("url").map_err(StoreError::sqlite)?)
+            .found(found)
             .build())
     }
 }
@@ -370,24 +438,31 @@ impl FromRow for LinkedThread {
             .refused(
                 usize::try_from(refused).map_err(|error| Field(DELIVERY_COUNT).refused(&error))?,
             )
-            .refusal(row.get("refusal").map_err(StoreError::sqlite)?)
+            .failure(row.get("failure").map_err(StoreError::sqlite)?)
             .build())
     }
 }
 
-impl FromRow for DueDelivery {
-    /// Reads a [`SELECT_DUE`] row.
-    fn from_row(row: &Row) -> Result<Self, ConfigError> {
-        let comment: String = row.get("comment").map_err(StoreError::sqlite)?;
-        let tries: i64 = row.get("tries").map_err(StoreError::sqlite)?;
-        Ok(DueDelivery::builder()
-            .entry(LedgerEntry::from_row(row)?)
-            .comment(
-                CommentId::try_new(comment).map_err(|_| Field(COMMENT_ID).corrupt(OUT_OF_FORM))?,
-            )
-            .link(IssueLink::from_row(row)?)
-            .tries(u32::try_from(tries).map_err(|error| Field(DELIVERY_COUNT).refused(&error))?)
-            .build())
+impl SqliteStore {
+    /// Whether `delivery` is still to be sent under its connection, as
+    /// `conn` sees it.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read.
+    fn still_wants(conn: &Connection, delivery: &DueDelivery) -> Result<bool, ConfigError> {
+        let connection = delivery.connection();
+        conn.query_row(
+            IS_WANTED,
+            named_params! {
+                ":comment": delivery.comment().as_ref(),
+                ":state": DeliveryState::Waiting.to_string(),
+                ":kind": connection.kind().to_string(),
+                ":team": connection.team().as_ref(),
+                ":command": connection.token_command().as_ref(),
+            },
+            |row| row.get(0),
+        )
+        .map_err(StoreError::sqlite)
     }
 }
 
@@ -424,7 +499,7 @@ impl TrackerStore for SqliteStore {
     fn disconnect_tracker(&self, root: &ProjectRoot) -> Result<bool, ConfigError> {
         self.write(|conn| {
             let rows = TrackerRows::of(conn, root)?;
-            rows.drop_waiting(None)?;
+            rows.drop_unsent(None)?;
             conn.execute(DELETE_TRACKER, named_params! { ":project": rows.project })
                 .map(|dropped| dropped > 0)
                 .map_err(StoreError::sqlite)
@@ -486,7 +561,7 @@ impl TrackerStore for SqliteStore {
     fn unlink_issue(&self, root: &ProjectRoot, todo: &TodoId) -> Result<bool, ConfigError> {
         self.write(|conn| {
             let rows = TrackerRows::of(conn, root)?;
-            rows.drop_waiting(Some(todo))?;
+            rows.drop_unsent(Some(todo))?;
             conn.execute(DELETE_LINK, named_params! {
                 ":project": rows.project,
                 ":todo": todo.as_ref(),
@@ -513,8 +588,17 @@ impl TrackerStore for SqliteStore {
 }
 
 impl DeliveryQueue for SqliteStore {
-    fn sending_projects(&self) -> Result<Vec<ConnectedProject>, ConfigError> {
-        self.read(|conn| conn.read_rows(SELECT_SENDING, [], ConnectedProject::from_row))
+    /// A root that does not read stops no other project.
+    fn sending_projects(&self) -> Result<Vec<ProjectRoot>, ConfigError> {
+        let roots = self.read(|conn| {
+            conn.read_rows(SELECT_SENDING, [], |row| {
+                row.get::<_, String>(0).map_err(StoreError::sqlite)
+            })
+        })?;
+        Ok(roots
+            .into_iter()
+            .filter_map(|root| ProjectRoot::try_new(PathBuf::from(root)).ok())
+            .collect())
     }
 
     fn due_delivery(
@@ -522,43 +606,61 @@ impl DeliveryQueue for SqliteStore {
         root: &ProjectRoot,
         now: EpochSeconds,
     ) -> Result<Option<DueDelivery>, ConfigError> {
-        self.read(|conn| {
-            Ok(conn
-                .read_rows(
-                    SELECT_DUE,
-                    named_params! {
-                        ":project": TrackerRows::of(conn, root)?.project,
-                        ":state": DeliveryState::Waiting.to_string(),
-                        ":now": now.bound(),
-                    },
-                    DueDelivery::from_row,
-                )?
-                .pop())
-        })
+        self.read(|conn| TrackerRows::of(conn, root)?.due(now))
+    }
+
+    fn is_wanted(&self, delivery: &DueDelivery) -> Result<bool, ConfigError> {
+        self.read(|conn| Self::still_wants(conn, delivery))
     }
 
     fn count_try(&self, delivery: &DueDelivery) -> Result<bool, ConfigError> {
         self.write(|conn| {
-            conn.execute(COUNT_TRY, named_params! {
-                ":comment": delivery.comment().as_ref(),
-                ":state": DeliveryState::Waiting.to_string(),
-            })
-            .map(|counted| counted > 0)
+            let wanted = Self::still_wants(conn, delivery)?;
+            if wanted {
+                conn.execute(COUNT_TRY, named_params! {
+                    ":comment": delivery.comment().as_ref(),
+                })
+                .map_err(StoreError::sqlite)?;
+            }
+            Ok(wanted)
+        })
+    }
+
+    fn was_sent(
+        &self,
+        delivery: &DueDelivery,
+        issue: &TrackerIssueId,
+    ) -> Result<bool, ConfigError> {
+        self.read(|conn| {
+            conn.query_row(
+                WAS_SENT,
+                named_params! {
+                    ":comment": delivery.comment().as_ref(),
+                    ":id": issue.as_ref(),
+                },
+                |row| row.get(0),
+            )
             .map_err(StoreError::sqlite)
         })
     }
 
     fn settle(&self, delivery: &DueDelivery, outcome: &DeliveryOutcome) -> Result<(), ConfigError> {
-        let (state, refusal, due) = match outcome {
-            DeliveryOutcome::Sent => (DeliveryState::Sent, None, None),
-            DeliveryOutcome::Refused(why) => (DeliveryState::Refused, Some(why), None),
-            DeliveryOutcome::Again(due) => (DeliveryState::Waiting, None, Some(due.bound())),
+        let state = match outcome {
+            DeliveryOutcome::Sent(_) => DeliveryState::Sent,
+            DeliveryOutcome::Refused(_) => DeliveryState::Refused,
+            DeliveryOutcome::Again { .. } => DeliveryState::Waiting,
+        };
+        let (issue, failure, due) = match outcome {
+            DeliveryOutcome::Sent(issue) => (Some(issue.as_ref()), None, None),
+            DeliveryOutcome::Refused(why) => (None, Some(why), None),
+            DeliveryOutcome::Again { due, why } => (None, Some(why), Some(due.bound())),
         };
         self.write(|conn| {
             conn.execute(SETTLE, named_params! {
                 ":comment": delivery.comment().as_ref(),
                 ":state": state.to_string(),
-                ":refusal": refusal,
+                ":id": issue,
+                ":failure": failure,
                 ":due": due,
             })
             .map_err(StoreError::sqlite)?;
@@ -566,30 +668,33 @@ impl DeliveryQueue for SqliteStore {
         })
     }
 
-    fn keep_issue(
-        &self,
-        root: &ProjectRoot,
-        link: &IssueLink,
-        issue: &TrackedIssue,
-    ) -> Result<(), ConfigError> {
+    fn keep_issue(&self, delivery: &DueDelivery, found: &FoundIssue) -> Result<(), ConfigError> {
         self.write(|conn| {
             conn.execute(KEEP_ISSUE, named_params! {
-                ":project": TrackerRows::of(conn, root)?.project,
-                ":todo": link.todo().as_ref(),
-                ":issue": link.issue().as_ref(),
-                ":id": issue.id(),
-                ":url": issue.url(),
+                ":project": TrackerRows::of(conn, delivery.entry().project())?.project,
+                ":todo": delivery.link().todo().as_ref(),
+                ":issue": delivery.link().issue().as_ref(),
+                ":id": found.id().as_ref(),
+                ":url": found.url().as_ref(),
             })
             .map_err(StoreError::sqlite)?;
             Ok(())
         })
     }
 
-    fn pause(&self, root: &ProjectRoot, reason: PauseReason) -> Result<bool, ConfigError> {
+    fn pause(
+        &self,
+        root: &ProjectRoot,
+        connection: &TrackerConnection,
+        reason: PauseReason,
+    ) -> Result<bool, ConfigError> {
         self.write(|conn| {
             conn.execute(PAUSE_TRACKER, named_params! {
                 ":project": TrackerRows::of(conn, root)?.project,
                 ":reason": reason.to_string(),
+                ":kind": connection.kind().to_string(),
+                ":team": connection.team().as_ref(),
+                ":command": connection.token_command().as_ref(),
             })
             .map(|paused| paused > 0)
             .map_err(StoreError::sqlite)
@@ -602,41 +707,115 @@ mod tests {
     use std::{fs, time::Duration};
 
     use muster_domain::{
-        coordination::{AgentId, Author, LedgerDetail, NewLedgerEntry, NewTodoTitle, TodoDeps},
+        coordination::{
+            AgentId, Author, LedgerDetail, NewLedgerEntry, NewTodoTitle, TodoDeps,
+            testing::linear_connection,
+        },
         port::{CoordinationStore, Ledger, StackStore},
     };
     use tempfile::TempDir;
 
     use super::*;
-    use crate::test_support::{fresh_store, spec};
+    use crate::test_support::{database, fresh_store, spec};
 
-    /// Registers a project at a fresh folder under `scratch`.
-    fn project(store: &SqliteStore, scratch: &TempDir) -> ProjectRoot {
-        let dir = scratch.path().join("shop");
-        fs::create_dir_all(&dir).unwrap();
-        let root = ProjectRoot::try_new(dir.canonicalize().unwrap()).unwrap();
-        store
-            .add_process(&root, &spec("web", "true"), &Author::human())
-            .unwrap();
-        root
+    /// A store with one registered project.
+    struct Shop {
+        /// The store.
+        store: SqliteStore,
+        /// The project's folder.
+        root: ProjectRoot,
+        /// Holds both.
+        scratch: TempDir,
     }
 
-    /// A store whose one project is connected to team ENG.
-    fn connected() -> (SqliteStore, TempDir, ProjectRoot) {
-        let (store, scratch) = fresh_store();
-        let root = project(&store, &scratch);
-        store.connect_tracker(&root, &connection("ENG")).unwrap();
-        (store, scratch, root)
-    }
+    impl Shop {
+        /// The project, connected to nothing.
+        fn new() -> Self {
+            let (store, scratch) = fresh_store();
+            let root = Self::register(&store, &scratch, "shop");
+            Self {
+                store,
+                root,
+                scratch,
+            }
+        }
 
-    /// A connection to `team`.
-    fn connection(team: &str) -> TrackerConnection {
-        TrackerConnection::builder()
-            .kind(TrackerKind::Linear)
-            .team(TeamKey::try_new(team).unwrap())
-            .token_command(TokenCommand::try_new("print-token").unwrap())
-            .paused(None)
-            .build()
+        /// The project, connected to team ENG.
+        fn connected() -> Self {
+            let shop = Self::new();
+            shop.store
+                .connect_tracker(&shop.root, &linear_connection("ENG", "print-token"))
+                .unwrap();
+            shop
+        }
+
+        /// Registers a project at the fresh folder `name` under `scratch`.
+        fn register(store: &SqliteStore, scratch: &TempDir, name: &str) -> ProjectRoot {
+            let dir = scratch.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let root = ProjectRoot::try_new(dir.canonicalize().unwrap()).unwrap();
+            store
+                .add_process(&root, &spec("web", "true"), &Author::human())
+                .unwrap();
+            root
+        }
+
+        /// The connection the project has.
+        fn connection(&self) -> TrackerConnection {
+            self.store.tracker(&self.root).unwrap().unwrap()
+        }
+
+        /// Adds a todo.
+        fn todo(&self) -> TodoId {
+            self.store
+                .add_todo(
+                    &self.root,
+                    &Author::human(),
+                    &NewTodoTitle::try_new("port the store").unwrap(),
+                    &TodoDeps::try_new(Vec::new()).unwrap(),
+                )
+                .unwrap()
+                .id()
+                .clone()
+        }
+
+        /// Records an entry of `kind` saying `text` on `todo`.
+        fn record(&self, todo: &TodoId, kind: LedgerKind, text: &str) {
+            self.store
+                .record(
+                    &NewLedgerEntry::builder()
+                        .agent(AgentId::parse("designer").unwrap())
+                        .project(self.root.clone())
+                        .todo(Some(todo.clone()))
+                        .kind(kind)
+                        .detail(LedgerDetail::try_new(text).unwrap())
+                        .build(),
+                )
+                .unwrap();
+        }
+
+        /// What is due now.
+        fn due(&self) -> Option<DueDelivery> {
+            self.store.due_delivery(&self.root, epoch_now()).unwrap()
+        }
+
+        /// Sends all that is due, answering what each entry said.
+        fn send_all(&self) -> Vec<String> {
+            let mut said = Vec::new();
+            while let Some(delivery) = self.due() {
+                self.store.settle(&delivery, &sent()).unwrap();
+                said.push(delivery.entry().detail().to_string());
+            }
+            said
+        }
+
+        /// Why linking `todo` to the issue `key` is refused.
+        fn refusal(&self, todo: &TodoId, key: &str) -> TrackerRefusal {
+            match self.store.link_issue(&self.root, todo, &issue(key)) {
+                Err(ConfigError::Tracker(refusal)) => refusal,
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// The issue key `key`.
@@ -644,66 +823,21 @@ mod tests {
         IssueKey::try_new(key).unwrap()
     }
 
-    /// Adds a todo to `root`.
-    fn todo(store: &SqliteStore, root: &ProjectRoot) -> TodoId {
-        store
-            .add_todo(
-                root,
-                &Author::human(),
-                &NewTodoTitle::try_new("port the store").unwrap(),
-                &TodoDeps::try_new(Vec::new()).unwrap(),
-            )
-            .unwrap()
-            .id()
-            .clone()
+    /// The id the tracker knows every issue here by.
+    fn issue_id() -> TrackerIssueId {
+        TrackerIssueId::try_new("issue-uuid").unwrap()
     }
 
-    /// Records an entry of `kind` saying `text` on `todo`.
-    fn record(
-        store: &SqliteStore,
-        root: &ProjectRoot,
-        todo: &TodoId,
-        kind: LedgerKind,
-        text: &str,
-    ) {
-        store
-            .record(
-                &NewLedgerEntry::builder()
-                    .agent(AgentId::parse("designer").unwrap())
-                    .project(root.clone())
-                    .todo(Some(todo.clone()))
-                    .kind(kind)
-                    .detail(LedgerDetail::try_new(text).unwrap())
-                    .build(),
-            )
-            .unwrap();
+    /// A try that went through.
+    fn sent() -> DeliveryOutcome {
+        DeliveryOutcome::Sent(issue_id())
     }
 
-    /// What is due in `root` now.
-    fn due(store: &SqliteStore, root: &ProjectRoot) -> Option<DueDelivery> {
-        store.due_delivery(root, epoch_now()).unwrap()
-    }
-
-    /// Sends all that is due in `root`, answering what each entry said.
-    fn send_all(store: &SqliteStore, root: &ProjectRoot) -> Vec<String> {
-        let mut said = Vec::new();
-        while let Some(delivery) = due(store, root) {
-            store.settle(&delivery, &DeliveryOutcome::Sent).unwrap();
-            said.push(delivery.entry().detail().to_string());
-        }
-        said
-    }
-
-    /// Why linking `todo` to the issue `key` is refused.
-    fn refusal(
-        store: &SqliteStore,
-        root: &ProjectRoot,
-        todo: &TodoId,
-        key: &str,
-    ) -> TrackerRefusal {
-        match store.link_issue(root, todo, &issue(key)) {
-            Err(ConfigError::Tracker(refusal)) => refusal,
-            other => panic!("{other:?}"),
+    /// A try whose answer was lost, to be made again at `due`.
+    fn again(due: EpochSeconds) -> DeliveryOutcome {
+        DeliveryOutcome::Again {
+            due,
+            why: "it took too long".to_string(),
         }
     }
 
@@ -711,58 +845,66 @@ mod tests {
     /// in order, and never a status.
     #[test]
     fn a_linked_thread_is_sent_in_order_without_its_statuses() {
-        let (store, _scratch, root) = connected();
-        let id = todo(&store, &root);
-        record(&store, &root, &id, LedgerKind::Intent, "one");
-        record(&store, &root, &id, LedgerKind::Status, "noise");
-        assert_eq!(due(&store, &root), None);
+        let shop = Shop::connected();
+        let id = shop.todo();
+        shop.record(&id, LedgerKind::Intent, "one");
+        shop.record(&id, LedgerKind::Status, "noise");
+        assert_eq!(shop.due(), None);
 
-        store.link_issue(&root, &id, &issue("ENG-1")).unwrap();
-        record(&store, &root, &id, LedgerKind::Status, "more noise");
-        record(&store, &root, &id, LedgerKind::Decision, "two");
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Status, "more noise");
+        shop.record(&id, LedgerKind::Decision, "two");
 
-        assert_eq!(send_all(&store, &root), ["one", "two"]);
+        assert_eq!(shop.send_all(), ["one", "two"]);
     }
 
     /// Unlinking drops what waits, and linking to the same issue again sends
     /// only what it was not sent.
     #[test]
     fn linking_again_never_sends_an_entry_twice() {
-        let (store, _scratch, root) = connected();
-        let id = todo(&store, &root);
-        store.link_issue(&root, &id, &issue("ENG-1")).unwrap();
-        record(&store, &root, &id, LedgerKind::Intent, "one");
-        assert_eq!(send_all(&store, &root), ["one"]);
-        record(&store, &root, &id, LedgerKind::Decision, "two");
+        let shop = Shop::connected();
+        let id = shop.todo();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Intent, "one");
+        assert_eq!(shop.send_all(), ["one"]);
+        shop.record(&id, LedgerKind::Decision, "two");
 
-        assert!(store.unlink_issue(&root, &id).unwrap());
-        assert_eq!(due(&store, &root), None);
-        store.link_issue(&root, &id, &issue("ENG-1")).unwrap();
+        assert!(shop.store.unlink_issue(&shop.root, &id).unwrap());
+        assert_eq!(shop.due(), None);
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
 
-        assert_eq!(send_all(&store, &root), ["two"]);
+        assert_eq!(shop.send_all(), ["two"]);
     }
 
     /// An entry to be tried later holds back its own issue and no other,
     /// and keeps its comment id.
     #[test]
     fn a_waiting_entry_holds_back_only_its_issue() {
-        let (store, _scratch, root) = connected();
-        let (held, free) = (todo(&store, &root), todo(&store, &root));
-        store.link_issue(&root, &held, &issue("ENG-1")).unwrap();
-        store.link_issue(&root, &free, &issue("ENG-2")).unwrap();
-        record(&store, &root, &held, LedgerKind::Intent, "held");
-        record(&store, &root, &held, LedgerKind::Decision, "behind it");
-        record(&store, &root, &free, LedgerKind::Intent, "free");
-
-        let first = due(&store, &root).unwrap();
-        assert!(store.count_try(&first).unwrap());
-        let later = epoch_now().after(Duration::from_secs(60));
-        store
-            .settle(&first, &DeliveryOutcome::Again(later))
+        let shop = Shop::connected();
+        let (held, free) = (shop.todo(), shop.todo());
+        shop.store
+            .link_issue(&shop.root, &held, &issue("ENG-1"))
             .unwrap();
+        shop.store
+            .link_issue(&shop.root, &free, &issue("ENG-2"))
+            .unwrap();
+        shop.record(&held, LedgerKind::Intent, "held");
+        shop.record(&held, LedgerKind::Decision, "behind it");
+        shop.record(&free, LedgerKind::Intent, "free");
 
-        assert_eq!(send_all(&store, &root), ["free"]);
-        let again = store.due_delivery(&root, later).unwrap().unwrap();
+        let first = shop.due().unwrap();
+        assert!(shop.store.count_try(&first).unwrap());
+        let later = epoch_now().after(Duration::from_secs(60));
+        shop.store.settle(&first, &again(later)).unwrap();
+
+        assert_eq!(shop.send_all(), ["free"]);
+        let again = shop.store.due_delivery(&shop.root, later).unwrap().unwrap();
         assert_eq!(again.comment(), first.comment());
         assert_eq!(*again.tries(), 1);
     }
@@ -770,20 +912,22 @@ mod tests {
     /// A refused entry lets the next one go and says why it was refused.
     #[test]
     fn a_refused_entry_is_counted_and_passed_over() {
-        let (store, _scratch, root) = connected();
-        let id = todo(&store, &root);
-        store.link_issue(&root, &id, &issue("ENG-1")).unwrap();
-        record(&store, &root, &id, LedgerKind::Intent, "one");
-        record(&store, &root, &id, LedgerKind::Decision, "two");
-        record(&store, &root, &id, LedgerKind::Handover, "three");
-        let first = due(&store, &root).unwrap();
-        store
+        let shop = Shop::connected();
+        let id = shop.todo();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Intent, "one");
+        shop.record(&id, LedgerKind::Decision, "two");
+        shop.record(&id, LedgerKind::Handover, "three");
+        let first = shop.due().unwrap();
+        shop.store
             .settle(&first, &DeliveryOutcome::Refused("too long".to_string()))
             .unwrap();
-        let second = due(&store, &root).unwrap();
-        store.settle(&second, &DeliveryOutcome::Sent).unwrap();
+        let second = shop.due().unwrap();
+        shop.store.settle(&second, &sent()).unwrap();
 
-        let threads = store.linked_threads(&root).unwrap();
+        let threads = shop.store.linked_threads(&shop.root).unwrap();
         assert_eq!(threads.len(), 1);
         let counts = (
             threads[0].waiting(),
@@ -791,54 +935,61 @@ mod tests {
             threads[0].refused(),
         );
         assert_eq!(counts, (1, 1, 1));
-        assert_eq!(threads[0].refusal().as_deref(), Some("too long"));
+        assert_eq!(threads[0].failure().as_deref(), Some("too long"));
     }
 
     /// Deleting a linked todo with an entry waiting drops its link and never
     /// holds back another todo on the same issue.
     #[test]
     fn a_deleted_todo_holds_nothing_back() {
-        let (store, _scratch, root) = connected();
-        let (gone, kept) = (todo(&store, &root), todo(&store, &root));
-        store.link_issue(&root, &gone, &issue("ENG-1")).unwrap();
-        store.link_issue(&root, &kept, &issue("ENG-1")).unwrap();
-        record(&store, &root, &gone, LedgerKind::Intent, "gone");
-        record(&store, &root, &kept, LedgerKind::Intent, "kept");
+        let shop = Shop::connected();
+        let (gone, kept) = (shop.todo(), shop.todo());
+        shop.store
+            .link_issue(&shop.root, &gone, &issue("ENG-1"))
+            .unwrap();
+        shop.store
+            .link_issue(&shop.root, &kept, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&gone, LedgerKind::Intent, "gone");
+        shop.record(&kept, LedgerKind::Intent, "kept");
 
-        store.delete_todo(&root, &Author::human(), &gone).unwrap();
+        shop.store
+            .delete_todo(&shop.root, &Author::human(), &gone)
+            .unwrap();
 
-        assert_eq!(store.linked_threads(&root).unwrap().len(), 1);
-        assert_eq!(send_all(&store, &root), ["kept"]);
+        assert_eq!(shop.store.linked_threads(&shop.root).unwrap().len(), 1);
+        assert_eq!(shop.send_all(), ["kept"]);
     }
 
     /// A link is refused without a connection, outside its team, for a todo
     /// that is not there and over another issue.
     #[test]
     fn a_link_outside_the_connection_is_refused() {
-        let (store, scratch) = fresh_store();
-        let root = project(&store, &scratch);
-        let id = todo(&store, &root);
-        assert_eq!(
-            refusal(&store, &root, &id, "ENG-1"),
-            TrackerRefusal::NotConnected
-        );
-        store.connect_tracker(&root, &connection("ENG")).unwrap();
+        let shop = Shop::new();
+        let id = shop.todo();
+        assert_eq!(shop.refusal(&id, "ENG-1"), TrackerRefusal::NotConnected);
+        shop.store
+            .connect_tracker(&shop.root, &linear_connection("ENG", "print-token"))
+            .unwrap();
         assert!(matches!(
-            refusal(&store, &root, &id, "OPS-1"),
+            shop.refusal(&id, "OPS-1"),
             TrackerRefusal::OtherTeam { .. }
         ));
         let missing = TodoId::generate().unwrap();
         assert_eq!(
-            refusal(&store, &root, &missing, "ENG-1"),
+            shop.refusal(&missing, "ENG-1"),
             TrackerRefusal::UnknownTodo(missing.clone())
         );
-        store.link_issue(&root, &id, &issue("ENG-1")).unwrap();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
         assert_eq!(
-            refusal(&store, &root, &id, "ENG-2"),
+            shop.refusal(&id, "ENG-2"),
             TrackerRefusal::AlreadyLinked(issue("ENG-1"))
         );
         assert!(matches!(
-            store.connect_tracker(&root, &connection("OPS")),
+            shop.store
+                .connect_tracker(&shop.root, &linear_connection("OPS", "print-token")),
             Err(ConfigError::Tracker(TrackerRefusal::HasLinks(_)))
         ));
     }
@@ -847,27 +998,213 @@ mod tests {
     /// and only the first pause says it was sending.
     #[test]
     fn a_paused_project_sends_nothing_until_resumed() {
-        let (store, _scratch, root) = connected();
-        assert_eq!(store.sending_projects().unwrap().len(), 1);
-        assert!(store.pause(&root, PauseReason::TokenRejected).unwrap());
-        assert!(!store.pause(&root, PauseReason::NoToken).unwrap());
-        assert!(store.sending_projects().unwrap().is_empty());
-        let paused = store.tracker(&root).unwrap().unwrap();
+        let shop = Shop::connected();
+        assert_eq!(shop.store.sending_projects().unwrap().len(), 1);
+        assert!(
+            shop.store
+                .pause(&shop.root, &shop.connection(), PauseReason::TokenRejected)
+                .unwrap()
+        );
+        assert!(
+            !shop
+                .store
+                .pause(&shop.root, &shop.connection(), PauseReason::NoToken)
+                .unwrap()
+        );
+        assert!(shop.store.sending_projects().unwrap().is_empty());
+        let paused = shop.store.tracker(&shop.root).unwrap().unwrap();
         assert_eq!(*paused.paused(), Some(PauseReason::TokenRejected));
-        assert!(store.resume_tracker(&root).unwrap());
-        assert_eq!(store.sending_projects().unwrap().len(), 1);
+        assert!(shop.store.resume_tracker(&shop.root).unwrap());
+        assert_eq!(shop.store.sending_projects().unwrap().len(), 1);
     }
 
     /// Disconnecting drops the links with the connection.
     #[test]
     fn disconnecting_drops_the_links() {
-        let (store, _scratch, root) = connected();
-        let id = todo(&store, &root);
-        store.link_issue(&root, &id, &issue("ENG-1")).unwrap();
-        record(&store, &root, &id, LedgerKind::Intent, "one");
-        assert!(store.disconnect_tracker(&root).unwrap());
-        assert_eq!(store.tracker(&root).unwrap(), None);
-        assert!(store.linked_threads(&root).unwrap().is_empty());
-        assert_eq!(due(&store, &root), None);
+        let shop = Shop::connected();
+        let id = shop.todo();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Intent, "one");
+        assert!(shop.store.disconnect_tracker(&shop.root).unwrap());
+        assert_eq!(shop.store.tracker(&shop.root).unwrap(), None);
+        assert!(shop.store.linked_threads(&shop.root).unwrap().is_empty());
+        assert_eq!(shop.due(), None);
+    }
+
+    /// An entry whose answer was lost keeps its comment id and its tries when
+    /// its todo is unlinked, or the project disconnected, and linked again,
+    /// so it is looked for before it is sent.
+    #[test]
+    fn a_lost_answer_outlives_the_link() {
+        for disconnects in [false, true] {
+            let shop = Shop::connected();
+            let id = shop.todo();
+            shop.store
+                .link_issue(&shop.root, &id, &issue("ENG-1"))
+                .unwrap();
+            shop.record(&id, LedgerKind::Intent, "one");
+            let first = shop.due().unwrap();
+            assert!(shop.store.count_try(&first).unwrap());
+            shop.store.settle(&first, &again(epoch_now())).unwrap();
+
+            if disconnects {
+                shop.store.disconnect_tracker(&shop.root).unwrap();
+                shop.store
+                    .connect_tracker(&shop.root, &linear_connection("ENG", "print-token"))
+                    .unwrap();
+            } else {
+                shop.store.unlink_issue(&shop.root, &id).unwrap();
+            }
+            assert_eq!(shop.due(), None);
+            shop.store
+                .link_issue(&shop.root, &id, &issue("ENG-1"))
+                .unwrap();
+
+            let second = shop.due().unwrap();
+            assert_eq!(second.comment(), first.comment());
+            assert_eq!(*second.tries(), 1);
+        }
+    }
+
+    /// A send that goes through after its todo was unlinked is remembered.
+    #[test]
+    fn a_send_that_lands_after_an_unlink_is_not_repeated() {
+        let shop = Shop::connected();
+        let id = shop.todo();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Intent, "one");
+        let delivery = shop.due().unwrap();
+        assert!(shop.store.count_try(&delivery).unwrap());
+        shop.store.unlink_issue(&shop.root, &id).unwrap();
+        shop.store.settle(&delivery, &sent()).unwrap();
+
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        assert_eq!(shop.due(), None);
+    }
+
+    /// Linking again sends what the tracker refused before.
+    #[test]
+    fn linking_again_tries_what_was_refused() {
+        let shop = Shop::connected();
+        let id = shop.todo();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Intent, "one");
+        let refused = shop.due().unwrap();
+        shop.store.count_try(&refused).unwrap();
+        shop.store
+            .settle(&refused, &DeliveryOutcome::Refused("no".to_string()))
+            .unwrap();
+        assert_eq!(shop.due(), None);
+
+        shop.store.unlink_issue(&shop.root, &id).unwrap();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        assert_eq!(shop.send_all(), ["one"]);
+    }
+
+    /// An issue that came under another key is known by the tracker's id for
+    /// what it was sent.
+    #[test]
+    fn an_issue_under_a_new_key_is_known_for_what_it_was_sent() {
+        let shop = Shop::connected();
+        let id = shop.todo();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Intent, "one");
+        assert_eq!(shop.send_all(), ["one"]);
+        shop.store.disconnect_tracker(&shop.root).unwrap();
+        shop.store
+            .connect_tracker(&shop.root, &linear_connection("OPS", "print-token"))
+            .unwrap();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("OPS-7"))
+            .unwrap();
+
+        let delivery = shop.due().unwrap();
+        assert!(shop.store.was_sent(&delivery, &issue_id()).unwrap());
+        let other = TrackerIssueId::try_new("other").unwrap();
+        assert!(!shop.store.was_sent(&delivery, &other).unwrap());
+    }
+
+    /// A delivery is wanted only under the connection it was read with, while
+    /// its todo is linked and its project sends, and a failure of an earlier
+    /// connection pauses no later one.
+    #[test]
+    fn a_changed_connection_wants_nothing_of_the_old_one() {
+        let shop = Shop::connected();
+        let id = shop.todo();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Intent, "one");
+        let old = shop.due().unwrap();
+        assert!(shop.store.is_wanted(&old).unwrap());
+
+        shop.store
+            .connect_tracker(&shop.root, &linear_connection("ENG", "print-another"))
+            .unwrap();
+        assert!(!shop.store.is_wanted(&old).unwrap());
+        assert!(!shop.store.count_try(&old).unwrap());
+        assert!(
+            !shop
+                .store
+                .pause(&shop.root, old.connection(), PauseReason::NoToken)
+                .unwrap()
+        );
+
+        let new = shop.due().unwrap();
+        assert!(shop.store.count_try(&new).unwrap());
+        shop.store.unlink_issue(&shop.root, &id).unwrap();
+        assert!(!shop.store.is_wanted(&new).unwrap());
+    }
+
+    /// An entry queued while the clock was ahead is due once it is set back.
+    #[test]
+    fn an_untried_entry_is_due_whatever_the_clock_said() {
+        let shop = Shop::connected();
+        let id = shop.todo();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-1"))
+            .unwrap();
+        shop.record(&id, LedgerKind::Intent, "one");
+        let earlier = EpochSeconds::new(1);
+        assert!(
+            shop.store
+                .due_delivery(&shop.root, earlier)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A connection that does not read stops its own project alone.
+    #[test]
+    fn an_unreadable_connection_stops_no_other_project() {
+        let shop = Shop::connected();
+        let other = Shop::register(&shop.store, &shop.scratch, "other");
+        shop.store
+            .connect_tracker(&other, &linear_connection("ENG", "print-token"))
+            .unwrap();
+        Connection::open(database(&shop.scratch))
+            .unwrap()
+            .execute(
+                "UPDATE trackers SET kind = 'odd' WHERE project_id = \
+                 (SELECT min(project_id) FROM trackers)",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(shop.store.sending_projects().unwrap().len(), 2);
+        assert!(shop.store.due_delivery(&shop.root, epoch_now()).is_err());
+        assert_eq!(shop.store.due_delivery(&other, epoch_now()).unwrap(), None);
     }
 }

@@ -208,16 +208,17 @@ What each part does:
   whether mail still waits, tries the wake of an agent that was mid-turn
   again and logs the retry that ends the wait (`wake_log`, newest 500), and
   on start resumes the retries that log shows unfinished; through
-  `DeliveryQueue`, `IssueTracker` and `TokenSource`, the `LedgerSender`
-  thread posts what waits in `ledger_deliveries` as comments on the issues
-  todos are linked to, looking for a comment whose answer was lost before it
-  posts it again, and pauses a project whose token is rejected twice; through `ShellRegistry` it deletes the record and notes of each
-  shell that has ended. Shell occupancy lives in the loop (`Occupancy`, in
-  `muster-domain/src/occupancy`); a `ShellSweeper` thread checks that
-  reported shells are alive, deletes the files of the ended ones and posts
-  them back as an event, and the loop starts an entered project and stops
-  an idle one. Its `holder_client` launches and adopts holders and drives
-  each through a `HolderHandle`.
+  `DeliveryQueue`, `IssueTracker` and `TokenSource`, the `LedgerSender` thread
+  posts what waits in `ledger_deliveries` as comments on the issues todos are
+  linked to, looking for a comment whose answer was lost before it posts it
+  again, and pauses a project whose token is rejected twice or may not
+  comment, telling the user through `PauseNotice`; through `ShellRegistry` it
+  deletes the record and notes of each shell that has ended. Shell occupancy
+  lives in the loop (`Occupancy`, in `muster-domain/src/occupancy`); a
+  `ShellSweeper` thread checks that reported shells are alive, deletes the
+  files of the ended ones and posts them back as an event, and the loop starts
+  an entered project and stops an idle one. Its `holder_client` launches and
+  adopts holders and drives each through a `HolderHandle`.
 - **`muster-holder`** - the detached process that owns one child's PTY,
   emulator and log, and outlives the service. It spawns its child through
   the `ProcessRunner` the composition root hands it; `PortablePtyRunner`
@@ -227,23 +228,23 @@ What each part does:
   `ShellFiles`, the shell records and pending notes kept under `shells/` in
   the state directory, behind the `ShellRegistry` port.
   `muster __shell-report` is the hidden command the hook runs.
-- **Driven adapters** - `muster-store` (one `SqliteStore` implements every
-  store port; its schema holds the `process_ports` table of declared ports,
-  the `process_after` table of each process's start order and the
-  `idle_stop_*` columns of `settings` and `projects`),
-  `muster-terminal` (the VT emulator, keyboard tracker and log line
-  renderer), `muster-herdr` (the `TerminalWorkspace` and `MailWaker` ports
-  over the herdr CLI, each call bounded and its child killed and reaped),
-  and in
-  `muster-workspace`: `exchange` (the export file), `detect` (stack
-  detection for `muster init`), `agents` (`AgentMarkerFiles` behind
-  `AgentMarkers`: one marker per running agent in `agents/` of the
-  runtime folder; `MailFlagFiles` behind `MailFlags`: one flag per agent
-  with mail in `mail/` of it; `MailImageFiles` behind `MailImages`: the
-  images messages carry, in `mail-images/` of the state directory; all
-  three folders checked owner-only through `muster-os`'s `PrivateSubdir`), notifier, the mail notice
-  (`DesktopMailNotice`, the `MailNotice` herdr falls back to), metrics,
-  listening ports.
+- **Driven adapters** - `muster-tracker` (`IssueTracker` over Linear's API and
+  `TokenSource` over the shell), `muster-store` (one `SqliteStore` implements
+  every store port; its schema holds the `process_ports` table of declared
+  ports, the `process_after` table of each process's start order and the
+  `idle_stop_*` columns of `settings` and `projects`), `muster-terminal` (the
+  VT emulator, keyboard tracker and log line renderer), `muster-herdr` (the
+  `TerminalWorkspace` and `MailWaker` ports over the herdr CLI, each call
+  bounded and its child killed and reaped), and in `muster-workspace`:
+  `exchange` (the export file), `detect` (stack detection for `muster init`),
+  `agents` (`AgentMarkerFiles` behind `AgentMarkers`: one marker per running
+  agent in `agents/` of the runtime folder; `MailFlagFiles` behind
+  `MailFlags`: one flag per agent with mail in `mail/` of it; `MailImageFiles`
+  behind `MailImages`: the images messages carry, in `mail-images/` of the
+  state directory; all three folders checked owner-only through `muster-os`'s
+  `PrivateSubdir`), notifier, the pause notice (`DesktopPauseNotice`), the
+  mail notice (`DesktopMailNotice`, the `MailNotice` herdr falls back to),
+  metrics, listening ports.
 - **`muster-workspace/src/main.rs`** - the composition root. The only place
   that knows every concrete adapter; it constructs them, wires them to
   ports, and runs. It hands the CLI its ports through `CliPorts`, builds the
@@ -279,16 +280,16 @@ muster-domain/src/
   lib.rs, constants.rs   # the domain's modules; crate-wide named constants (app identity, ...)
   process/             # Process, ProcessState, ProcessIcon; policy/ (restart, stop), ready_check/ (readiness checks, log patterns)
   config/              # definition/ (Stack, ProcessSpec), edit/ (ProcessDraft, ProcessChange, StackEdit), import/, ports/, settings/ (setting keys), stored/
-  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags, FakeMailImages, RecordingWaker, RecordingRetry, RecordingNotice)
+  coordination/        # todos/, claims/, locks/, entries/ (notes, key-value entries), identity/ (authors, sessions, agent processes and their markers' errors), mail/ (AgentId-addressed messages, bodies, deliveries, agents seen), tracking/ (what sends the ledger to a tracker: connection/, issue/, delivery/), testing/ (`testing`: FakeAgentMarkers, FakeMailbox, FakeMailFlags, FakeMailImages, RecordingWaker, RecordingRetry, RecordingNotice)
   occupancy/           # which shell is in which project: Occupancy; shells/ (ShellRecord), projects/
   pty/                 # SpawnRequest, PtySize, process output and exit outcomes
   terminal_workspace/  # SplitDirection, PaneFocus, PaneCommand, PaneRequest, OpenedPane, PaneLeft, WorkspaceProbe, WorkspaceError, ...: what a pane beside the caller needs
-  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker, MailNotice, WakeRetry)
+  port/                # the traits: running/ (ProcessRunner), state/ (StackStore, LocalState, ...), tracking/ (TrackerStore, DeliveryQueue, IssueTracker, TokenSource), records/ (RunHistory, ShellRegistry, AgentMarkers, ...), sampling/, user/ (Notifier, TerminalWorkspace, MailWaker, MailNotice, PauseNotice, WakeRetry)
   text/                # ValueList, ListForm, Mark: values listed in a sentence, never joined by hand
   value/               # validated newtypes: naming/ (ProcessName, ...), definition/ (EnvName, ...), terminal/, log/, time/, ids/ (ProjectRoot, Pid, ...)
   project.rs, settings.rs, color_scheme.rs, notification.rs
 muster-application/src/  # StackEditor, StackSync, Workspace, ProcessLifecycle, MailRoom
-muster-os/src/         # clock, sanitize; process/ (child groups, spawns, signals), files/ (private_dir, no_state_dir, bounded reads)
+muster-os/src/         # clock, sanitize; process/ (child groups, bounded helper calls, spawns, signals), files/ (private_dir, no_state_dir, bounded reads)
   testing/             # `testing`: the poll, scratch dirs and FIFOs every test shares
 muster-terminal/src/   # parser/ (the bounded vte parser), emulation/ (the VT emulator), snapshot/, keys/ (keyboard tracker), log/ and drawing/ (log line renderer)
 muster-store/src/      # SqliteStore; its row modules in state/, coordination/ and history/
@@ -332,7 +333,7 @@ muster-workspace/
     detect/            # stack detection for `muster init`
     process_tree/      # walks up (ProcessTable, Ancestor) and down (ProcessTree) the running processes
     worktrees/         # `Worktrees` via the git binary (GitWorktrees)
-    listening.rs, mail_notice.rs, manifest_files.rs, metrics.rs, notifier.rs, port_occupants.rs, sleeper.rs (cfg(test): the child every process test watches)
+    listening.rs, mail_notice.rs, manifest_files.rs, metrics.rs, notifier.rs, pause_notice.rs, port_occupants.rs, sleeper.rs (cfg(test): the child every process test watches)
   tests/
     exec/              # one integration test crate running the built binary
       main.rs          # declares the suites and their fixtures
@@ -530,9 +531,10 @@ uses, its case attribute is kebab-case: `#[strum(serialize_all =
 outside muster fixes, spelled on each variant with `#[strum(serialize =
 "...")]`: `muster_mcp::ToolName`, MCP tool names agents call in snake_case,
 muster-mcp's `ArgField`, the snake_case argument names agents pass them,
-the guard's `HookTool`, the tool names agents send its hook, the hooks'
-`HookEvent`, the hook event names agents send them, and the store's
-column enums (`ProcessColumn`, `SettingsColumn`), the column names a shipped
+muster-tracker's `LinearErrorType`, the types Linear gives its errors, the
+guard's `HookTool`, the tool names agents send its hook, the hooks'
+`HookEvent`, the hook event names agents send them, and the store's column
+enums (`ProcessColumn`, `SettingsColumn`), the column names a shipped
 migration fixed. A statement on those tables names its columns through the
 enum, and one that writes a whole row binds each value by its column's name
 (`RowValues` from a `RowSource` whose `match` covers every column), never by
@@ -973,8 +975,11 @@ is done once by hand, as above:
 ### First release of muster-tracker
 
 `muster-tracker` is a new crate name too. The first release that includes it
-follows the steps of muster-web's, with `muster-tracker` in its place: it
-needs only `muster-domain` and `muster-os` published at `<v>` before it.
+follows the steps of muster-web's, with `muster-tracker` in its place and two
+differences. In step 4, publish by hand only `muster-domain`, `muster-os` and
+then `muster-tracker` at `<v>`, the two it needs before it. In step 7, check
+those three paths against the published sha; the workflow then finds them at
+`<v>` and publishes every other crate.
 
 ## Review gate
 

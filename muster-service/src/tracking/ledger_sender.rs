@@ -21,9 +21,14 @@ impl LedgerSender {
     pub fn spawn(deps: TrackerDeps, notices: SharedNotices, schedule: SendSchedule) -> Self {
         let (running, ended) = bounded(1);
         thread::spawn(move || {
-            let mut run = SendRun::new(deps, notices, schedule);
+            let mut run = SendRun::builder()
+                .deps(deps)
+                .notices(notices)
+                .schedule(schedule)
+                .ended(ended.clone())
+                .build();
             while ended.recv_timeout(schedule.interval()) == Err(RecvTimeoutError::Timeout) {
-                run.send_due(epoch_now, &ended);
+                run.send_due(epoch_now);
             }
         });
         Self { _running: running }

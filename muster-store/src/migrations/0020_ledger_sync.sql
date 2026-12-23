@@ -22,19 +22,24 @@ CREATE TABLE issue_links (
     CHECK ((issue_id IS NULL) = (url IS NULL))
 );
 
--- One row per ledger entry and issue it is sent to. A sent row outlives its
--- link, so linking the todo to the same issue again never sends it twice; it
--- goes with its entry. The comment id is made before the first try, so a
--- send whose answer was lost is looked up rather than repeated.
+-- One row per ledger entry and issue it is sent to. A row that was sent, or
+-- tried and may have arrived, outlives its link, so linking the todo to the
+-- same issue again never sends it twice; it goes with its entry. The comment
+-- id is made before the first try, so a send whose answer was lost is looked
+-- up rather than repeated. issue_id is the tracker's own id of the issue it
+-- was sent to, which finds it again under another key; failure is why the
+-- last try did not go through.
 CREATE TABLE ledger_deliveries (
     entry_id INTEGER NOT NULL REFERENCES ledger(id) ON DELETE CASCADE,
     issue    TEXT    NOT NULL,
     comment  TEXT    NOT NULL UNIQUE,
     state    TEXT    NOT NULL CHECK (state IN ('waiting', 'sent', 'refused')),
-    refusal  TEXT,
+    issue_id TEXT,
+    failure  TEXT,
     tries    INTEGER NOT NULL DEFAULT 0,
     due_at   INTEGER NOT NULL,
     PRIMARY KEY (entry_id, issue),
-    CHECK ((state = 'refused') = (refusal IS NOT NULL))
+    CHECK ((state = 'sent') = (issue_id IS NOT NULL)),
+    CHECK (state != 'refused' OR failure IS NOT NULL)
 );
 CREATE INDEX ledger_deliveries_waiting ON ledger_deliveries (entry_id) WHERE state = 'waiting';

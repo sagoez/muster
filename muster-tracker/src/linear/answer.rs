@@ -9,8 +9,6 @@ use super::error_type::LinearErrorType;
 const UNAUTHORIZED: u16 = 401;
 /// The status Linear answers one request too many with.
 const TOO_MANY_REQUESTS: u16 = 429;
-/// The first status of a failure on Linear's own side.
-const SERVER_ERROR: u16 = 500;
 /// The first status that is not a success.
 const NOT_SUCCESS: u16 = 300;
 /// The code Linear gives one request too many in `extensions.code`.
@@ -63,7 +61,8 @@ struct ErrorExtensions {
 
 impl RawAnswer {
     /// The data asked for. Errors are read whatever the status, since Linear
-    /// may send them with a success.
+    /// may send them with a success. Only an error Linear itself describes is
+    /// a refusal: a bare status may come from anything in between.
     ///
     /// # Errors
     /// Returns the [`TrackerFailure`] the status or the first error means.
@@ -71,7 +70,6 @@ impl RawAnswer {
         match self.status {
             UNAUTHORIZED => return Err(TrackerFailure::TokenRejected),
             TOO_MANY_REQUESTS => return Err(self.rate_limited()),
-            SERVER_ERROR.. => return Err(self.status_failure(TrackerFailure::Unanswered)),
             _ => {},
         }
         let read = serde_json::from_slice::<GraphQlAnswer<T>>(&self.body);
@@ -84,7 +82,10 @@ impl RawAnswer {
             return Err(self.failure(error));
         }
         if self.status >= NOT_SUCCESS {
-            return Err(self.status_failure(TrackerFailure::Refused));
+            return Err(TrackerFailure::Unanswered(format!(
+                "status {}",
+                self.status
+            )));
         }
         read.ok()
             .and_then(|answer| answer.data)
@@ -104,9 +105,16 @@ impl RawAnswer {
             Some(LinearErrorType::Authentication) => TrackerFailure::TokenRejected,
             Some(LinearErrorType::RateLimited) => self.rate_limited(),
             Some(
-                LinearErrorType::Internal | LinearErrorType::Network | LinearErrorType::LockTimeout,
-            ) => TrackerFailure::Unanswered(error.words()),
-            None => TrackerFailure::Refused(error.words()),
+                LinearErrorType::Forbidden
+                | LinearErrorType::FeatureNotAccessible
+                | LinearErrorType::UsageLimitExceeded,
+            ) => TrackerFailure::NotAllowed(error.words()),
+            Some(
+                LinearErrorType::InvalidInput
+                | LinearErrorType::UserError
+                | LinearErrorType::GraphQl,
+            ) => TrackerFailure::Refused(error.words()),
+            None => TrackerFailure::Unanswered(error.words()),
         }
     }
 
@@ -115,11 +123,6 @@ impl RawAnswer {
         TrackerFailure::RateLimited {
             retry_after: self.retry_after,
         }
-    }
-
-    /// `failure` naming only the status.
-    fn status_failure(&self, failure: impl FnOnce(String) -> TrackerFailure) -> TrackerFailure {
-        failure(format!("status {}", self.status))
     }
 }
 
@@ -162,14 +165,12 @@ mod tests {
         };
         assert_eq!(failure(401, ""), TrackerFailure::TokenRejected);
         assert_eq!(failure(429, ""), limited);
-        assert_eq!(
-            failure(502, "<html>"),
-            TrackerFailure::Unanswered("status 502".into())
-        );
-        assert_eq!(
-            failure(404, "<html>"),
-            TrackerFailure::Refused("status 404".into())
-        );
+        for status in [403, 404, 408, 502] {
+            assert_eq!(
+                failure(status, "<html>"),
+                TrackerFailure::Unanswered(format!("status {status}"))
+            );
+        }
         assert_eq!(
             failure(200, "{}"),
             TrackerFailure::Unanswered(UNREADABLE.into())
@@ -198,6 +199,29 @@ mod tests {
                 r#"{"errors":[{"message":"x","extensions":{"type":"invalid input","userPresentableMessage":"too long"}}]}"#
             ),
             TrackerFailure::Refused("too long".into())
+        );
+    }
+
+    /// What the token may not do is told apart from a refusal of the entry,
+    /// and an error of no known type is no refusal.
+    #[test]
+    fn only_a_fault_of_the_request_refuses_it() {
+        for kind in [
+            "forbidden",
+            "feature not accessible",
+            "usage limit exceeded",
+        ] {
+            let body =
+                format!(r#"{{"errors":[{{"message":"no","extensions":{{"type":"{kind}"}}}}]}}"#);
+            assert_eq!(
+                failure(200, &body),
+                TrackerFailure::NotAllowed("no".into()),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            failure(200, r#"{"errors":[{"message":"no"}]}"#),
+            TrackerFailure::Unanswered("no".into())
         );
     }
 }

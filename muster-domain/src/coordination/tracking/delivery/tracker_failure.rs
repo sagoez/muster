@@ -20,6 +20,10 @@ pub enum TrackerFailure {
     /// may have been carried out.
     #[error("the tracker did not answer: {0}")]
     Unanswered(String),
+    /// It does not let the token do this, or the workspace has reached a
+    /// limit: every entry would meet the same until the user changes it.
+    #[error("the tracker does not allow it: {0}")]
+    NotAllowed(String),
     /// The issue is not one of the connected team's any more.
     #[error("the issue belongs to team {0}, not the connected one")]
     OtherTeam(TeamKey),

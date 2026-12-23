@@ -53,11 +53,7 @@ impl MailNotice for DesktopMailNotice {
     /// batch raises no second one; one refused, or notices off, reaches no
     /// one.
     fn notify(&self, arrival: &MailArrival, reason: NoticeReason) -> Woken {
-        if !self
-            .settings
-            .load()
-            .is_ok_and(|settings| *settings.desktop_notifications())
-        {
+        if !DesktopNotifier::is_on(self.settings.as_ref()) {
             return Woken::Nobody;
         }
         let notice = DesktopNotifier::notification(

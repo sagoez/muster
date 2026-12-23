@@ -40,6 +40,12 @@ impl SendSchedule {
             .build()
     }
 
+    /// How long a rate limit holds when the tracker asked for `asked`: no
+    /// longer than the longest retry, so no answer can stop sending for good.
+    pub(super) fn rate_limit_wait(self, asked: Option<Duration>) -> Duration {
+        asked.unwrap_or(self.rate_limit_pause).min(self.max_retry)
+    }
+
     /// The wait before an entry tried `tries` times before the last try is
     /// tried again: doubling, up to the longest.
     pub(super) fn retry_after(self, tries: u32) -> Duration {

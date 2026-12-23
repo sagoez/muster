@@ -15,10 +15,10 @@ const MAX_REPLY_BYTES: u64 = 1024 * 1024;
 /// `server`, or else the one its environment names, and returns what it
 /// printed on stdout once it exits 0, all within `timeout`. The child leads
 /// a process group of its own, which muster tracks while it waits: past
-/// `timeout` the whole group
-/// is killed and the child reaped before this returns, so a hung herdr costs
-/// at most `timeout` and leaves nothing behind, and an ending signal or a
-/// closed MCP client kills the group as muster exits.
+/// `timeout` the whole group is killed and the child reaped before this
+/// returns, so a hung herdr costs at most `timeout` and leaves nothing
+/// behind, and an ending signal or a closed MCP client kills the group as
+/// muster exits.
 ///
 /// # Errors
 /// Returns a [`HerdrFailure`] for a binary that would not start or could not
@@ -37,7 +37,7 @@ pub(super) fn call(
     if let Some(server) = server {
         command.env(HERDR_SOCKET_ENV, server);
     }
-    let (status, stdout, stderr) = ChildBounds::builder()
+    ChildBounds::builder()
         .timeout(timeout)
         .max_bytes(MAX_REPLY_BYTES)
         .build()
@@ -50,13 +50,10 @@ pub(super) fn call(
             ChildFailure::TimedOut => HerdrFailure::TimedOut(timeout),
             ChildFailure::Wait(error) => HerdrFailure::Wait(error),
         })?
-        .into_parts();
-    if status.success() {
-        stdout.map_err(HerdrFailure::Unreadable)
-    } else {
-        Err(HerdrFailure::Exited {
-            status,
-            stderr: stderr.unwrap_or_default(),
-        })
-    }
+        .into_output()
+        .map_err(|failed| HerdrFailure::Exited {
+            status: *failed.status(),
+            stderr: failed.stderr().clone(),
+        })?
+        .map_err(HerdrFailure::Unreadable)
 }

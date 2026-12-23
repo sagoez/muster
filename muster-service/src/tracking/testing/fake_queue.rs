@@ -1,11 +1,11 @@
-use std::{mem, path::PathBuf, sync::Mutex};
+use std::{path::PathBuf, sync::Mutex};
 
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, CommentId, ConnectedProject, DeliveryOutcome, DueDelivery, EntryPosition,
-        IssueKey, IssueLink, LedgerDetail, LedgerEntry, LedgerKind, PauseReason, TeamKey, TodoId,
-        TokenCommand, TrackedIssue, TrackerConnection, TrackerKind,
+        CommentId, DeliveryOutcome, DueDelivery, FoundIssue, IssueKey, IssueLink, PauseReason,
+        TodoId, TrackerConnection, TrackerIssueId,
+        testing::{decision, linear_connection},
     },
     port::DeliveryQueue,
     value::{EpochSeconds, ProjectRoot},
@@ -14,166 +14,252 @@ use muster_os::locked::Locked;
 
 use super::TEAM;
 
-/// One project's queue in memory.
-pub(in crate::tracking) struct FakeQueue(Mutex<QueueState>);
+/// Projects' queues in memory.
+pub(in crate::tracking) struct FakeQueue(Mutex<Vec<FakeProject>>);
 
-/// What the fake queue holds.
-struct QueueState {
+/// One project's queue.
+struct FakeProject {
+    /// Its folder.
+    root: ProjectRoot,
+    /// The connection it has now.
+    connection: TrackerConnection,
     /// Each entry still to be sent, oldest first, and when it is due.
     waiting: Vec<(DueDelivery, EpochSeconds)>,
     /// How each settled try ended, oldest first.
     outcomes: Vec<DeliveryOutcome>,
-    /// Whether the project is paused.
+    /// Whether it is paused.
     paused: bool,
+    /// Whether a pause cannot be written.
+    fails_to_pause: bool,
+    /// Whether every entry was sent under an earlier key of its issue.
+    was_sent: bool,
 }
 
-/// The fake project's folder.
-fn root() -> ProjectRoot {
-    ProjectRoot::try_new(PathBuf::from("/shop")).unwrap()
-}
+impl FakeProject {
+    /// The project in the folder `name` with `entries`, each an issue and
+    /// what the entry says, all due.
+    fn holding(name: &str, entries: &[(&str, &str)]) -> Self {
+        let mut project = Self {
+            root: ProjectRoot::try_new(PathBuf::from("/").join(name)).unwrap(),
+            waiting: Vec::new(),
+            connection: linear_connection(TEAM, "print-token"),
+            outcomes: Vec::new(),
+            paused: false,
+            fails_to_pause: false,
+            was_sent: false,
+        };
+        for (issue, text) in entries {
+            project.queue(issue, text);
+        }
+        project
+    }
 
-/// The entry at `position` saying `text`, to be sent to `issue`.
-fn delivery(position: i64, issue: &str, text: &str) -> DueDelivery {
-    DueDelivery::builder()
-        .entry(
-            LedgerEntry::builder()
-                .position(EntryPosition::try_new(position).unwrap())
-                .at(EpochSeconds::new(1))
-                .agent(AgentId::parse("designer").unwrap())
-                .project(root())
-                .todo(None)
-                .kind(LedgerKind::Decision)
-                .detail(LedgerDetail::try_new(text).unwrap())
-                .build(),
-        )
-        .comment(CommentId::generate().unwrap())
-        .link(
-            IssueLink::builder()
-                .todo(TodoId::generate().unwrap())
-                .issue(IssueKey::try_new(issue).unwrap())
-                .issue_id(None)
-                .url(None)
-                .build(),
-        )
-        .tries(0)
-        .build()
+    /// Has an entry saying `text` wait for `issue`, due now.
+    fn queue(&mut self, issue: &str, text: &str) {
+        let delivery = DueDelivery::builder()
+            .entry(decision(&self.root, text))
+            .comment(CommentId::generate().unwrap())
+            .link(
+                IssueLink::builder()
+                    .todo(TodoId::generate().unwrap())
+                    .issue(IssueKey::try_new(issue).unwrap())
+                    .found(None)
+                    .build(),
+            )
+            .connection(self.connection.clone())
+            .tries(0)
+            .build();
+        self.waiting.push((delivery, EpochSeconds::new(0)));
+    }
+
+    /// What `held` is once read again: under the connection now, tried
+    /// `tries` times.
+    fn read(&self, held: &DueDelivery, tries: u32) -> DueDelivery {
+        DueDelivery::builder()
+            .entry(held.entry().clone())
+            .comment(held.comment().clone())
+            .link(held.link().clone())
+            .connection(self.connection.clone())
+            .tries(tries)
+            .build()
+    }
+
+    /// Where `delivery` waits, if it still does under its connection.
+    fn place(&self, delivery: &DueDelivery) -> Option<usize> {
+        if self.paused || self.connection != *delivery.connection() {
+            return None;
+        }
+        self.waiting
+            .iter()
+            .position(|(held, _)| held.comment() == delivery.comment())
+    }
 }
 
 impl FakeQueue {
-    /// A queue of `entries`, each an issue and what the entry says, all due.
+    /// The queue of one project with `entries`, each an issue and what the
+    /// entry says, all due.
     pub(in crate::tracking) fn holding(entries: &[(&str, &str)]) -> Self {
-        let waiting = (1..)
-            .zip(entries)
-            .map(|(position, (issue, text))| {
-                (delivery(position, issue, text), EpochSeconds::new(0))
-            })
-            .collect();
-        Self(Mutex::new(QueueState {
-            waiting,
-            outcomes: Vec::new(),
-            paused: false,
-        }))
+        Self(Mutex::new(vec![FakeProject::holding("shop", entries)]))
     }
 
-    /// How each settled try ended, oldest first.
+    /// Adds the project `name` with `entries`.
+    pub(in crate::tracking) fn add_project(&self, name: &str, entries: &[(&str, &str)]) {
+        self.0.locked().push(FakeProject::holding(name, entries));
+    }
+
+    /// How each settled try of the first project ended, oldest first.
     pub(in crate::tracking) fn outcomes(&self) -> Vec<DeliveryOutcome> {
-        self.0.locked().outcomes.clone()
+        self.0.locked()[0].outcomes.clone()
     }
 
     /// Makes everything waiting due.
     pub(in crate::tracking) fn make_due(&self) {
-        for (_, due) in &mut self.0.locked().waiting {
-            *due = EpochSeconds::new(0);
+        for project in self.0.locked().iter_mut() {
+            for (_, due) in &mut project.waiting {
+                *due = EpochSeconds::new(0);
+            }
         }
+    }
+
+    /// Gives the first project `connection`, with `entry`, an issue and
+    /// what it says, waiting in place of the rest.
+    pub(in crate::tracking) fn reconnect(
+        &self,
+        connection: TrackerConnection,
+        entry: (&str, &str),
+    ) {
+        let project = &mut self.0.locked()[0];
+        project.connection = connection;
+        project.waiting.clear();
+        project.queue(entry.0, entry.1);
+    }
+
+    /// Has the first project hold one more entry, for `issue`, saying `text`.
+    pub(in crate::tracking) fn add_entry(&self, issue: &str, text: &str) {
+        self.0.locked()[0].queue(issue, text);
+    }
+
+    /// Unlinks every todo of the first project.
+    pub(in crate::tracking) fn unlink(&self) {
+        self.0.locked()[0].waiting.clear();
+    }
+
+    /// Fails every pause from now on.
+    pub(in crate::tracking) fn fail_to_pause(&self) {
+        self.0.locked()[0].fails_to_pause = true;
+    }
+
+    /// Has every entry count as sent under an earlier key of its issue.
+    pub(in crate::tracking) fn remember_sent(&self) {
+        self.0.locked()[0].was_sent = true;
     }
 }
 
 impl DeliveryQueue for FakeQueue {
-    fn sending_projects(&self) -> Result<Vec<ConnectedProject>, ConfigError> {
-        if self.0.locked().paused {
-            return Ok(Vec::new());
-        }
-        Ok(vec![
-            ConnectedProject::builder()
-                .root(root())
-                .connection(
-                    TrackerConnection::builder()
-                        .kind(TrackerKind::Linear)
-                        .team(TeamKey::try_new(TEAM).unwrap())
-                        .token_command(TokenCommand::try_new("print-token").unwrap())
-                        .paused(None)
-                        .build(),
-                )
-                .build(),
-        ])
+    fn sending_projects(&self) -> Result<Vec<ProjectRoot>, ConfigError> {
+        Ok(self
+            .0
+            .locked()
+            .iter()
+            .filter(|project| !project.paused)
+            .map(|project| project.root.clone())
+            .collect())
     }
 
     fn due_delivery(
         &self,
-        _root: &ProjectRoot,
+        root: &ProjectRoot,
         now: EpochSeconds,
     ) -> Result<Option<DueDelivery>, ConfigError> {
-        let state = self.0.locked();
-        Ok(state
+        let projects = self.0.locked();
+        let Some(project) = projects
+            .iter()
+            .find(|project| project.root == *root && !project.paused)
+        else {
+            return Ok(None);
+        };
+        Ok(project
             .waiting
             .iter()
             .enumerate()
             .find(|(place, (held, due))| {
                 *due <= now
-                    && !state.waiting[..*place]
+                    && !project.waiting[..*place]
                         .iter()
                         .any(|(older, _)| older.link().issue() == held.link().issue())
             })
-            .map(|(_, (held, _))| held.clone()))
+            .map(|(_, (held, _))| project.read(held, *held.tries())))
+    }
+
+    fn is_wanted(&self, delivery: &DueDelivery) -> Result<bool, ConfigError> {
+        Ok(self
+            .0
+            .locked()
+            .iter()
+            .any(|project| project.place(delivery).is_some()))
     }
 
     fn count_try(&self, delivery: &DueDelivery) -> Result<bool, ConfigError> {
-        let mut state = self.0.locked();
-        let Some((held, _)) = state
-            .waiting
-            .iter_mut()
-            .find(|(held, _)| held.comment() == delivery.comment())
-        else {
-            return Ok(false);
-        };
-        *held = DueDelivery::builder()
-            .entry(held.entry().clone())
-            .comment(held.comment().clone())
-            .link(held.link().clone())
-            .tries(held.tries() + 1)
-            .build();
-        Ok(true)
+        Ok(self.0.locked().iter_mut().any(|project| {
+            project.place(delivery).is_some_and(|place| {
+                let tried = project.read(&project.waiting[place].0, delivery.tries() + 1);
+                project.waiting[place].0 = tried;
+                true
+            })
+        }))
+    }
+
+    fn was_sent(
+        &self,
+        _delivery: &DueDelivery,
+        _issue: &TrackerIssueId,
+    ) -> Result<bool, ConfigError> {
+        Ok(self.0.locked()[0].was_sent)
     }
 
     fn settle(&self, delivery: &DueDelivery, outcome: &DeliveryOutcome) -> Result<(), ConfigError> {
-        let mut state = self.0.locked();
-        state.outcomes.push(outcome.clone());
+        let mut projects = self.0.locked();
+        let Some(project) = projects
+            .iter_mut()
+            .find(|project| project.root == *delivery.entry().project())
+        else {
+            return Ok(());
+        };
+        project.outcomes.push(outcome.clone());
         match outcome {
-            DeliveryOutcome::Again(until) => {
-                for (held, due) in &mut state.waiting {
+            DeliveryOutcome::Again { due: until, .. } => {
+                for (held, due) in &mut project.waiting {
                     if held.comment() == delivery.comment() {
                         *due = *until;
                     }
                 }
             },
-            DeliveryOutcome::Sent | DeliveryOutcome::Refused(_) => state
+            DeliveryOutcome::Sent(_) | DeliveryOutcome::Refused(_) => project
                 .waiting
                 .retain(|(held, _)| held.comment() != delivery.comment()),
         }
         Ok(())
     }
 
-    fn keep_issue(
-        &self,
-        _root: &ProjectRoot,
-        _link: &IssueLink,
-        _issue: &TrackedIssue,
-    ) -> Result<(), ConfigError> {
+    fn keep_issue(&self, _delivery: &DueDelivery, _found: &FoundIssue) -> Result<(), ConfigError> {
         Ok(())
     }
 
-    fn pause(&self, _root: &ProjectRoot, _reason: PauseReason) -> Result<bool, ConfigError> {
-        let mut state = self.0.locked();
-        Ok(!mem::replace(&mut state.paused, true))
+    fn pause(
+        &self,
+        root: &ProjectRoot,
+        connection: &TrackerConnection,
+        _reason: PauseReason,
+    ) -> Result<bool, ConfigError> {
+        let mut projects = self.0.locked();
+        let Some(project) = projects.iter_mut().find(|project| project.root == *root) else {
+            return Ok(false);
+        };
+        if project.fails_to_pause {
+            return Err(ConfigError::CoordinationId("the disk is full".to_string()));
+        }
+        let pauses = !project.paused && project.connection == *connection;
+        project.paused |= pauses;
+        Ok(pauses)
     }
 }

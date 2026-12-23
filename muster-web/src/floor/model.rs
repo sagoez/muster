@@ -2196,14 +2196,13 @@ mod tests {
                         IssueLink::builder()
                             .todo(todo.id().clone())
                             .issue(IssueKey::try_new("ENG-1").unwrap())
-                            .issue_id(None)
-                            .url(None)
+                            .found(None)
                             .build(),
                     )
                     .waiting(1)
                     .sent(2)
                     .refused(0)
-                    .refusal(None)
+                    .failure(None)
                     .build(),
             ])
             .build();

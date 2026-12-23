@@ -23,7 +23,7 @@ use muster_domain::{
         StackRevision,
     },
 };
-use muster_os::locked::Locked;
+use muster_os::{child_group, locked::Locked};
 use muster_protocol::{
     holder::{HolderError, HolderRecord},
     service::{
@@ -1806,8 +1806,10 @@ fn relay_exit_signals(
 }
 
 /// Ends the service at once on `signal`, as its default action does, for a
-/// second terminate or hangup while a graceful exit runs.
+/// second terminate or hangup while a graceful exit runs. A helper call in
+/// flight, such as a token command, ends with it.
 fn exit_at_once(signal: i32) {
+    child_group::kill_all();
     let _ = emulate_default_handler(signal);
 }
 

@@ -65,14 +65,14 @@ function delivery(link) {
   return counts.join(", ");
 }
 
-/** The issue a thread is sent to, how that stands, and why its newest refused entry was. */
+/** The issue a thread is sent to, how that stands, and why its newest failed entry did. */
 function Delivery({ link, paused }) {
   return html`<div class="delivery">
     <div class="meta">
       <${Issue} link=${link} /><span>${delivery(link)}</span>
       ${paused && html`<span class="tag" data-tag="paused">${PAUSED.word}</span>`}
     </div>
-    ${link.refusal && html`<p class="refusal">${link.refusal}</p>`}
+    ${link.failure && html`<p class="failure">${link.failure}</p>`}
   </div>`;
 }
 

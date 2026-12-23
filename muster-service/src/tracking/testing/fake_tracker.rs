@@ -2,7 +2,8 @@ use std::{mem, sync::Mutex};
 
 use muster_domain::{
     coordination::{
-        CommentId, IssueKey, NewComment, TeamKey, TrackedIssue, TrackerFailure, TrackerToken,
+        CommentId, FoundIssue, IssueReference, IssueUrl, NewComment, TeamKey, TrackedIssue,
+        TrackerFailure, TrackerIssueId, TrackerToken,
     },
     port::IssueTracker,
 };
@@ -10,8 +11,16 @@ use muster_os::locked::Locked;
 
 /// The team the fake project is connected to.
 pub(in crate::tracking) const TEAM: &str = "ENG";
-/// The issue every reference finds.
-const ISSUE: &str = "ENG-1";
+/// The id it knows every issue by.
+const ISSUE: &str = "issue-uuid";
+
+/// The id the fake tracker knows every issue by.
+pub(in crate::tracking) fn issue_id() -> TrackerIssueId {
+    TrackerIssueId::try_new(ISSUE).unwrap()
+}
+
+/// What else happens while a fake is asked something.
+pub(in crate::tracking) type Meanwhile = Box<dyn FnOnce() + Send>;
 
 /// A tracker in memory.
 #[derive(Default)]
@@ -30,6 +39,8 @@ struct TrackerState {
     rejected: Option<String>,
     /// The team its issues moved to.
     team: Option<TeamKey>,
+    /// What happens while it is next asked for an issue.
+    on_lookup: Option<Meanwhile>,
     /// How many requests it got.
     asked: usize,
 }
@@ -65,6 +76,11 @@ impl FakeTracker {
         self.0.locked().team = Some(team);
     }
 
+    /// Has `happens` happen while it is next asked for an issue.
+    pub(in crate::tracking) fn during_lookup(&self, happens: Meanwhile) {
+        self.0.locked().on_lookup = Some(happens);
+    }
+
     /// How many requests it got.
     pub(in crate::tracking) fn asked(&self) -> usize {
         self.0.locked().asked
@@ -89,20 +105,26 @@ impl IssueTracker for FakeTracker {
     fn issue(
         &self,
         token: &TrackerToken,
-        _reference: &str,
+        _reference: IssueReference<'_>,
     ) -> Result<TrackedIssue, TrackerFailure> {
         let mut state = self.0.locked();
         state.admit(token)?;
+        if let Some(happens) = state.on_lookup.take() {
+            happens();
+        }
         Ok(TrackedIssue::builder()
-            .id(ISSUE.to_string())
-            .key(IssueKey::try_new(ISSUE).unwrap())
+            .found(
+                FoundIssue::builder()
+                    .id(issue_id())
+                    .url(IssueUrl::try_new("https://linear.app/x").unwrap())
+                    .build(),
+            )
             .team(
                 state
                     .team
                     .clone()
                     .unwrap_or_else(|| TeamKey::try_new(TEAM).unwrap()),
             )
-            .url("https://linear.app/x".to_string())
             .build())
     }
 

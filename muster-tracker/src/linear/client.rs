@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use muster_domain::{
     coordination::{
-        CommentId, IssueKey, NewComment, TeamKey, TrackedIssue, TrackerFailure, TrackerToken,
+        CommentId, FoundIssue, IssueReference, IssueUrl, NewComment, TeamKey, TrackedIssue,
+        TrackerFailure, TrackerIssueId, TrackerToken,
     },
     port::IssueTracker,
 };
@@ -23,17 +24,17 @@ const JSON: &str = "application/json";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most bytes read of an answer.
 const ANSWER_MAX_BYTES: u64 = 256 * 1024;
-/// What the address of an issue people may open starts with.
-const HTTPS: &str = "https://";
+/// What the address of every issue of Linear's starts with.
+const ISSUE_ADDRESS: &str = "https://linear.app/";
 /// Asks for an issue by its key or id.
 const ISSUE_QUERY: &str = "\
-query Issue($id: String!) { issue(id: $id) { id identifier url team { key } } }";
+query Issue($id: String!) { issue(id: $id) { id url team { key } } }";
 /// Asks whether a comment exists.
 const COMMENT_QUERY: &str = "query Comment($id: String!) { comment(id: $id) { id } }";
 /// Adds a comment.
 const COMMENT_MUTATION: &str = "\
 mutation Comment($input: CommentCreateInput!) { commentCreate(input: $input) { success } }";
-/// Why an issue whose key or address is out of form is refused.
+/// Why an issue whose id, team or address is out of form is refused.
 const ODD_ISSUE: &str = "it described the issue in a form muster does not read";
 /// Why a comment Linear says it did not add is refused.
 const NOT_ADDED: &str = "it did not add the comment";
@@ -61,8 +62,6 @@ struct IssueData {
 struct IssueAnswer {
     /// Its own id.
     id: String,
-    /// Its key.
-    identifier: String,
     /// Where people open it.
     url: String,
     /// The team it belongs to.
@@ -205,18 +204,21 @@ fn unanswered(error: &HttpError) -> &'static str {
 impl TryFrom<IssueAnswer> for TrackedIssue {
     type Error = TrackerFailure;
 
-    /// Refuses a key or an address that is out of form.
+    /// Refuses an id, a team or an address out of form, and an address that
+    /// is not Linear's own.
     fn try_from(answer: IssueAnswer) -> Result<Self, TrackerFailure> {
         let odd = TrackerFailure::Refused(ODD_ISSUE.to_string());
+        if !answer.url.starts_with(ISSUE_ADDRESS) {
+            return Err(odd);
+        }
         match (
-            IssueKey::try_new(answer.identifier),
+            TrackerIssueId::try_new(answer.id),
+            IssueUrl::try_new(answer.url),
             TeamKey::try_new(answer.team.key),
         ) {
-            (Ok(key), Ok(team)) if answer.url.starts_with(HTTPS) => Ok(TrackedIssue::builder()
-                .id(answer.id)
-                .key(key)
+            (Ok(id), Ok(url), Ok(team)) => Ok(TrackedIssue::builder()
+                .found(FoundIssue::builder().id(id).url(url).build())
                 .team(team)
-                .url(answer.url)
                 .build()),
             _ => Err(odd),
         }
@@ -224,8 +226,12 @@ impl TryFrom<IssueAnswer> for TrackedIssue {
 }
 
 impl IssueTracker for Linear {
-    fn issue(&self, token: &TrackerToken, reference: &str) -> Result<TrackedIssue, TrackerFailure> {
-        self.ask::<IssueData>(token, ISSUE_QUERY, &json!({ "id": reference }))?
+    fn issue(
+        &self,
+        token: &TrackerToken,
+        reference: IssueReference<'_>,
+    ) -> Result<TrackedIssue, TrackerFailure> {
+        self.ask::<IssueData>(token, ISSUE_QUERY, &json!({ "id": reference.as_ref() }))?
             .issue
             .try_into()
     }
@@ -233,7 +239,7 @@ impl IssueTracker for Linear {
     fn comment(&self, token: &TrackerToken, comment: &NewComment) -> Result<(), TrackerFailure> {
         let input = json!({
             "id": comment.id().as_ref(),
-            "issueId": comment.issue_id(),
+            "issueId": comment.issue_id().as_ref(),
             "body": comment_body(comment.entry()),
             "doNotSubscribeToIssue": true,
         });
@@ -264,8 +270,8 @@ mod tests {
     use std::path::PathBuf;
 
     use muster_domain::{
-        coordination::{AgentId, EntryPosition, LedgerDetail, LedgerEntry, LedgerKind},
-        value::{EpochSeconds, ProjectRoot},
+        coordination::{IssueKey, testing::decision},
+        value::ProjectRoot,
     };
 
     use super::*;
@@ -276,22 +282,20 @@ mod tests {
         TrackerToken::try_new("lin_secret").unwrap()
     }
 
+    /// The key an issue is asked for by.
+    fn key() -> IssueKey {
+        IssueKey::try_new("ENG-1").unwrap()
+    }
+
     /// A comment carrying a decision that says `text`.
     fn comment(text: &str) -> NewComment {
         NewComment::builder()
             .id(CommentId::generate().unwrap())
-            .issue_id("issue-uuid".to_string())
-            .entry(
-                LedgerEntry::builder()
-                    .position(EntryPosition::try_new(1).unwrap())
-                    .at(EpochSeconds::new(1))
-                    .agent(AgentId::parse("designer").unwrap())
-                    .project(ProjectRoot::try_new(PathBuf::from("/shop")).unwrap())
-                    .todo(None)
-                    .kind(LedgerKind::Decision)
-                    .detail(LedgerDetail::try_new(text).unwrap())
-                    .build(),
-            )
+            .issue_id(TrackerIssueId::try_new("issue-uuid").unwrap())
+            .entry(decision(
+                &ProjectRoot::try_new(PathBuf::from("/shop")).unwrap(),
+                text,
+            ))
             .build()
     }
 
@@ -300,12 +304,15 @@ mod tests {
     fn an_issue_is_looked_up_by_its_key() {
         let fake = FakeLinear::answering(
             200,
-            r#"{"data":{"issue":{"id":"u","identifier":"ENG-1","url":"https://linear.app/x","team":{"key":"ENG"}}}}"#,
+            r#"{"data":{"issue":{"id":"u","url":"https://linear.app/x/issue/ENG-1","team":{"key":"ENG"}}}}"#,
         );
         let issue = Linear::at(fake.endpoint())
-            .issue(&token(), "ENG-1")
+            .issue(&token(), IssueReference::Key(&key()))
             .unwrap();
-        assert_eq!((issue.id().as_str(), issue.team().as_ref()), ("u", "ENG"));
+        assert_eq!(
+            (issue.found().id().as_ref(), issue.team().as_ref()),
+            ("u", "ENG")
+        );
 
         let request = fake.request();
         assert!(
@@ -317,15 +324,24 @@ mod tests {
         assert_eq!(request.body()["variables"]["id"], "ENG-1");
     }
 
-    /// An issue whose address is not HTTPS is refused, so no view links it.
+    /// An issue whose address is not a plain one of Linear's is refused, so
+    /// no view links it.
     #[test]
     fn an_issue_with_an_odd_address_is_refused() {
-        let fake = FakeLinear::answering(
-            200,
-            r#"{"data":{"issue":{"id":"u","identifier":"ENG-1","url":"javascript:x","team":{"key":"ENG"}}}}"#,
-        );
-        let refused = Linear::at(fake.endpoint()).issue(&token(), "ENG-1");
-        assert_eq!(refused, Err(TrackerFailure::Refused(ODD_ISSUE.to_string())));
+        let long = format!("{ISSUE_ADDRESS}{}", "a".repeat(100_000));
+        for url in [
+            "javascript:x",
+            "https://evil.example/ENG-1",
+            "https://linear.app/\u{202e}x",
+            long.as_str(),
+        ] {
+            let answer = json!({ "data": { "issue": {
+                "id": "u", "url": url, "team": { "key": "ENG" }
+            } } });
+            let fake = FakeLinear::answering(200, &answer.to_string());
+            let refused = Linear::at(fake.endpoint()).issue(&token(), IssueReference::Key(&key()));
+            assert_eq!(refused, Err(TrackerFailure::Refused(ODD_ISSUE.to_string())));
+        }
     }
 
     /// A comment goes out under the id it was given, subscribing no one.
@@ -351,16 +367,24 @@ mod tests {
     #[test]
     fn a_comment_is_missing_only_when_linear_says_so() {
         let id = CommentId::generate().unwrap();
-        let missing = FakeLinear::answering(200, r#"{"errors":[{"message":"Entity not found"}]}"#);
+        let missing = FakeLinear::answering(
+            200,
+            r#"{"errors":[{"message":"Entity not found","extensions":{"type":"invalid input"}}]}"#,
+        );
         assert_eq!(
             Linear::at(missing.endpoint()).has_comment(&token(), &id),
             Ok(false)
         );
-        let down = FakeLinear::answering(503, "");
-        assert!(matches!(
-            Linear::at(down.endpoint()).has_comment(&token(), &id),
-            Err(TrackerFailure::Unanswered(_))
-        ));
+        let forbidden = r#"{"errors":[{"message":"no","extensions":{"type":"forbidden"}}]}"#;
+        for (status, body) in [(503, ""), (403, "<html>"), (200, forbidden)] {
+            let fake = FakeLinear::answering(status, body);
+            assert!(
+                Linear::at(fake.endpoint())
+                    .has_comment(&token(), &id)
+                    .is_err(),
+                "{status} {body}"
+            );
+        }
     }
 
     /// The public client refuses plain HTTP before anything is sent.
@@ -371,7 +395,7 @@ mod tests {
             endpoint: fake.endpoint(),
             ..Linear::default()
         };
-        assert!(linear.issue(&token(), "ENG-1").is_err());
+        assert!(linear.issue(&token(), IssueReference::Key(&key())).is_err());
         assert!(!fake.was_asked());
     }
 }

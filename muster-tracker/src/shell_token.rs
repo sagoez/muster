@@ -22,17 +22,16 @@ pub struct ShellToken;
 
 impl TokenSource for ShellToken {
     fn token(&self, command: &TokenCommand) -> Option<TrackerToken> {
-        let (status, stdout, _) = ChildBounds::builder()
+        let printed = ChildBounds::builder()
             .timeout(TOKEN_TIMEOUT)
             .max_bytes(TOKEN_MAX_BYTES)
             .build()
             .run(Command::new(SHELL).args([RUN_COMMAND, command.as_ref()]))
             .ok()?
-            .into_parts();
-        status
-            .success()
-            .then_some(stdout.ok()?)
-            .and_then(|printed| TrackerToken::try_new(printed).ok())
+            .into_output()
+            .ok()?
+            .ok()?;
+        TrackerToken::try_new(printed).ok()
     }
 }
 

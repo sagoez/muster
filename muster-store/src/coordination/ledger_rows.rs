@@ -76,7 +76,7 @@ const ENTRY_ID: &str = "ledger entry id";
 /// What a stored todo id is called in a refusal.
 const TODO_ID: &str = "ledger todo id";
 /// What a stored entry kind is called in a refusal.
-const ENTRY_KIND: &str = "ledger entry kind";
+pub(super) const ENTRY_KIND: &str = "ledger entry kind";
 /// What a stored entry detail is called in a refusal.
 const ENTRY_DETAIL: &str = "ledger entry detail";
 /// What a stored write time is called in a refusal.

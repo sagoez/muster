@@ -18,7 +18,7 @@ pub struct LinkedThread {
     /// How many the tracker refused.
     #[getset(get_copy = "pub")]
     refused: usize,
-    /// Why it refused the newest of those.
+    /// Why the newest entry that failed, refused or still waiting, did.
     #[getset(get = "pub")]
-    refusal: Option<String>,
+    failure: Option<String>,
 }

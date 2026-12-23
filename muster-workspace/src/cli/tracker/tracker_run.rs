@@ -6,6 +6,7 @@ use muster_domain::{
         TOKEN_COMMAND_MAX_CHARS, TeamKey, TokenCommand, TrackerConnection, TrackerKind,
     },
     port::TrackerStore,
+    text::{ListForm, ValueList},
     value::ProjectRoot,
 };
 use serde_json::json;
@@ -95,25 +96,24 @@ impl TrackerRun<'_> {
     }
 
     /// The row of a linked todo: its issue, how its entries stand, and why
-    /// the newest refused one was.
+    /// the newest that failed did.
     pub(crate) fn link_row(link: &LinkedIssueView) -> Row {
-        let counts = [
+        let counted = [
             (link.sent(), TrackerWords::Sent),
             (link.waiting(), TrackerWords::Waiting),
             (link.refused(), TrackerWords::Refused),
         ]
         .into_iter()
         .filter(|(count, word)| *count > 0 || *word == TrackerWords::Sent)
-        .map(|(count, word)| format!("{count} {word}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .map(|(count, word)| format!("{count} {word}"));
+        let counts = ValueList::of_values(counted).written(ListForm::Commas);
         let row = Row::stated(
             RowKind::Plain,
             link.issue().clone(),
             link.todo().clone(),
             counts,
         );
-        match link.refusal() {
+        match link.failure() {
             Some(why) => row.with_note(why.clone()),
             None => row,
         }
@@ -258,7 +258,10 @@ mod tests {
     fn a_pause_shows_until_it_is_resumed() {
         let (store, root, _scratch) = fixture();
         run(&store, &root, Some(connect("ENG"))).unwrap();
-        store.pause(&root, PauseReason::TokenRejected).unwrap();
+        let connection = store.tracker(&root).unwrap().unwrap();
+        store
+            .pause(&root, &connection, PauseReason::TokenRejected)
+            .unwrap();
 
         let paused = run(&store, &root, None).unwrap();
         assert!(

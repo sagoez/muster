@@ -26,8 +26,8 @@ pub trait TrackerStore {
         connection: &TrackerConnection,
     ) -> Result<(), ConfigError>;
 
-    /// Disconnects the project at `root`, dropping its links and what still
-    /// waits; whether it was connected.
+    /// Disconnects the project at `root`, dropping its links and what was
+    /// never sent; whether it was connected.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the project is not registered or the
@@ -43,7 +43,8 @@ pub trait TrackerStore {
     fn resume_tracker(&self, root: &ProjectRoot) -> Result<bool, ConfigError>;
 
     /// Links `todo` to `issue` and has the entries its thread already holds
-    /// sent there, but those that issue was sent already.
+    /// sent there, but those that issue was sent already; one it refused
+    /// before is tried again.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the project or the todo is unknown, the
@@ -56,8 +57,9 @@ pub trait TrackerStore {
         issue: &IssueKey,
     ) -> Result<(), ConfigError>;
 
-    /// Unlinks `todo`, dropping what of its thread still waits; whether it
-    /// was linked.
+    /// Unlinks `todo`, dropping what of its thread was never sent; whether
+    /// it was linked. An entry that may have arrived keeps its comment id,
+    /// so linking again never sends it twice.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the project is not registered or the

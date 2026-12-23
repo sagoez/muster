@@ -10,6 +10,7 @@ mod no_env;
 mod recording_notice;
 mod recording_retry;
 mod recording_waker;
+mod tracking;
 
 pub use fake_agent_markers::*;
 pub use fake_mail_flags::*;
@@ -20,3 +21,4 @@ pub use no_env::*;
 pub use recording_notice::*;
 pub use recording_retry::*;
 pub use recording_waker::*;
+pub use tracking::*;

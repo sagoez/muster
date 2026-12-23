@@ -23,11 +23,12 @@ impl MusterMcp {
     /// Links a todo to an issue.
     #[tool(
         description = "Link a todo to an existing issue of the tracker the user connected this \
-            project to (tracker_status shows it), so its ledger entries of kind intent, decision \
-            and handover, those already recorded included, are posted as comments on the issue, \
+            project to (tracker_status shows it), so its ledger entries of kind <sent-ledger-kinds>, \
+            those already recorded included, are posted as comments on the issue, \
             where everyone who can read the issue reads them. Link one only when the user asked \
             for that issue or it is plainly the todo's. Entries are sent in the background. \
-            Returns {todo, issue, url, sent, waiting, refused, refusal}."
+            Returns {todo, issue, url, sent, waiting, refused, failure}; \
+            failure says why the newest entry that failed did."
     )]
     pub(super) async fn todo_link(&self, Parameters(arg): Parameters<TodoLinkArg>) -> ToolResult {
         let id = ArgField::Id.todo_id(arg.id())?;
@@ -81,7 +82,7 @@ impl MusterMcp {
     /// Shows the project's tracker and its linked todos.
     #[tool(
         description = "Show where this project's ledger is sent: {tracker: {kind, team, paused}, \
-            links: [{todo, issue, url, sent, waiting, refused, refusal}]}. tracker is null when \
+            links: [{todo, issue, url, sent, waiting, refused, failure}]}. tracker is null when \
             the ledger stays on this machine; only the user connects one, with `muster tracker \
             connect`. paused says why nothing is sent until the user fixes it and runs `muster \
             tracker resume`."
@@ -106,15 +107,12 @@ impl MusterMcp {
 #[cfg(test)]
 mod tests {
     use muster_domain::{
-        coordination::{TeamKey, TokenCommand, TrackerConnection, TrackerKind},
-        port::TrackerStore,
+        coordination::{Author, NewTodoTitle, TodoDeps, testing::linear_connection},
+        port::{CoordinationStore, TrackerStore},
     };
 
     use super::*;
-    use crate::{
-        coordination::TodoAddArg,
-        runtime::test_support::{Fixture, content, fixture, refusal, register, runtime},
-    };
+    use crate::runtime::test_support::{Fixture, content, fixture, refusal, register, runtime};
 
     /// A fixture whose project is connected to the team `ENG`.
     fn connected() -> Fixture {
@@ -122,26 +120,23 @@ mod tests {
         register(&fixture);
         fixture
             .store()
-            .connect_tracker(
-                fixture.root(),
-                &TrackerConnection::builder()
-                    .kind(TrackerKind::Linear)
-                    .team(TeamKey::try_new("ENG").unwrap())
-                    .token_command(TokenCommand::try_new("echo lin_secret").unwrap())
-                    .paused(None)
-                    .build(),
-            )
+            .connect_tracker(fixture.root(), &linear_connection("ENG", "echo lin_secret"))
             .unwrap();
         fixture
     }
 
     /// The id of a todo added to `fixture`.
     fn todo(fixture: &Fixture) -> String {
-        content(runtime().block_on(fixture.server().todo_add(Parameters(
-            TodoAddArg::builder().title("ship it".to_string()).build(),
-        ))))["id"]
-            .as_str()
+        fixture
+            .store()
+            .add_todo(
+                fixture.root(),
+                &Author::human(),
+                &NewTodoTitle::try_new("ship it").unwrap(),
+                &TodoDeps::try_new(Vec::new()).unwrap(),
+            )
             .unwrap()
+            .id()
             .to_string()
     }
 

@@ -1,7 +1,7 @@
 use getset::Getters;
 use typed_builder::TypedBuilder;
 
-use crate::coordination::{CommentId, IssueLink, LedgerEntry};
+use crate::coordination::{CommentId, IssueLink, LedgerEntry, TrackerConnection};
 
 /// A ledger entry to send now.
 #[derive(Clone, Debug, PartialEq, Eq, Getters, TypedBuilder)]
@@ -13,6 +13,8 @@ pub struct DueDelivery {
     comment: CommentId,
     /// The issue it goes to.
     link: IssueLink,
+    /// The connection it goes out under, read with it.
+    connection: TrackerConnection,
     /// How many times it was tried; past zero, an earlier try may have
     /// arrived with its answer lost.
     tries: u32,

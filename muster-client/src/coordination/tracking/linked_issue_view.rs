@@ -27,10 +27,10 @@ pub struct LinkedIssueView {
     /// How many the tracker refused.
     #[getset(get_copy = "pub")]
     refused: usize,
-    /// Why it refused the newest of those.
+    /// Why the newest entry that failed, refused or still waiting, did.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get = "pub")]
-    refusal: Option<String>,
+    failure: Option<String>,
 }
 
 impl From<&LinkedThread> for LinkedIssueView {
@@ -39,11 +39,11 @@ impl From<&LinkedThread> for LinkedIssueView {
         Self {
             todo: link.todo().to_string(),
             issue: link.issue().to_string(),
-            url: link.url().clone(),
+            url: link.found().as_ref().map(|found| found.url().to_string()),
             sent: thread.sent(),
             waiting: thread.waiting(),
             refused: thread.refused(),
-            refusal: thread.refusal().as_deref().map(printable_lines),
+            failure: thread.failure().as_deref().map(printable_lines),
         }
     }
 }

@@ -25,7 +25,7 @@ use muster_protocol::{
     holder::{DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, MAX_LOG_BYTES, MAX_LOG_LINES},
     service::{EVENTS_WITHOUT_SINCE, EventKind, FAILURE_TAIL_LINES},
 };
-use strum::{Display, EnumIter};
+use strum::{Display, EnumIter, IntoEnumIterator};
 
 use super::bounds::{CALL_BOUND, DEFAULT_WAIT};
 use crate::process::lifecycle::condition_field::ConditionField;
@@ -155,6 +155,9 @@ pub(super) enum Placeholder {
     AgentAroundHours,
     /// Every ledger entry kind, as alternatives in a sentence.
     LedgerKinds,
+    /// Every kind of ledger entry sent to the issue its todo is linked to, as
+    /// alternatives in a sentence.
+    SentLedgerKinds,
     /// The longest ledger entry, in bytes.
     LedgerDetailMaxBytes,
     /// How long a ledger entry is kept, in days.
@@ -226,6 +229,10 @@ impl Placeholder {
             Self::BroadcastMax => BROADCAST_MAX.to_string(),
             Self::AgentAroundHours => whole(AGENT_AROUND_WINDOW, ONE_HOUR).to_string(),
             Self::LedgerKinds => ValueList::of::<LedgerKind>().written(ListForm::Either),
+            Self::SentLedgerKinds => {
+                ValueList::of_values(LedgerKind::iter().filter(|kind| kind.is_sent()))
+                    .written(ListForm::Either)
+            },
             Self::LedgerDetailMaxBytes => LEDGER_DETAIL_MAX_BYTES.to_string(),
             Self::LedgerRetentionDays => whole(LEDGER_RETENTION, ONE_DAY).to_string(),
             Self::LedgerKeptMax => LEDGER_KEPT_MAX.to_string(),

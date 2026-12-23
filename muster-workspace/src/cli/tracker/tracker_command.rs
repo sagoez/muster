@@ -22,8 +22,8 @@ pub enum TrackerCommand {
         team: String,
         /// The shell command that prints the tracker's API token.
         ///
-        /// The service runs it each time it needs the token, such as `op
-        /// read op://dev/linear/token`. muster keeps the command, never the
+        /// Such as `op read op://dev/linear/token`. The service runs it when it
+        /// first needs the token and again once the token is rejected. muster keeps the command, never the
         /// token, so do not write the token itself into it.
         #[arg(long)]
         token_command: String,

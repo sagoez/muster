@@ -79,6 +79,17 @@ fn main() {
 struct LocalPorts;
 
 impl LocalPorts {
+    /// What the service sends ledgers to their trackers through, over
+    /// `store`, a database connection of its own.
+    fn trackers(store: SqliteStore) -> TrackerDeps {
+        TrackerDeps::builder()
+            .queue(Arc::new(store.clone()))
+            .tracker(Arc::new(Linear::default()))
+            .tokens(Arc::new(ShellToken))
+            .pauses(Arc::new(DesktopPauseNotice::new(Arc::new(store))))
+            .build()
+    }
+
     /// The agent this MCP server serves, found as its hooks find theirs,
     /// marked beside the service socket; none when the agent cannot be
     /// identified.
@@ -334,17 +345,13 @@ impl CliPorts for LocalPorts {
                     .mailbox(Arc::new(wake_store))
                     .build(),
             ))
-            .trackers(Some(
-                TrackerDeps::builder()
-                    .queue(Arc::new(tracker_store.clone()))
-                    .tracker(Arc::new(Linear::default()))
-                    .tokens(Arc::new(ShellToken))
-                    .pauses(Arc::new(DesktopPauseNotice::new(Arc::new(tracker_store))))
-                    .build(),
-            ))
+            .trackers(Some(Self::trackers(tracker_store)))
             .exit_signals(Some(Signals::new(SERVICE_EXIT_SIGNALS)?))
             .build();
-        Ok(ServiceRuntime::run(singleton, deps)?)
+        let ran = ServiceRuntime::run(singleton, deps);
+        // A token command or herdr call still running would outlive its bound.
+        child_group::end_all();
+        Ok(ran?)
     }
 
     fn run_holder(&self, spec: &Path) -> Result<(), MusterError> {

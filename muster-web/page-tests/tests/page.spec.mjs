@@ -345,7 +345,7 @@ test("the ledger shows the tracker it is sent to and each linked issue", async (
   const quiet = { id: "t2", title: "Write the docs", status: "pending" };
   const entries = [recorded(1, "keep SQLite", { thread, entry: "decision" })];
   const tracker = { kind: "linear", team: "ENG" };
-  const sent = { todo: "t1", thread, issue: "ENG-1", url: "https://linear.app/x/issue/ENG-1", sent: 1, waiting: 2, refused: 1, refusal: MARKUP_LINE };
+  const sent = { todo: "t1", thread, issue: "ENG-1", url: "https://linear.app/x/issue/ENG-1", sent: 1, waiting: 2, refused: 1, failure: MARKUP_LINE };
   const odd = { todo: "t2", thread: quiet, issue: "ENG-2", url: "javascript:alert(1)", sent: 0, waiting: 0, refused: 0 };
   fake.script = [snapshot(1, [floor("demo", [face("web")])], { ledgers: { demo: { entries, more: false, tracker, links: [sent, odd] } } })];
   await page.goto(fake.url);
@@ -356,7 +356,7 @@ test("the ledger shows the tracker it is sent to and each linked issue", async (
   await panel.locator(".row").nth(1).click();
   await expect(panel.locator(".links > li > b")).toHaveText(["Port the store", "Write the docs"]);
   await expect(panel.locator("a.issue")).toHaveCount(1);
-  await expect(panel.locator(".refusal")).toHaveText(MARKUP_LINE);
+  await expect(panel.locator(".failure")).toHaveText(MARKUP_LINE);
   await expect(panel.locator("img")).toHaveCount(0);
 
   await panel.locator(".row").nth(2).click();

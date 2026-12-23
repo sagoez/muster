@@ -37,8 +37,7 @@ pub struct ChildBounds {
 }
 
 /// What a child that ended in time left.
-#[derive(Debug, Getters, TypedBuilder)]
-#[getset(get = "pub")]
+#[derive(Debug, TypedBuilder)]
 pub struct EndedChild {
     /// How it exited.
     status: ExitStatus,
@@ -46,6 +45,16 @@ pub struct EndedChild {
     stdout: io::Result<String>,
     /// What it printed on stderr, under the same bound.
     stderr: io::Result<String>,
+}
+
+/// A child that ended in time without success.
+#[derive(Debug, Getters, TypedBuilder)]
+#[getset(get = "pub")]
+pub struct FailedChild {
+    /// How it exited.
+    status: ExitStatus,
+    /// What it printed on stderr, empty when that does not read.
+    stderr: String,
 }
 
 /// Why a child gave nothing.
@@ -63,9 +72,20 @@ pub enum ChildFailure {
 }
 
 impl EndedChild {
-    /// Its exit status, stdout and stderr, taken apart.
-    pub fn into_parts(self) -> (ExitStatus, io::Result<String>, io::Result<String>) {
-        (self.status, self.stdout, self.stderr)
+    /// What it printed on stdout, itself an error past the bound or not
+    /// UTF-8.
+    ///
+    /// # Errors
+    /// Returns a [`FailedChild`] when it did not exit with success.
+    pub fn into_output(self) -> Result<io::Result<String>, FailedChild> {
+        if self.status.success() {
+            Ok(self.stdout)
+        } else {
+            Err(FailedChild {
+                status: self.status,
+                stderr: self.stderr.unwrap_or_default(),
+            })
+        }
     }
 }
 

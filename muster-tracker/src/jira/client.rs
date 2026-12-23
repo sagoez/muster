@@ -4,8 +4,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::DateTime;
 use muster_domain::{
     coordination::{
-        CommentId, IssueKey, IssueReference, JiraSite, NewComment, SoughtComments, TrackedIssue,
-        TrackerFailure, TrackerIssueId, TrackerToken,
+        CommentId, IssueKey, IssueReference, JiraSite, NewComment, SoughtComments, TeamKey,
+        TrackedIssue, TrackerFailure, TrackerIssueId, TrackerToken,
     },
     port::IssueTracker,
     value::EpochSeconds,
@@ -51,7 +51,10 @@ const CUSTOMERS_READ: &str = "it is in a project of a type whose customers may r
 /// Why a site that does not know its own user is no answer.
 const NO_SITE: &str = "no Jira answers at the site";
 /// Why a token that may read an issue but not comment on it does not do.
-const MAY_NOT_COMMENT: &str = "the token may not add comments to the issue";
+const MAY_NOT_COMMENT: &str = "the token may not add comments in the project";
+/// Why an entry waits while its issue alone takes no comment, as a closed one
+/// may not.
+const ISSUE_TAKES_NONE: &str = "the issue takes no comments from the token";
 /// Why a token with no email does not do.
 const NO_EMAIL: &str = "Jira needs the token command to print email:token";
 /// Where comments are read with what was kept with them.
@@ -208,37 +211,75 @@ impl JiraAt<'_> {
         self.known(token, answer)?.data()
     }
 
-    /// `answer`, once Jira is seen to know the token. It takes one that
-    /// expired for no token at all and then finds no issue, so when it finds
-    /// nothing it is asked whose the token is.
+    /// `answer`, once Jira is seen to know the token, when it finds nothing:
+    /// it takes a token that expired for none at all, and then finds no issue.
     ///
     /// # Errors
-    /// Returns [`TrackerFailure::TokenRejected`] when it knows no such token,
-    /// or why it cannot say.
+    /// Returns the [`TrackerFailure`] of [`Self::recognized`].
     fn known(&self, token: &TrackerToken, answer: RawAnswer) -> Result<JiraAnswer, TrackerFailure> {
         if *answer.status() == NOT_FOUND {
-            let myself = self.http.get(&self.url(MYSELF), &authorization(token)?)?;
-            if *myself.status() == NOT_FOUND {
-                return Err(TrackerFailure::Unanswered(NO_SITE.to_string()));
-            }
-            JiraAnswer(myself).done()?;
+            self.recognized(token)?;
         }
         Ok(JiraAnswer(answer))
     }
 
-    /// Whether the token may add comments to the issue numbered `issue`.
+    /// Nothing, once Jira says whose the token is, which it tells no
+    /// anonymous user.
+    ///
+    /// # Errors
+    /// Returns [`TrackerFailure::TokenRejected`] when it knows no such token,
+    /// or why it cannot say.
+    fn recognized(&self, token: &TrackerToken) -> Result<(), TrackerFailure> {
+        let myself = self.http.get(&self.url(MYSELF), &authorization(token)?)?;
+        if *myself.status() == NOT_FOUND {
+            return Err(TrackerFailure::Unanswered(NO_SITE.to_string()));
+        }
+        JiraAnswer(myself).done()
+    }
+
+    /// Whether the token may add comments to what `place`, a query argument,
+    /// names.
     ///
     /// # Errors
     /// Returns a [`TrackerFailure`] when Jira cannot say.
-    fn may_comment(&self, token: &TrackerToken, issue: &str) -> Result<bool, TrackerFailure> {
+    fn may_comment(&self, token: &TrackerToken, place: &str) -> Result<bool, TrackerFailure> {
         let answer: PermissionsAnswer = self.get(
             token,
-            &format!("mypermissions?issueId={issue}&permissions={ADD_COMMENTS}"),
+            &format!("mypermissions?{place}&permissions={ADD_COMMENTS}"),
         )?;
         Ok(answer
             .permissions
             .get(ADD_COMMENTS)
             .is_some_and(|permission| permission.have_permission))
+    }
+
+    /// What `failure` to comment on the issue numbered `issue` means, as Jira
+    /// does not say apart what the token may not do from what is wrong with
+    /// the comment. An issue that alone takes no comment holds back only its
+    /// own entries.
+    ///
+    /// # Errors
+    /// Returns a [`TrackerFailure`] when Jira cannot say.
+    fn explained(
+        &self,
+        token: &TrackerToken,
+        issue: &str,
+        failure: TrackerFailure,
+    ) -> Result<TrackerFailure, TrackerFailure> {
+        if self.may_comment(token, &format!("issueId={issue}"))? {
+            return Ok(failure);
+        }
+        let project = self
+            .get::<IssueAnswer>(token, &issue_path(issue))?
+            .fields
+            .project;
+        let key = TeamKey::try_new(project.key)
+            .map_err(|_| TrackerFailure::Refused(ODD_ISSUE.to_string()))?;
+        if self.may_comment(token, &format!("projectKey={key}"))? {
+            Ok(TrackerFailure::Unanswered(ISSUE_TAKES_NONE.to_string()))
+        } else {
+            Ok(TrackerFailure::NotAllowed(MAY_NOT_COMMENT.to_string()))
+        }
     }
 
     /// Whether one of `comments` was posted by muster as one of `sought`.
@@ -338,6 +379,11 @@ fn authorization(token: &TrackerToken) -> Result<String, TrackerFailure> {
         .ok_or_else(|| TrackerFailure::OddToken(NO_EMAIL.to_string()))
 }
 
+/// Where the issue `issue`, a key or a number, answers with its project.
+fn issue_path(issue: &str) -> String {
+    format!("issue/{issue}?fields=project")
+}
+
 /// What the property of the comment muster knows as `id` holds.
 fn property_value(id: &CommentId) -> Value {
     json!({ "id": id.as_ref() })
@@ -353,54 +399,67 @@ impl IssueTracker for JiraAt<'_> {
             IssueReference::Key(key) => key.as_ref(),
             IssueReference::Id(id) => self.number(id)?,
         };
-        self.tracked(self.get(token, &format!("issue/{issue}?fields=project"))?)
+        self.tracked(self.get(token, &issue_path(issue))?)
     }
 
     /// Jira gives a comment its own id, so muster's goes with it as a
-    /// property. It does not say apart what the token may not do from what is
-    /// wrong with the comment, so a refusal is checked against the token's
-    /// permissions.
+    /// property. Whose the token is is asked first, since a project anyone may
+    /// comment in would take the comment of an expired token as anonymous.
     fn comment(&self, token: &TrackerToken, comment: &NewComment) -> Result<(), TrackerFailure> {
         let issue = self.number(comment.issue_id())?;
         let body = json!({
             "body": comment_document(comment.entry()),
             "properties": [{ "key": PROPERTY, "value": property_value(comment.id()) }],
         });
+        self.recognized(token)?;
         match self.post::<CommentAnswer>(token, &format!("issue/{issue}/comment"), &body) {
             Ok(_) => Ok(()),
-            Err(TrackerFailure::Refused(_)) if !self.may_comment(token, issue)? => {
-                Err(TrackerFailure::NotAllowed(MAY_NOT_COMMENT.to_string()))
+            Err(failure @ (TrackerFailure::Refused(_) | TrackerFailure::NotAllowed(_))) => {
+                Err(self.explained(token, issue, failure)?)
             },
             Err(failure) => Err(failure),
         }
     }
 
     /// Looks through the issue's comments, newest first, back to the first
-    /// made before the entry was recorded.
+    /// made before the entry was recorded. Each page starts with the last
+    /// comment of the one before; when it does not hold it, comments were
+    /// deleted meanwhile and one may have been passed over, so the search
+    /// starts again.
     fn has_any(
         &self,
         token: &TrackerToken,
         sought: &SoughtComments,
     ) -> Result<bool, TrackerFailure> {
         let issue = self.number(sought.issue())?;
-        let mut seen = 0;
+        let mut start = 0;
+        let mut last: Option<String> = None;
         for _ in 0..COMMENT_PAGES_MAX {
             let page: CommentPage = self.get(
                 token,
                 &format!(
-                    "issue/{issue}/comment?orderBy=-created&maxResults={COMMENT_PAGE}&startAt={seen}"
+                    "issue/{issue}/comment?orderBy=-created&maxResults={COMMENT_PAGE}&startAt={start}"
                 ),
             )?;
+            let before = last.take();
+            if let Some(before) = &before
+                && !page.comments.iter().any(|comment| comment.id == *before)
+            {
+                start = 0;
+                continue;
+            }
             let Some(oldest) = page.comments.last() else {
                 return Ok(false);
             };
             if self.holds(token, &page.comments, sought)? {
                 return Ok(true);
             }
-            if oldest.is_before(*sought.since()) {
+            let is_end = before.is_some() && page.comments.len() == 1;
+            if is_end || oldest.is_before(*sought.since()) {
                 return Ok(false);
             }
-            seen += page.comments.len();
+            start += page.comments.len() - 1;
+            last = Some(oldest.id.clone());
         }
         Err(TrackerFailure::Unanswered(TOO_MANY_COMMENTS.to_string()))
     }
@@ -423,8 +482,6 @@ mod tests {
     const AFTER: &str = "2026-01-02T10:00:00.000+0100";
     /// A moment well before it.
     const BEFORE: &str = "2025-12-01T10:00:00.000+0100";
-    /// Whose the token is, as Jira answers it.
-    const ANA: &str = r#"{"accountId":"1"}"#;
 
     /// Jira as a stand-in plays it.
     struct Fixture {
@@ -510,28 +567,40 @@ mod tests {
         FakeAnswer::new(200, issue.to_string())
     }
 
-    /// A page holding the comment `id`, created at `created`.
-    fn page(id: &str, created: &str) -> FakeAnswer {
-        let page = json!({ "comments": [{ "id": id, "created": created }] });
-        FakeAnswer::new(200, page.to_string())
+    /// A page holding the comments `ids`, each created at `created`.
+    fn page(ids: &[&str], created: &str) -> FakeAnswer {
+        let comments: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({ "id": id, "created": created }))
+            .collect();
+        FakeAnswer::new(200, json!({ "comments": comments }).to_string())
     }
 
-    /// A page past the last comment.
+    /// A page of an issue with no comment.
     fn empty_page() -> FakeAnswer {
         FakeAnswer::new(200, r#"{"comments":[]}"#)
     }
 
-    /// The comment 7 with muster's `id` of it, as a list answers it.
-    fn listed(id: &CommentId) -> FakeAnswer {
-        let list = json!({ "values": [{ "id": "7", "properties": [
-            { "key": PROPERTY, "value": { "id": id.as_ref() } }
-        ] }] });
-        FakeAnswer::new(200, list.to_string())
+    /// The comment `id`, posted by muster as `known`, as a list answers it.
+    fn posted(id: &str, known: &CommentId) -> Value {
+        json!({ "id": id, "properties": [
+            { "key": PROPERTY, "value": { "id": known.as_ref() } }
+        ] })
     }
 
-    /// The comment 8, which muster did not post, as a list answers it.
-    fn listed_other() -> FakeAnswer {
-        FakeAnswer::new(200, r#"{"values":[{"id":"8","properties":[]}]}"#)
+    /// The comment `id`, which muster did not post, as a list answers it.
+    fn other(id: &str) -> Value {
+        json!({ "id": id, "properties": [] })
+    }
+
+    /// The answer listing `comments`.
+    fn listed(comments: &[Value]) -> FakeAnswer {
+        FakeAnswer::new(200, json!({ "values": comments }).to_string())
+    }
+
+    /// Whose the token is, as Jira answers it.
+    fn myself() -> FakeAnswer {
+        FakeAnswer::new(200, r#"{"accountId":"1"}"#)
     }
 
     /// Whether the token may comment, as Jira answers it.
@@ -593,7 +662,7 @@ mod tests {
         let asked = expired.server.request();
         assert!(asked.head().starts_with("GET /rest/api/3/myself "));
 
-        let gone = Fixture::answering(&[missing.clone(), FakeAnswer::new(200, ANA)]);
+        let gone = Fixture::answering(&[missing.clone(), myself()]);
         assert!(matches!(gone.issue(), Err(TrackerFailure::Unanswered(_))));
         let no_site = Fixture::answering(&[missing.clone(), missing]);
         assert_eq!(
@@ -605,10 +674,11 @@ mod tests {
     /// A comment carries muster's id as a property.
     #[test]
     fn a_comment_carries_its_own_id() {
-        let fixture = Fixture::answering(&[FakeAnswer::new(201, r#"{"id":"7"}"#)]);
+        let fixture = Fixture::answering(&[myself(), FakeAnswer::new(201, r#"{"id":"7"}"#)]);
         let comment = new_comment();
         fixture.jira().comment(&token(TOKEN), &comment).unwrap();
 
+        fixture.server.request();
         let request = fixture.server.request();
         assert!(
             request
@@ -624,21 +694,53 @@ mod tests {
     /// A success that names no comment did not come from Jira.
     #[test]
     fn a_page_in_between_adds_no_comment() {
-        let fixture = Fixture::answering(&[FakeAnswer::new(200, "<html>")]);
+        let fixture = Fixture::answering(&[myself(), FakeAnswer::new(200, "<html>")]);
         assert!(matches!(fixture.post(), Err(TrackerFailure::Unanswered(_))));
     }
 
-    /// A refused comment is the token's fault when it may not comment, and
-    /// the comment's when it may.
+    /// Nothing is posted with a token Jira does not know, which a public
+    /// project would take as anonymous.
     #[test]
-    fn a_token_that_may_not_comment_is_told_from_a_bad_comment() {
+    fn an_expired_token_posts_nothing() {
+        let expired = FakeAnswer::new(401, "");
+        let fixture = Fixture::answering(&[expired, FakeAnswer::new(201, r#"{"id":"7"}"#)]);
+        assert_eq!(fixture.post(), Err(TrackerFailure::TokenRejected));
+        fixture.server.request();
+        assert!(!fixture.server.was_asked());
+    }
+
+    /// A refused comment is the comment's fault when the token may comment on
+    /// the issue, the issue's when it may elsewhere in the project, and the
+    /// token's when it may nowhere in it.
+    #[test]
+    fn a_refused_comment_is_put_down_to_its_cause() {
+        for status in [400, 403] {
+            let refused = FakeAnswer::new(status, r#"{"errorMessages":["no"]}"#);
+            let on_issue = [
+                myself(),
+                refused.clone(),
+                permission(false),
+                issue_of("software"),
+                permission(true),
+            ];
+            assert_eq!(
+                Fixture::answering(&on_issue).post(),
+                Err(TrackerFailure::Unanswered(ISSUE_TAKES_NONE.to_string()))
+            );
+            let nowhere = [
+                myself(),
+                refused,
+                permission(false),
+                issue_of("software"),
+                permission(false),
+            ];
+            assert_eq!(
+                Fixture::answering(&nowhere).post(),
+                Err(TrackerFailure::NotAllowed(MAY_NOT_COMMENT.to_string()))
+            );
+        }
         let refused = FakeAnswer::new(400, r#"{"errorMessages":["no"]}"#);
-        let read_only = Fixture::answering(&[refused.clone(), permission(false)]);
-        assert_eq!(
-            read_only.post(),
-            Err(TrackerFailure::NotAllowed(MAY_NOT_COMMENT.to_string()))
-        );
-        let bad = Fixture::answering(&[refused, permission(true)]);
+        let bad = Fixture::answering(&[myself(), refused, permission(true)]);
         assert_eq!(bad.post(), Err(TrackerFailure::Refused("no".to_string())));
     }
 
@@ -647,20 +749,39 @@ mod tests {
     #[test]
     fn a_comment_is_found_by_its_property() {
         let id = CommentId::generate().unwrap();
-        let other = CommentId::generate().unwrap();
         let answers = [
-            page("8", AFTER),
-            listed_other(),
-            page("7", AFTER),
-            listed(&id),
-            empty_page(),
+            page(&["9", "8"], AFTER),
+            listed(&[other("9"), other("8")]),
+            page(&["8", "7"], AFTER),
+            listed(&[other("8"), posted("7", &id)]),
+            page(&["7"], AFTER),
+            listed(&[posted("7", &id)]),
         ];
         let found = Fixture::answering(&answers);
         assert_eq!(found.has(&id), Ok(true));
         found.server.request();
-        assert_eq!(found.server.request().body()["ids"], json!([8]));
+        assert_eq!(found.server.request().body()["ids"], json!([9, 8]));
         assert!(found.server.request().head().contains("startAt=1 "));
-        assert_eq!(Fixture::answering(&answers).has(&other), Ok(false));
+
+        let another = CommentId::generate().unwrap();
+        assert_eq!(Fixture::answering(&answers).has(&another), Ok(false));
+        let only = [page(&["8"], AFTER), listed(&[other("8")])];
+        let twice = [only.clone(), only].concat();
+        assert_eq!(Fixture::answering(&twice).has(&another), Ok(false));
+    }
+
+    /// Comments deleted between two pages hide none: the search starts again.
+    #[test]
+    fn a_deletion_during_the_search_hides_no_comment() {
+        let id = CommentId::generate().unwrap();
+        let fixture = Fixture::answering(&[
+            page(&["9", "8"], AFTER),
+            listed(&[other("9"), other("8")]),
+            page(&["6"], AFTER),
+            page(&["7", "6"], AFTER),
+            listed(&[posted("7", &id), other("6")]),
+        ]);
+        assert_eq!(fixture.has(&id), Ok(true));
     }
 
     /// The search ends at a comment older than the entry, so a long issue is
@@ -668,8 +789,8 @@ mod tests {
     #[test]
     fn the_search_ends_before_the_entry_was_recorded() {
         let id = CommentId::generate().unwrap();
-        let fixture = Fixture::answering(&[page("8", BEFORE), listed_other()]);
-        assert_eq!(fixture.has(&id), Ok(false));
+        let old = [page(&["9", "8"], BEFORE), listed(&[other("9"), other("8")])];
+        assert_eq!(Fixture::answering(&old).has(&id), Ok(false));
     }
 
     /// A failure, or a comment left out of an answer, does not say that a
@@ -688,10 +809,10 @@ mod tests {
         }
         for comment in ["7", "odd"] {
             let left_out = FakeAnswer::new(200, r#"{"values":[]}"#);
-            let fixture = Fixture::answering(&[page(comment, BEFORE), left_out]);
+            let fixture = Fixture::answering(&[page(&[comment], BEFORE), left_out]);
             assert!(fixture.has(&id).is_err(), "{comment}");
         }
-        let fails = Fixture::answering(&[page("7", BEFORE), FakeAnswer::new(500, "")]);
+        let fails = Fixture::answering(&[page(&["7"], BEFORE), FakeAnswer::new(500, "")]);
         assert!(fails.has(&id).is_err());
     }
 

@@ -1308,9 +1308,11 @@ creates no issue, and sends nothing for a todo that is not linked.
   the todo drop what was not sent, a handover recorded just before included.
   Only a comment already on its way to the tracker may still appear.
 - **A pause.** When the command prints no token or one of another form, the
-  tracker rejects a fresh one, or it does not let the token comment, nothing
-  more is sent, and a desktop notification and `muster notices` say so once.
-  Fix it, then run `muster tracker resume`.
+  tracker rejects a fresh one, or it does not let the token comment anywhere
+  in the project, nothing more is sent, and a desktop notification and `muster
+  notices` say so once. Fix it, then run `muster tracker resume`. A Jira issue
+  that alone takes no comments, as a closed one may not, holds back only its
+  own entries, and `muster tracker` says so.
 
 Agents link and unlink todos with `todo_link` and `todo_unlink`, and read how
 delivery stands with `tracker_status`.

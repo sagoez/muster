@@ -18,12 +18,7 @@ use muster_domain::{
 };
 
 use crate::cli::mcp::{
-    context::{
-        bounds::{CONTEXT_MAX_BYTES, MIN_ENTRY_BYTES},
-        fence::Fence,
-        listing::Listing,
-        rendering::Rendering,
-    },
+    context::{bounds::CONTEXT_MAX_BYTES, fence::Fence, listing::Listing, rendering::Rendering},
     quoted::{PROJECT_NAME_MAX_BYTES, ROOT_MAX_BYTES, bounded, credit},
 };
 
@@ -50,10 +45,10 @@ const LOCK_NAME_MAX_BYTES: usize = 120;
 const KEY_MAX_BYTES: usize = 200;
 /// The most bytes a todo's id takes as shown.
 const ID_MAX_BYTES: usize = 80;
-/// Bytes kept back for the lines that say what was left out: up to two for
-/// each of the five listings, each under 70 bytes with its line end, the
-/// unreadable counts far shorter.
-const OMISSIONS_RESERVE: usize = 450;
+/// Bytes kept back for the lines that say what was left out: one for each
+/// listing, and one more for each that can hold a row that does not read.
+/// The tests render the longest of them.
+const OMISSIONS_RESERVE: usize = 480;
 /// Bytes kept back in a note for the line saying how much of it was cut.
 const CUT_RESERVE: usize = 80;
 /// Rows read past a listing's limit, which show there may be more.
@@ -167,63 +162,30 @@ pub fn session_context(
     let room = CONTEXT_MAX_BYTES
         .saturating_sub(byte_len(&head))
         .saturating_sub(close_tag.len() + OMISSIONS_RESERVE);
+    let mut page = Page::of(room);
     let todos = store.open_todos(root, Listing::Todos.limit() + PAST_LIMIT)?;
-    let mut lines: Vec<String> = Vec::new();
-    let used = listed(
-        &mut lines,
-        Listing::Todos,
-        room.min(Listing::Todos.max_bytes()),
-        &todos,
-        |todo, left| todo_line(todo, now, left),
-    );
+    page.list(Listing::Todos, &todos, |todo, left| {
+        todo_line(todo, now, left)
+    });
     let threads = store.open_threads(root, Listing::Threads.limit() + PAST_LIMIT)?;
-    let used = used
-        + listed(
-            &mut lines,
-            Listing::Threads,
-            room.saturating_sub(used).min(Listing::Threads.max_bytes()),
-            &threads,
-            thread_line,
-        );
-    let locks: Vec<Result<Lock, ConfigError>> = store
-        .locks(root)?
-        .into_iter()
-        .take(Listing::Locks.limit() + PAST_LIMIT)
-        .map(Ok)
-        .collect();
-    let used = used
-        + listed(
-            &mut lines,
-            Listing::Locks,
-            room.saturating_sub(used).min(Listing::Locks.max_bytes()),
-            &locks,
-            |lock, left| lock_line(lock, now, left),
-        );
+    page.list(Listing::Threads, &threads, thread_line);
+    let locks = held_locks(store, project)?;
+    page.list(Listing::Locks, &locks, |lock, left| {
+        lock_line(lock, now, left)
+    });
     let agents = project_agents(store, project, now)?;
-    let used = used
-        + listed(
-            &mut lines,
-            Listing::Agents,
-            room.saturating_sub(used).min(Listing::Agents.max_bytes()),
-            &agents,
-            agent_line,
-        );
+    page.list(Listing::Agents, &agents, agent_line);
     let projects = registered(store.projects()?, project);
-    let used = used
-        + listed(
-            &mut lines,
-            Listing::Projects,
-            room.saturating_sub(used).min(Listing::Projects.max_bytes()),
-            &projects,
-            |listed, left| project_line(listed, project, left),
-        );
-    let notes_room = room.saturating_sub(used);
+    page.list(Listing::Projects, &projects, |listed, left| {
+        project_line(listed, project, left)
+    });
     let notes = store.recent_notes(
         root,
         Listing::Notes.limit() + PAST_LIMIT,
-        note_chars(notes_room),
+        note_chars(page.left),
     )?;
-    listed(&mut lines, Listing::Notes, notes_room, &notes, note_block);
+    page.list(Listing::Notes, &notes, note_block);
+    let mut lines = page.lines;
     if lines.is_empty() {
         lines.push(NOTHING_YET.to_owned());
     }
@@ -233,6 +195,54 @@ pub fn session_context(
         .chain([close_tag])
         .collect::<Vec<_>>()
         .join(LINE_BREAK))
+}
+
+/// The listings laid out so far, and the bytes left for the rest.
+struct Page {
+    /// The lines of the listings so far.
+    lines: Vec<String>,
+    /// The bytes the next listings may take.
+    left: usize,
+}
+
+impl Page {
+    /// An empty page with `room` bytes to fill.
+    fn of(room: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            left: room,
+        }
+    }
+
+    /// Lays out `listing` of `rows` as [`listed`] does, in what is left of
+    /// the page and at most what that listing may take.
+    fn list<T>(
+        &mut self,
+        listing: Listing,
+        rows: &[Result<T, ConfigError>],
+        render: impl Fn(&T, usize) -> Option<String>,
+    ) {
+        let budget = self.left.min(listing.max_bytes());
+        let used = listed(&mut self.lines, listing, budget, rows, render);
+        self.left = self.left.saturating_sub(used);
+    }
+}
+
+/// The locks held on `project`, as rows of their listing, at most one past
+/// its limit.
+///
+/// # Errors
+/// Returns the [`ConfigError`] of a store that cannot be read.
+fn held_locks(
+    store: &dyn LocalState,
+    project: &Project,
+) -> Result<Vec<Result<Lock, ConfigError>>, ConfigError> {
+    Ok(store
+        .locks(project.root())?
+        .into_iter()
+        .take(Listing::Locks.limit() + PAST_LIMIT)
+        .map(Ok)
+        .collect())
 }
 
 /// The agents seen in `project` within [`AGENT_AROUND_WINDOW`] of `now`,
@@ -341,7 +351,7 @@ fn listed<T>(
     let (mut index, mut left_out, mut unreadable) = (0, 0, 0);
     for row in rows {
         let left = budget.saturating_sub(used);
-        if !fits_heading || index == limit || left < MIN_ENTRY_BYTES {
+        if !fits_heading || index == limit || left < listing.min_entry_bytes() {
             break;
         }
         index += 1;
@@ -361,7 +371,6 @@ fn listed<T>(
     let untried_unreadable = untried.iter().filter(|row| row.is_err()).count();
     unreadable += untried_unreadable;
     left_out += untried.len() - untried_unreadable;
-    let beyond = rows.len() > limit;
     let taken = if fits_heading {
         lines.push(heading.to_owned());
         lines.extend(entries);
@@ -369,21 +378,45 @@ fn listed<T>(
     } else {
         0
     };
-    let (one, many) = listing.nouns();
-    if left_out > 0 || beyond {
-        let count = match (left_out, beyond) {
-            (0, _) => UNCOUNTED.to_owned(),
-            (count, true) => format!("{count}{OR_MORE}"),
-            (count, false) => count.to_string(),
-        };
-        let noun = if left_out == 1 && !beyond { one } else { many };
-        lines.push(format!("{OMISSION_OPEN}{count} {noun} {}", listing.more()));
-    }
+    let omitted = LeftOut {
+        count: left_out,
+        beyond: rows.len() > limit,
+    };
+    lines.extend(omitted.line(listing));
     if unreadable > 0 {
-        let noun = if unreadable == 1 { one } else { many };
-        lines.push(format!("{OMISSION_OPEN}{unreadable} {noun} {UNREADABLE}"));
+        lines.push(unreadable_line(listing, unreadable));
     }
     taken
+}
+
+/// What a listing left out for room.
+struct LeftOut {
+    /// The entries read and left out.
+    count: usize,
+    /// Whether there may be more past the listing's limit, never read.
+    beyond: bool,
+}
+
+impl LeftOut {
+    /// The line saying so under `listing`; none when nothing was left out.
+    fn line(&self, listing: Listing) -> Option<String> {
+        let (one, many) = listing.nouns();
+        let (count, noun) = match (self.count, self.beyond) {
+            (0, false) => return None,
+            (0, true) => (UNCOUNTED.to_owned(), many),
+            (count, true) => (format!("{count}{OR_MORE}"), many),
+            (count @ 1, false) => (count.to_string(), one),
+            (count, false) => (count.to_string(), many),
+        };
+        Some(format!("{OMISSION_OPEN}{count} {noun} {}", listing.more()))
+    }
+}
+
+/// The line saying `count` rows of `listing` could not be read.
+fn unreadable_line(listing: Listing, count: usize) -> String {
+    let (one, many) = listing.nouns();
+    let noun = if count == 1 { one } else { many };
+    format!("{OMISSION_OPEN}{count} {noun} {UNREADABLE}")
 }
 
 /// The bytes `lines` take once each ends its line.
@@ -531,7 +564,7 @@ mod tests {
             TodoChange, TodoDeps, TodoLease, TodoStatus,
         },
         port::{CoordinationStore, Ledger, Mailbox, ProjectStore, StackStore},
-        value::ProjectRoot,
+        value::{ProjectName, ProjectRoot},
     };
     use muster_mcp::ToolName;
     use muster_os::clock::epoch_now;
@@ -540,11 +573,15 @@ mod tests {
         test_support::{database, fresh_store, spec},
     };
     use rusqlite::Connection;
+    use strum::IntoEnumIterator;
     use tempfile::TempDir;
 
     use super::*;
     use crate::cli::mcp::{
-        context::{bounds::MIN_NOTE_BYTES, rendering::BODY_QUOTE},
+        context::{
+            bounds::{MIN_AGENT_BYTES, MIN_NOTE_BYTES, MIN_PROJECT_BYTES},
+            rendering::BODY_QUOTE,
+        },
         quoted::SHORTENED,
     };
 
@@ -1199,6 +1236,70 @@ mod tests {
             line.ends_with("left] \"fix it\""),
             "the claim comes before the title, which ends the line, so no title can forge one: {line}"
         );
+    }
+
+    /// The longest lines saying what was left out, every listing's at once
+    /// with the unreadable counts of those read row by row, fit the bytes
+    /// kept back for them, so they never push the context past its cap.
+    #[test]
+    fn the_longest_omissions_fit_their_reserve() {
+        let left_out = Listing::iter().filter_map(|listing| {
+            LeftOut {
+                count: listing.limit(),
+                beyond: true,
+            }
+            .line(listing)
+        });
+        let unreadable = [Listing::Todos, Listing::Threads, Listing::Notes]
+            .map(|listing| unreadable_line(listing, listing.limit()));
+
+        let lines: Vec<String> = left_out.chain(unreadable).collect();
+
+        assert!(
+            byte_len(&lines) <= OMISSIONS_RESERVE,
+            "{}: {lines:?}",
+            byte_len(&lines)
+        );
+    }
+
+    /// The shortest agent and project lines take exactly the bytes their
+    /// listings give up at.
+    #[test]
+    fn the_smallest_agent_and_project_take_their_least_bytes() {
+        let (store, project, _scratch) = shop();
+        store
+            .waiting(&AgentId::exactly("a").unwrap(), Some(project.root()), 0)
+            .unwrap();
+        let agents = project_agents(&store, &project, epoch_now()).unwrap();
+        let smallest = Project::builder()
+            .root(ProjectRoot::try_new("/".into()).unwrap())
+            .name(ProjectName::try_new("a").unwrap())
+            .build();
+
+        let agent = agent_line(agents[0].as_ref().unwrap(), CONTEXT_MAX_BYTES).unwrap();
+        let listed = project_line(&smallest, &project, CONTEXT_MAX_BYTES).unwrap();
+
+        assert_eq!(agent.len(), MIN_AGENT_BYTES, "{agent}");
+        assert_eq!(listed.len(), MIN_PROJECT_BYTES, "{listed}");
+    }
+
+    /// An agent with a short name still shows in the little room left once
+    /// others took theirs.
+    #[test]
+    fn a_short_name_shows_in_the_last_of_the_room() {
+        let line = "- \"bob\"";
+        let mut lines = Vec::new();
+        let budget = Listing::Agents.heading().len() + line.len() + 2 * LINE_BREAK.len();
+
+        listed(
+            &mut lines,
+            Listing::Agents,
+            budget,
+            &[Ok(line)],
+            |line, room| (line.len() <= room).then(|| (*line).to_owned()),
+        );
+
+        assert_eq!(lines, [Listing::Agents.heading(), line]);
     }
 
     /// The smallest note there can be, a one-letter label and key and an

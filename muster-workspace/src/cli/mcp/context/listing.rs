@@ -1,8 +1,8 @@
 use strum::{EnumIter, EnumProperty};
 
 use crate::cli::mcp::context::bounds::{
-    AGENTS_MAX_BYTES, CONTEXT_MAX_BYTES, LOCKS_MAX_BYTES, MIN_ENTRY_BYTES, MIN_NOTE_BYTES,
-    PROJECTS_MAX_BYTES, THREADS_MAX_BYTES, TODOS_MAX_BYTES,
+    AGENTS_MAX_BYTES, CONTEXT_MAX_BYTES, LOCKS_MAX_BYTES, MIN_AGENT_BYTES, MIN_ENTRY_BYTES,
+    MIN_NOTE_BYTES, MIN_PROJECT_BYTES, PROJECTS_MAX_BYTES, THREADS_MAX_BYTES, TODOS_MAX_BYTES,
 };
 
 /// The property holding the line that heads a listing.
@@ -90,13 +90,14 @@ impl Listing {
         }
     }
 
-    /// The fewest bytes one of its entries takes.
-    fn min_entry_bytes(self) -> usize {
+    /// The fewest bytes one of its entries takes: once less room than this
+    /// is left, no further one can fit.
+    pub fn min_entry_bytes(self) -> usize {
         match self {
             Self::Notes => MIN_NOTE_BYTES,
-            Self::Todos | Self::Threads | Self::Locks | Self::Agents | Self::Projects => {
-                MIN_ENTRY_BYTES
-            },
+            Self::Agents => MIN_AGENT_BYTES,
+            Self::Projects => MIN_PROJECT_BYTES,
+            Self::Todos | Self::Threads | Self::Locks => MIN_ENTRY_BYTES,
         }
     }
 

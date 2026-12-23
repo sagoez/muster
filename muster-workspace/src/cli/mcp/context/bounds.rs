@@ -17,9 +17,16 @@ pub const LOCKS_MAX_BYTES: usize = 600;
 pub const AGENTS_MAX_BYTES: usize = 300;
 /// The most bytes the registered projects take, after the agents.
 pub const PROJECTS_MAX_BYTES: usize = 700;
-/// Fewer bytes than any entry takes as shown: once less room than this is
-/// left, no further entry can fit.
+/// Fewer bytes than any todo, thread or lock takes as shown: once less room
+/// than this is left, no further one can fit.
 pub const MIN_ENTRY_BYTES: usize = 16;
+/// The fewest bytes a seen agent takes as shown, without its line end: a
+/// one-letter name, `- "a"`. The session context's tests render that line.
+pub const MIN_AGENT_BYTES: usize = 5;
+/// The fewest bytes a registered project takes as shown, without its line
+/// end: a one-letter name in the root folder, `- "a" ("/")`. The session
+/// context's tests render that line.
+pub const MIN_PROJECT_BYTES: usize = 11;
 /// The fewest bytes a note takes as shown, without its line end: a
 /// one-letter agent label and key and an empty body, `- (by "a") "k":` and
 /// an empty quote line. The session context's tests render that note.

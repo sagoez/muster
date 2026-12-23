@@ -9,8 +9,10 @@ use strum::Display;
 
 /// How long a message sits unread before a new session is told of it.
 pub const UNREAD_AFTER: Duration = ONE_HOUR;
-/// The most messages read to find the unread ones.
+/// The messages read at a time to find the unread ones.
 const SENT_SCAN: usize = 50;
+/// The most pages read, so a sender with a long history costs a bounded read.
+const SENT_PAGES_MAX: usize = 20;
 /// The most recipients named.
 const NAMED_MAX: usize = 5;
 
@@ -40,14 +42,24 @@ pub struct UnreadSent {
 }
 
 impl UnreadSent {
-    /// The recipients of `sent` that were not shown it within
-    /// [`UNREAD_AFTER`] of `now`, from the newest [`SENT_SCAN`] messages
-    /// `agent` sent; a mailbox that cannot be read finds none.
+    /// The recipients of the messages `agent` sent, oldest first through at
+    /// most [`SENT_PAGES_MAX`] pages, that were not shown within
+    /// [`UNREAD_AFTER`] of `now`; a mailbox that cannot be read ends the
+    /// read there.
     pub fn found(mailbox: &dyn Mailbox, agent: &AgentId, now: EpochSeconds) -> Self {
-        let sent = mailbox
-            .sent_by(&agent.author(), None, SENT_SCAN)
-            .map(|page| page.entries().to_vec())
-            .unwrap_or_default();
+        let author = agent.author();
+        let mut sent = Vec::new();
+        let mut after = None;
+        for _ in 0..SENT_PAGES_MAX {
+            let Ok(page) = mailbox.sent_by(&author, after, SENT_SCAN) else {
+                break;
+            };
+            sent.extend(page.entries().iter().cloned());
+            after = *page.next();
+            if after.is_none() {
+                break;
+            }
+        }
         Self::of(&sent, now)
     }
 
@@ -103,17 +115,40 @@ mod tests {
     /// fake's clock.
     fn sent_one() -> FakeMailbox {
         let mailbox = FakeMailbox::default();
+        mailbox.send(&outgoing(RECIPIENT)).unwrap();
         mailbox
-            .send(
-                &Outgoing::builder()
-                    .sender(sender().author())
-                    .recipient(AgentId::exactly(RECIPIENT).unwrap())
-                    .project(None)
-                    .body(MessageBody::try_new("hello").unwrap())
-                    .build(),
-            )
+    }
+
+    /// A message from [`SENDER`] to the agent `to`.
+    fn outgoing(to: &str) -> Outgoing {
+        Outgoing::builder()
+            .sender(sender().author())
+            .recipient(AgentId::exactly(to).unwrap())
+            .project(None)
+            .body(MessageBody::try_new("hello").unwrap())
+            .build()
+    }
+
+    /// A sender with more messages than one page still has an unread one
+    /// past the first page named.
+    #[test]
+    fn an_unread_message_past_the_first_page_is_named() {
+        let mailbox = sent_one();
+        let recipient = AgentId::exactly(RECIPIENT).unwrap();
+        let delivery = mailbox.waiting(&recipient, None, 10).unwrap();
+        mailbox
+            .acknowledge(&recipient, Some(delivery.through().unwrap()))
             .unwrap();
-        mailbox
+        let late = AgentId::exactly("claude-3").unwrap();
+        for _ in 0..SENT_SCAN {
+            mailbox.send(&outgoing(RECIPIENT)).unwrap();
+        }
+        mailbox.send(&outgoing(late.as_ref())).unwrap();
+        let old = EpochSeconds::new(UNREAD_AFTER.as_secs());
+
+        let note = UnreadSent::found(&mailbox, &sender(), old).note().unwrap();
+
+        assert!(note.contains(&late.to_string()), "{note}");
     }
 
     /// Mail unread for over the wait is named; mail still young or already

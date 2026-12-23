@@ -42,8 +42,9 @@ const NOTE_MAX_BYTES: usize = 800;
 const TODO_MAX_BYTES: usize = 400;
 /// The most bytes one open thread's entry takes.
 const THREAD_MAX_BYTES: usize = 300;
-/// The most seen agents read to find those of one project.
-const AGENTS_SCAN: usize = 200;
+/// The most seen agents read to find those of one project, from every
+/// project: far more than a day's agents on one machine.
+const AGENTS_SCAN: usize = 1_000;
 /// The most bytes an agent's name takes as shown.
 const AGENT_NAME_MAX_BYTES: usize = 80;
 /// The most bytes a lock's name takes as shown: past the longest name.
@@ -590,6 +591,10 @@ mod tests {
     const LONG_LABEL: usize = 1_000;
     /// Projects enough to fill their room many times over.
     const MANY_PROJECTS: usize = 20;
+    /// Agents seen past the listing's room, each named long.
+    const MANY_AGENTS: usize = 30;
+    /// What pads an agent's name to a long one.
+    const AGENT_PAD: usize = 60;
     /// Sessions whose full share of locks fills the locks' room many times
     /// over.
     const MANY_LOCK_SESSIONS: usize = 3;
@@ -849,6 +854,12 @@ mod tests {
                 &format!("a{}{index}", "p".repeat(LONG_SEGMENT)),
             );
         }
+        for index in 0..MANY_AGENTS {
+            let name = format!("agent-{index}-{}", "x".repeat(AGENT_PAD));
+            store
+                .waiting(&AgentId::exactly(&name).unwrap(), Some(project.root()), 0)
+                .unwrap();
+        }
         for index in 0..FILLER_NOTES {
             note(
                 &store,
@@ -862,7 +873,12 @@ mod tests {
         let context = session_context(&store, &project, epoch_now(), &Fence::fixed()).unwrap();
 
         assert!(context.len() <= CONTEXT_MAX_BYTES, "{}", context.len());
-        for listing in [Listing::Todos, Listing::Locks, Listing::Projects] {
+        for listing in [
+            Listing::Todos,
+            Listing::Locks,
+            Listing::Agents,
+            Listing::Projects,
+        ] {
             assert!(context.contains(listing.more()), "{listing:?}: {context}");
         }
     }

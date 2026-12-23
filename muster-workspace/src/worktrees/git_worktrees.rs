@@ -38,6 +38,19 @@ impl GitWorktrees {
         call: GitCall,
         target: Option<&Path>,
     ) -> Result<String, WorktreeError> {
+        Self::output(folder, call, target).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The bytes `call` prints when run in `folder`, with `target` as its
+    /// last argument, for output that holds paths.
+    ///
+    /// # Errors
+    /// Returns a [`WorktreeError`] when git cannot run or exits with failure.
+    fn output(
+        folder: &Path,
+        call: GitCall,
+        target: Option<&Path>,
+    ) -> Result<Vec<u8>, WorktreeError> {
         let output = Command::new(GIT)
             .arg(FOLDER_OPTION)
             .arg(folder)
@@ -46,7 +59,7 @@ impl GitWorktrees {
             .output()
             .map_err(|error| WorktreeError::Git(error.to_string()))?;
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            Ok(output.stdout)
         } else {
             Err(WorktreeError::Git(
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -93,7 +106,8 @@ impl Worktrees for GitWorktrees {
     fn list(&self, root: &ProjectRoot) -> Result<Vec<Worktree>, WorktreeError> {
         let folders = ProcessFolders::read();
         let mut listed =
-            ListedWorktree::parse_all(&Self::run(root.as_ref(), GitCall::List)?).into_iter();
+            ListedWorktree::parse_all(&Self::output(root.as_ref(), GitCall::List, None)?)
+                .into_iter();
         let main = listed.next().map(|own| {
             Worktree::builder()
                 .path(own.path)

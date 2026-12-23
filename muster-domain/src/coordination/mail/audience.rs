@@ -1,8 +1,11 @@
 use strum::{Display, EnumIter, EnumString};
 
 /// Who a message was written for: its recipient alone, or every agent of a
-/// project, each of whom gets a copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, EnumString, EnumIter)]
+/// project, each of whom gets a copy. The one that asks more of its
+/// recipient comes first.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, EnumString, EnumIter,
+)]
 #[strum(serialize_all = "kebab-case")]
 pub enum Audience {
     /// The recipient alone.

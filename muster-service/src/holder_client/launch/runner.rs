@@ -17,9 +17,8 @@ use muster_protocol::{
     holder::{
         ABANDON_TIMEOUT, ClientMessage, ClientRole, HOLDER_READY_TIMEOUT, HolderConfig,
         HolderControl, HolderDirs, HolderError, HolderId, HolderLauncher, HolderMessage,
-        HolderRecord, LegacyEntry, LineMatcher, LogLines, LogScan, LogTail, RecordScan,
-        first_match, is_handover_file, is_socket_file, last_lines, read_log_tail,
-        socket_folder_entries,
+        HolderRecord, LegacyEntry, LineMatcher, LogLines, LogScan, LogTail, ProcessLog, RecordScan,
+        is_handover_file, is_socket_file, socket_folder_entries,
     },
     ipc,
 };
@@ -123,8 +122,9 @@ impl HolderRunner {
     /// supervisor that never saw the process run reports of it. None when
     /// the log cannot be read, as before any run wrote one.
     pub fn log_tail(&self, project: &ProjectRoot, name: &ProcessName) -> Option<LogTail> {
-        let (at, bytes) =
-            read_log_tail(&self.dirs.process_log(project, name), LOG_TAIL_BYTES).ok()?;
+        let (at, bytes) = ProcessLog::at(&self.dirs.process_log(project, name))
+            .tail(LOG_TAIL_BYTES)
+            .ok()?;
         Some(LogTail::builder().at(at).bytes(bytes).build())
     }
 
@@ -139,7 +139,9 @@ impl HolderRunner {
         until: OutputCursor,
         matcher: &LineMatcher,
     ) -> Option<LogScan> {
-        first_match(&self.dirs.process_log(project, name), from, until, matcher).ok()
+        ProcessLog::at(&self.dirs.process_log(project, name))
+            .first_match(from, until, matcher)
+            .ok()
     }
 
     /// The last `count` lines of the log of the process `name` of `project`
@@ -154,7 +156,9 @@ impl HolderRunner {
         count: usize,
     ) -> Option<LogLines> {
         let log = self.dirs.process_log(project, name);
-        last_lines(&log, from, until, count, LOG_TAIL_BYTES).ok()
+        ProcessLog::at(&log)
+            .last_lines(from, until, count, LOG_TAIL_BYTES)
+            .ok()
     }
 
     /// The record of a live holder supervising the child with `child_pid`,
@@ -384,29 +388,38 @@ impl HolderRunner {
     }
 }
 
+/// What becomes of the child of a holder whose exit is collected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildFate {
+    /// It is killed first.
+    Killed,
+    /// It ends on its own, never signalled.
+    LeftToEnd,
+}
+
 /// Stops a holder the runner gave up on: retries reaching it, then supervises
 /// it, kills its child and collects the exit, so it finishes, all within
 /// [`ABANDON_TIMEOUT`]. A holder still unreachable then stops itself at its
 /// supervisor deadline.
 pub(crate) fn abandon(socket: &Path) {
-    finish(socket, true);
+    finish(socket, ChildFate::Killed);
 }
 
 /// Collects the exit of the holder at `socket` once its child ends, never
 /// signalling the child, so a stop already under way keeps its grace; as
 /// [`abandon`] otherwise.
 pub(crate) fn collect(socket: &Path) {
-    finish(socket, false);
+    finish(socket, ChildFate::LeftToEnd);
 }
 
 /// Reaches the holder at `socket` within [`ABANDON_TIMEOUT`], killing its
-/// child first when `kill` is set, and collects the exit.
-fn finish(socket: &Path, kill: bool) {
+/// child first when `fate` says so, and collects the exit.
+fn finish(socket: &Path, fate: ChildFate) {
     let deadline = Instant::now() + ABANDON_TIMEOUT;
     loop {
         match ipc::connect(socket) {
             Ok(mut stream) => {
-                let _ = collect_exit(&mut stream, socket, deadline, kill);
+                let _ = collect_exit(&mut stream, socket, deadline, fate);
                 return;
             },
             Err(_) if Instant::now() >= deadline => return,
@@ -415,7 +428,7 @@ fn finish(socket: &Path, kill: bool) {
     }
 }
 
-/// Supervises the holder on `stream`, kills its child when `kill` is set,
+/// Supervises the holder on `stream`, kills its child when `fate` says so,
 /// and collects the exit, all before `deadline`.
 ///
 /// # Errors
@@ -425,7 +438,7 @@ fn collect_exit(
     stream: &mut UnixStream,
     socket: &Path,
     deadline: Instant,
-    kill: bool,
+    fate: ChildFate,
 ) -> Result<(), HolderError> {
     let remaining = || {
         Some(deadline.saturating_duration_since(Instant::now()))
@@ -437,7 +450,7 @@ fn collect_exit(
         role: ClientRole::Supervisor,
     }
     .write_to(stream)?;
-    if kill {
+    if fate == ChildFate::Killed {
         ClientMessage::Control(HolderControl::Kill).write_to(stream)?;
     }
     loop {

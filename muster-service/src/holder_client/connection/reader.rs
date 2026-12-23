@@ -14,7 +14,7 @@ use std::{
 use crossbeam_channel::Receiver;
 use muster_domain::{pty::ProcessOutput, value::OutputCursor};
 use muster_protocol::{
-    holder::{CATCH_UP_CHUNK_BYTES, HolderMessage, LineMatcher, read_log_range, visit_lines},
+    holder::{CATCH_UP_CHUNK_BYTES, HolderMessage, LineMatcher, ProcessLog},
     ipc,
 };
 
@@ -73,7 +73,7 @@ impl Reader {
 
     /// Reads the log from `from` up to `until` in pieces and forwards each
     /// line one of `matchers` matches, from where its drawing began, so a
-    /// line [`visit_lines`] hands in pieces reaches the tap whole: a line
+    /// line [`ProcessLog::visit_lines`] hands in pieces reaches the tap whole: a line
     /// begun in the piece goes from memory, and only one begun earlier is
     /// read back from the log. It stops once the handle is dropped.
     fn forward_matching(
@@ -88,7 +88,7 @@ impl Reader {
         if matchers.is_empty() {
             return;
         }
-        let _ = visit_lines(&log, from, until, |piece| {
+        let _ = ProcessLog::at(&log).visit_lines(from, until, |piece| {
             if self.sink.is_detached() {
                 return ControlFlow::Break(());
             }
@@ -135,7 +135,7 @@ impl Reader {
     fn forward_logged(&mut self, log: &Path, from: OutputCursor, until: OutputCursor) {
         let mut next = from;
         while next < until && !self.sink.is_detached() {
-            match read_log_range(log, next, until, CATCH_UP_CHUNK_BYTES) {
+            match ProcessLog::at(log).range(next, until, CATCH_UP_CHUNK_BYTES) {
                 Ok((at, bytes)) if !bytes.is_empty() => {
                     next = at.advanced(bytes.len() as u64);
                     self.forward(at, bytes);

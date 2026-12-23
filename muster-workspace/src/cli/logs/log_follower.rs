@@ -5,7 +5,7 @@ use std::{
 };
 
 use muster_domain::value::OutputCursor;
-use muster_protocol::holder::{live_start, rotated_path};
+use muster_protocol::holder::{ProcessLog, rotated_path};
 
 use super::{file_identity::FileIdentity, followed_output::FollowedOutput};
 
@@ -59,7 +59,7 @@ impl LogFollower {
         copied += self.drain(out)?;
         let mut file = File::open(&self.path)?;
         let opened = FileIdentity::from(&file.metadata()?);
-        let start = live_start(&self.path, &file)?;
+        let start = ProcessLog::at(&self.path).live_start(&file)?;
         copied += self.catch_up(start, out)?;
         file.seek(SeekFrom::Start(self.next.bytes_since(start)))?;
         self.file = Some((file, opened));

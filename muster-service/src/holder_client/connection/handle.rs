@@ -18,8 +18,7 @@ use muster_domain::{
     value::{OutputCursor, Pid},
 };
 use muster_protocol::holder::{
-    ClientMessage, ClientRole, HolderControl, HolderError, ServedScreen, client::greet, log_end,
-    read_log_range,
+    ClientMessage, ClientRole, HolderControl, HolderError, ProcessLog, ServedScreen, client::greet,
 };
 
 use crate::holder_client::{
@@ -219,7 +218,8 @@ impl HolderHandle {
             self.log_end.offset().saturating_sub(BACKLOG_MAX_BYTES),
         ));
         if from < self.log_end {
-            self.backlog = read_log_range(&log, from, self.log_end, BACKLOG_MAX_BYTES)
+            self.backlog = ProcessLog::at(&log)
+                .range(from, self.log_end, BACKLOG_MAX_BYTES)
                 .ok()
                 .filter(|(_, bytes)| !bytes.is_empty());
         }
@@ -283,7 +283,9 @@ impl ProcessHandle for HolderHandle {
     /// Reads the end of the holder's log, which the holder writes before it
     /// forwards the same output.
     fn output_end(&self) -> Option<OutputCursor> {
-        self.log.as_deref().and_then(|log| log_end(log).ok())
+        self.log
+            .as_deref()
+            .and_then(|log| ProcessLog::at(log).end().ok())
     }
 
     /// The backlog a fresh launch read as it connected; an adopting handle

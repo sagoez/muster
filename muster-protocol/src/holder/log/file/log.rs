@@ -266,7 +266,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::holder::{LogQuery, log::file::gated_log::GatedLog, read_log};
+    use crate::holder::{LogQuery, ProcessLog, log::file::gated_log::GatedLog};
 
     /// Mode bits a permission check compares.
     const PERMISSION_BITS: u32 = 0o777;
@@ -509,7 +509,9 @@ mod tests {
             for line in renderer.take_lines() {
                 assert!(clean(&line.text(Coloring::Plain)), "{tail:?}: {line:?}");
             }
-            let read = read_log(&path, &LogQuery::builder().build()).unwrap();
+            let read = ProcessLog::at(&path)
+                .slice(&LogQuery::builder().build())
+                .unwrap();
             assert!(read.lines().iter().all(|line| clean(line)), "{tail:?}");
         }
     }

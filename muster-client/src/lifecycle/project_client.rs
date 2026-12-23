@@ -13,7 +13,7 @@ use std::{
 
 use muster_domain::{port::StackEditLog, project::Project, value::ProcessName};
 use muster_protocol::{
-    holder::{LogQuery, read_log, read_log_stream},
+    holder::{LogQuery, ProcessLog},
     service::{
         BatchOutcome, EventKind, EventPage, EventSeq, LaunchEnvironment, Located, Notice,
         ProcessAction, ProcessStatus, ProjectStatus, ServiceRequest, ServiceResponse, WaitOutcome,
@@ -449,8 +449,9 @@ impl<'a> ProjectClient<'a> {
             };
         }
         let log = self.log_path(&name)?;
-        let (start, bytes) =
-            read_log_stream(&log).map_err(|error| ClientError::log_read(&log, error))?;
+        let (start, bytes) = ProcessLog::at(&log)
+            .stream()
+            .map_err(|error| ClientError::log_read(&log, error))?;
         Ok(read
             .log(Some(log))
             .end(Some(start.advanced(bytes.len() as u64)))
@@ -477,7 +478,9 @@ impl<'a> ProjectClient<'a> {
             .process(&name)
             .and_then(|process| *process.run_start());
         let log = self.log_path(&name)?;
-        let slice = read_log(&log, query).map_err(|error| ClientError::log_read(&log, error))?;
+        let slice = ProcessLog::at(&log)
+            .slice(query)
+            .map_err(|error| ClientError::log_read(&log, error))?;
         Ok(LogSliceView::for_slice(name, &slice, run_start))
     }
 

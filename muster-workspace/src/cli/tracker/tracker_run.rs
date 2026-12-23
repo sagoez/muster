@@ -3,7 +3,8 @@ use std::iter;
 use muster_client::{LinkedIssueView, TrackerStatus, TrackerView};
 use muster_domain::{
     coordination::{
-        TOKEN_COMMAND_MAX_CHARS, TeamKey, TokenCommand, TrackerConnection, TrackerKind,
+        JiraSite, TOKEN_COMMAND_MAX_CHARS, TeamKey, TokenCommand, Tracker, TrackerConnection,
+        TrackerKind,
     },
     port::TrackerStore,
     text::{ListForm, ValueList},
@@ -45,9 +46,10 @@ impl TrackerRun<'_> {
             None => self.status(),
             Some(TrackerCommand::Connect {
                 kind,
+                site,
                 team,
                 token_command,
-            }) => self.connect(kind, &team, &token_command),
+            }) => self.connect(Self::tracker(kind, site.as_deref())?, &team, &token_command),
             Some(TrackerCommand::Resume) => self.resume(),
             Some(TrackerCommand::Disconnect) => self.disconnect(),
         }
@@ -75,7 +77,7 @@ impl TrackerRun<'_> {
         Answer::of(rows, &status)
     }
 
-    /// The row of `tracker`: its team, and why it is paused.
+    /// The row of `tracker`: its team, and its site or why it is paused.
     fn tracker_row(tracker: &TrackerView) -> Row {
         let label = format!("{} {}", tracker.kind(), tracker.team());
         match tracker.paused() {
@@ -83,7 +85,7 @@ impl TrackerRun<'_> {
                 RowKind::Ok,
                 label,
                 TrackerWords::Connected.to_string(),
-                String::new(),
+                tracker.site().clone().unwrap_or_default(),
             ),
             Some(why) => Row::stated(
                 RowKind::Fail,
@@ -119,14 +121,30 @@ impl TrackerRun<'_> {
         }
     }
 
-    /// Connects the project to `team` of the tracker `kind`.
+    /// The tracker `kind` names, at `site`.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidArgument`] for a site out of form, one the
+    /// tracker does not take, or none where it needs one.
+    fn tracker(kind: TrackerKind, site: Option<&str>) -> Result<Tracker, CliError> {
+        let site = site
+            .map(|site| {
+                JiraSite::try_new(site).map_err(|_| {
+                    CliError::InvalidArgument(format!("{} {site}", TrackerWords::NotASite))
+                })
+            })
+            .transpose()?;
+        Tracker::at(kind, site).map_err(|refusal| CliError::InvalidArgument(refusal.to_string()))
+    }
+
+    /// Connects the project to `team` of `tracker`.
     ///
     /// # Errors
     /// Returns [`CliError::InvalidArgument`] for a team or command out of
     /// form, never echoing the command, or a store failure.
     fn connect(
         &self,
-        kind: TrackerKind,
+        tracker: Tracker,
         team: &str,
         token_command: &str,
     ) -> Result<Answer, CliError> {
@@ -142,7 +160,7 @@ impl TrackerRun<'_> {
         self.store.connect_tracker(
             self.project,
             &TrackerConnection::builder()
-                .kind(kind)
+                .tracker(tracker)
                 .team(team)
                 .token_command(token_command)
                 .paused(None)
@@ -229,6 +247,7 @@ mod tests {
     fn connect(team: &str) -> TrackerCommand {
         TrackerCommand::Connect {
             kind: TrackerKind::Linear,
+            site: None,
             team: team.to_string(),
             token_command: format!("echo {SECRET}"),
         }
@@ -251,6 +270,37 @@ mod tests {
         assert_eq!(gone.json()["disconnected"], true);
         let again = run(&store, &root, Some(TrackerCommand::Disconnect)).unwrap();
         assert_eq!(again.json()["disconnected"], false);
+    }
+
+    /// A connect to `kind` at `site`.
+    fn at(kind: TrackerKind, site: Option<&str>) -> TrackerCommand {
+        TrackerCommand::Connect {
+            kind,
+            site: site.map(str::to_string),
+            team: "SHOP".to_string(),
+            token_command: "print".to_string(),
+        }
+    }
+
+    /// Jira is connected at its site, which only it takes.
+    #[test]
+    fn only_jira_takes_a_site() {
+        let (store, root, _scratch) = fixture();
+        for refused in [
+            at(TrackerKind::Jira, None),
+            at(TrackerKind::Jira, Some("evil.example")),
+            at(TrackerKind::Linear, Some("acme.atlassian.net")),
+        ] {
+            assert!(matches!(
+                run(&store, &root, Some(refused)),
+                Err(CliError::InvalidArgument(_))
+            ));
+        }
+        let site = Some("https://acme.atlassian.net/");
+        let connected = run(&store, &root, Some(at(TrackerKind::Jira, site))).unwrap();
+        assert_eq!(connected.json()["tracker"]["kind"], "jira");
+        assert_eq!(connected.json()["tracker"]["site"], "acme.atlassian.net");
+        assert!(connected.shown().contains("acme.atlassian.net"));
     }
 
     /// A pause shows its reason until it is resumed.
@@ -286,6 +336,7 @@ mod tests {
         ));
         let long = TrackerCommand::Connect {
             kind: TrackerKind::Linear,
+            site: None,
             team: "ENG".to_string(),
             token_command: SECRET.repeat(TOKEN_COMMAND_MAX_CHARS),
         };

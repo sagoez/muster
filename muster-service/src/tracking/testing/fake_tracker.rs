@@ -3,9 +3,9 @@ use std::{mem, sync::Mutex};
 use muster_domain::{
     coordination::{
         CommentId, FoundIssue, IssueReference, IssueUrl, NewComment, TeamKey, TrackedIssue,
-        TrackerFailure, TrackerIssueId, TrackerToken,
+        Tracker, TrackerFailure, TrackerIssueId, TrackerToken,
     },
-    port::IssueTracker,
+    port::{IssueTracker, Trackers},
 };
 use muster_os::locked::Locked;
 
@@ -101,7 +101,13 @@ impl TrackerState {
     }
 }
 
-impl IssueTracker for FakeTracker {
+impl Trackers for FakeTracker {
+    fn at<'a>(&'a self, _tracker: &'a Tracker) -> Box<dyn IssueTracker + 'a> {
+        Box::new(self)
+    }
+}
+
+impl IssueTracker for &FakeTracker {
     fn issue(
         &self,
         token: &TrackerToken,

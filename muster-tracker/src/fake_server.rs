@@ -13,31 +13,31 @@ const REQUEST_WAIT: Duration = Duration::from_secs(5);
 /// The header that says how long a request's body is.
 const CONTENT_LENGTH: &str = "content-length:";
 
-/// A stand-in for Linear on this machine, giving its one request a fixed
-/// answer.
-pub(super) struct FakeLinear {
+/// A stand-in for a tracker on this machine, giving each request in turn a
+/// fixed answer.
+pub(crate) struct FakeServer {
     /// The port it listens on.
     port: u16,
-    /// The request, once it came.
+    /// The requests, as they come.
     requests: Receiver<FakeRequest>,
 }
 
 /// A request the stand-in got.
-pub(super) struct FakeRequest {
+pub(crate) struct FakeRequest {
     /// Its request line and headers.
     head: String,
-    /// Its body.
+    /// Its body, null when it has none.
     body: Value,
 }
 
 impl FakeRequest {
     /// Its request line and headers.
-    pub(super) fn head(&self) -> &str {
+    pub(crate) fn head(&self) -> &str {
         &self.head
     }
 
     /// Its body.
-    pub(super) fn body(&self) -> &Value {
+    pub(crate) fn body(&self) -> &Value {
         &self.body
     }
 
@@ -60,43 +60,56 @@ impl FakeRequest {
         reader.read_exact(&mut body).unwrap();
         Self {
             head,
-            body: serde_json::from_slice(&body).unwrap(),
+            body: serde_json::from_slice(&body).unwrap_or_default(),
         }
     }
 }
 
-impl FakeLinear {
-    /// A stand-in that answers `status` and `body`.
-    pub(super) fn answering(status: u16, body: &str) -> Self {
+impl FakeServer {
+    /// A stand-in that answers its one request `status` and `body`.
+    pub(crate) fn answering(status: u16, body: &str) -> Self {
+        Self::answering_each(&[(status, body)])
+    }
+
+    /// A stand-in that gives each request in turn one of `answers`, a status
+    /// and a body.
+    pub(crate) fn answering_each(answers: &[(u16, &str)]) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (sent, requests) = channel();
-        let answer = format!(
-            "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let answers: Vec<String> = answers
+            .iter()
+            .map(|(status, body)| {
+                format!(
+                    "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+            .collect();
         thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let _ = sent.send(FakeRequest::read(&stream));
-            let _ = stream.write_all(answer.as_bytes());
+            for answer in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = sent.send(FakeRequest::read(&stream));
+                let _ = stream.write_all(answer.as_bytes());
+            }
         });
         Self { port, requests }
     }
 
     /// Where it answers.
-    pub(super) fn endpoint(&self) -> String {
-        format!("http://{}:{}/graphql", Ipv4Addr::LOCALHOST, self.port)
+    pub(crate) fn endpoint(&self) -> String {
+        format!("http://{}:{}", Ipv4Addr::LOCALHOST, self.port)
     }
 
     /// The request it got.
-    pub(super) fn request(&self) -> FakeRequest {
+    pub(crate) fn request(&self) -> FakeRequest {
         self.requests.recv_timeout(REQUEST_WAIT).unwrap()
     }
 
     /// Whether it got a request by now.
-    pub(super) fn was_asked(&self) -> bool {
+    pub(crate) fn was_asked(&self) -> bool {
         self.requests.try_recv().is_ok()
     }
 }

@@ -8,4 +8,7 @@ pub enum TrackerKind {
     /// Linear, linear.app.
     #[strum(message = "Linear")]
     Linear,
+    /// Jira Cloud, a site of atlassian.net.
+    #[strum(message = "Jira")]
+    Jira,
 }

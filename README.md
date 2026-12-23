@@ -161,7 +161,8 @@ One entry serves every project. Over MCP an agent can:
   `message_send`. The plugin's hooks show an agent its mail on its next
   tool call, prompt or stop, and `muster view` shows what agents are
   telling each other, beside their notes and ledger;
-- post what they intend, decide and hand over as comments on the Linear issue
+- post what they intend, decide and hand over as comments on the Linear or
+  Jira issue
   a todo is linked to, once you connect the project with
   `muster tracker connect`;
 - open a process in a new herdr pane beside its own, without taking focus.

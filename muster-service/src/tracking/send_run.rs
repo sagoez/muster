@@ -219,7 +219,8 @@ impl SendRun {
         delivery: &DueDelivery,
         token: &TrackerToken,
     ) -> Result<TrackerIssueId, Unsent> {
-        let (queue, tracker) = (&self.deps.queue, &self.deps.tracker);
+        let queue = &self.deps.queue;
+        let tracker = self.deps.trackers.at(delivery.connection().tracker());
         let link = delivery.link();
         let issue = tracker.issue(token, link.reference())?;
         let id = issue.found().id();
@@ -261,8 +262,9 @@ impl SendRun {
         if *delivery.tries() > 0 {
             tried.push(delivery.comment().clone());
         }
+        let tracker = self.deps.trackers.at(delivery.connection().tracker());
         for comment in &tried {
-            if self.deps.tracker.has_comment(token, issue, comment)? {
+            if tracker.has_comment(token, issue, comment)? {
                 return Ok(true);
             }
         }
@@ -388,7 +390,7 @@ mod tests {
             let pauses = Arc::new(RecordingPauses::default());
             let deps = TrackerDeps::builder()
                 .queue(queue.clone())
-                .tracker(tracker.clone())
+                .trackers(tracker.clone())
                 .tokens(tokens.clone())
                 .pauses(pauses.clone())
                 .build();

@@ -127,7 +127,11 @@ impl From<&ConfigError> for FailureKind {
                 | StartOrderError::Unknown { .. }
                 | StartOrderError::Cycle { .. },
             ) => Self::InvalidInput,
-            ConfigError::Tracker(TrackerRefusal::OtherTeam { .. })
+            ConfigError::Tracker(
+                TrackerRefusal::OtherTeam { .. }
+                | TrackerRefusal::NeedsSite(_)
+                | TrackerRefusal::TakesNoSite(_),
+            )
             | ConfigError::InvalidSetting { .. }
             | ConfigError::InvalidDefaultSize { .. }
             | ConfigError::TooLarge { .. }

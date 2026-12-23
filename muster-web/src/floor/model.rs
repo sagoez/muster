@@ -2186,6 +2186,7 @@ mod tests {
             .tracker(Some(
                 TrackerView::builder()
                     .kind(TrackerKind::Linear.to_string())
+                    .site(None)
                     .team("ENG".to_string())
                     .paused(None)
                     .build(),

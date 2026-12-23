@@ -18,7 +18,7 @@ pub enum TrackerFailure {
     },
     /// It could not be reached, failed, or its answer was lost: the request
     /// may have been carried out.
-    #[error("the tracker did not answer: {0}")]
+    #[error("the tracker gave no usable answer: {0}")]
     Unanswered(String),
     /// It does not let the token do this, or the workspace has reached a
     /// limit: every entry would meet the same until the user changes it.

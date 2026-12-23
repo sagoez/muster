@@ -1,5 +1,5 @@
 use crate::coordination::{
-    CommentId, IssueReference, NewComment, TrackedIssue, TrackerFailure, TrackerIssueId,
+    CommentId, IssueReference, NewComment, TrackedIssue, Tracker, TrackerFailure, TrackerIssueId,
     TrackerToken,
 };
 
@@ -33,4 +33,10 @@ pub trait IssueTracker: Send + Sync {
         issue: &TrackerIssueId,
         id: &CommentId,
     ) -> Result<bool, TrackerFailure>;
+}
+
+/// Driven port: every tracker a project may be connected to.
+pub trait Trackers: Send + Sync {
+    /// What asks `tracker`.
+    fn at<'a>(&'a self, tracker: &'a Tracker) -> Box<dyn IssueTracker + 'a>;
 }

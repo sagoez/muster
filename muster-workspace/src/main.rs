@@ -48,7 +48,7 @@ use muster_service::{
     WakeDeps, redirect_stderr,
 };
 use muster_store::{DATABASE_FILE, ExistingDatabase, SqliteStore};
-use muster_tracker::{Linear, ShellToken};
+use muster_tracker::{PublicTrackers, ShellToken};
 use muster_web::{ViewDeps, ViewServer, WebError};
 use signal_hook::{
     consts::{SIGHUP, SIGTERM},
@@ -84,7 +84,7 @@ impl LocalPorts {
     fn trackers(store: SqliteStore) -> TrackerDeps {
         TrackerDeps::builder()
             .queue(Arc::new(store.clone()))
-            .tracker(Arc::new(Linear::default()))
+            .trackers(Arc::new(PublicTrackers::default()))
             .tokens(Arc::new(ShellToken))
             .pauses(Arc::new(DesktopPauseNotice::new(Arc::new(store))))
             .build()

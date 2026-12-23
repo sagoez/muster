@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::coordination::{IssueKey, TeamKey, TodoId};
+use crate::coordination::{IssueKey, TeamKey, TodoId, TrackerKind};
 
 /// Why a project's tracker connection or a todo's link was not changed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -8,6 +8,12 @@ pub enum TrackerRefusal {
     /// The project is connected to no tracker.
     #[error("this project is connected to no tracker; `muster tracker connect` connects it")]
     NotConnected,
+    /// The tracker has one site per customer and none was named.
+    #[error("{0} needs --site, such as acme.atlassian.net")]
+    NeedsSite(TrackerKind),
+    /// The tracker has one address for everyone and a site was named.
+    #[error("{0} takes no --site")]
+    TakesNoSite(TrackerKind),
     /// The issue is outside the team the project is connected to.
     #[error("{issue} is not an issue of {team}, the team this project is connected to")]
     OtherTeam {

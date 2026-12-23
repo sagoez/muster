@@ -11,6 +11,7 @@ members = [
     "muster-service",
     "muster-store",
     "muster-terminal",
+    "muster-tracker",
     "muster-web",
     "muster-workspace",
 ]
@@ -38,6 +39,7 @@ muster-protocol = { path = "muster-protocol", version = "=0.20.0" }
 muster-service = { path = "muster-service", version = "=0.20.0" }
 muster-store = { path = "muster-store", version = "=0.20.0" }
 muster-terminal = { path = "muster-terminal", version = "=0.20.0" }
+muster-tracker = { path = "muster-tracker", version = "=0.20.0" }
 muster-web = { path = "muster-web", version = "=0.20.0" }
 
 alacritty_terminal = "0.26"

@@ -7,6 +7,7 @@ mod mail_waker;
 mod notifier;
 mod pane_occupant;
 mod terminal_workspace;
+mod token_source;
 mod wake_retry;
 
 pub use issue_tracker::*;
@@ -15,4 +16,5 @@ pub use mail_waker::*;
 pub use notifier::*;
 pub use pane_occupant::*;
 pub use terminal_workspace::*;
+pub use token_source::*;
 pub use wake_retry::*;

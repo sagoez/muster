@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use crossbeam_channel::bounded;
+use crossbeam_channel::{Receiver, bounded};
 use libc::strsignal;
 use muster_domain::{
     constants::MUSTER_PROJECT_ENV,
@@ -70,17 +70,7 @@ impl ProcessRunner for PortablePtyRunner {
             .openpty(to_portable_size(request.size()))
             .map_err(system_error)?;
 
-        let mut command = CommandBuilder::new(SHELL_PROGRAM);
-        command.arg(SHELL_COMMAND_FLAG);
-        command.arg(request.command().as_ref());
-        ensure_working_dir(&request)?;
-        if let Some(dir) = request.working_dir() {
-            command.cwd(dir);
-        } else if let Ok(cwd) = env::current_dir() {
-            command.cwd(cwd);
-        }
-        apply_environment(&mut command, &request);
-
+        let command = shell_command(&request)?;
         let mut child = pair.slave.spawn_command(command).map_err(system_error)?;
         let mut killer = child.clone_killer();
         let mut waiter_killer = child.clone_killer();
@@ -105,13 +95,7 @@ impl ProcessRunner for PortablePtyRunner {
 
         let reader_sink = Arc::clone(&sink);
         let reader_handle = thread::spawn(move || {
-            let mut buffer = [0u8; READ_BUFFER_BYTES];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => reader_sink.send(ProcessOutput::Chunk(buffer[..read].to_vec())),
-                }
-            }
+            send_chunks(reader.as_mut(), reader_sink.as_ref());
             let _ = reader_done_tx.send(());
         });
         thread::spawn(move || {
@@ -119,18 +103,10 @@ impl ProcessRunner for PortablePtyRunner {
                 Ok(status) => exit_outcome(&status),
                 Err(_) => ExitOutcome::FAILED_UNKNOWN,
             };
-            // A descendant can retain the PTY after the direct shell exits. A
-            // graceful stop supplies its full cleanup window; ordinary exits use
-            // only the short drain bound. The completion channel wakes this wait
-            // immediately when cleanup finishes instead of delaying the exit event.
+            // A graceful stop supplies its full cleanup window; ordinary
+            // exits use only the short drain bound.
             let drain_grace = grace_rx.try_recv().unwrap_or(EXIT_DRAIN_GRACE);
-            if wait_for_drain(&reader_done_rx, drain_grace, || {
-                pid.is_some_and(|pid| SignalTarget::Group(pid).is_alive())
-            }) == DrainStatus::TimedOut
-            {
-                let _ = terminate_group(pid, &mut waiter_killer);
-                let _ = reader_done_rx.recv();
-            }
+            drain_group(&reader_done_rx, drain_grace, pid, &mut waiter_killer);
             // Joining before publishing exit sequences the exit strictly after
             // every chunk sent, so channel backpressure cannot make output stale.
             let _ = reader_handle.join();
@@ -146,6 +122,55 @@ impl ProcessRunner for PortablePtyRunner {
                 .pid(pid)
                 .build(),
         ))
+    }
+}
+
+/// The shell command that runs `request`'s command line, in its folder and
+/// with its environment.
+///
+/// # Errors
+/// Returns the [`PtyError`] of a working folder that is not there.
+fn shell_command(request: &SpawnRequest) -> Result<CommandBuilder, PtyError> {
+    let mut command = CommandBuilder::new(SHELL_PROGRAM);
+    command.arg(SHELL_COMMAND_FLAG);
+    command.arg(request.command().as_ref());
+    ensure_working_dir(request)?;
+    if let Some(dir) = request.working_dir() {
+        command.cwd(dir);
+    } else if let Ok(cwd) = env::current_dir() {
+        command.cwd(cwd);
+    }
+    apply_environment(&mut command, request);
+    Ok(command)
+}
+
+/// Sends `sink` what `reader` yields, a chunk at a time, until it ends.
+fn send_chunks(reader: &mut dyn Read, sink: &dyn OutputSink) {
+    let mut buffer = [0u8; READ_BUFFER_BYTES];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => sink.send(ProcessOutput::Chunk(buffer[..read].to_vec())),
+        }
+    }
+}
+
+/// Waits for `reader_done`, which a descendant of the exited shell can hold
+/// back by keeping the PTY, at most `grace` while the group of `pid` lives,
+/// then ends the group and waits it out. The channel wakes this at once when
+/// the output ends, so an exit is never delayed for nothing.
+fn drain_group(
+    reader_done: &Receiver<()>,
+    grace: Duration,
+    pid: Option<Pid>,
+    killer: &mut Box<dyn ChildKiller + Send + Sync>,
+) {
+    let drained = wait_for_drain(reader_done, grace, || {
+        pid.is_some_and(|pid| SignalTarget::Group(pid).is_alive())
+    });
+    if drained == DrainStatus::TimedOut {
+        let _ = terminate_group(pid, killer);
+        let _ = reader_done.recv();
     }
 }
 

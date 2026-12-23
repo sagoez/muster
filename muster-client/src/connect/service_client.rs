@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use muster_domain::{constants::APP_VERSION, value::ProjectRoot};
+use muster_domain::{constants::APP_VERSION, project::Project, value::ProjectRoot};
 use muster_os::{
     private_dir::{check_socket_dir, prepare_state_dir, socket_dir, state_dir},
     spawn::{detached, reap},
@@ -31,6 +31,7 @@ use crate::{
         socket_dir_check::SocketDirCheck,
     },
     failure::client_error::ClientError,
+    lifecycle::project_client::ProjectClient,
     startup::{
         running_service::RunningService, service_log::ServiceLog, service_start::ServiceStart,
         service_status::ServiceStatus, unavailable_reason::UnavailableReason,
@@ -486,6 +487,37 @@ impl ServiceClient {
     /// The service log.
     fn log(&self) -> ServiceLog {
         ServiceLog::new(endpoint::log_path(&self.state_dir))
+    }
+
+    /// The processes of `project`, reached through this client.
+    pub fn for_project<'a>(&'a self, project: &'a Project) -> ProjectClient<'a> {
+        ProjectClient::new(self, project)
+    }
+
+    /// The processes of the project at `project`, or of every project the
+    /// service has loaded when it is `None`.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] when the service cannot be reached or the
+    /// project does not load.
+    pub fn ps(&self, project: Option<&ProjectRoot>) -> Result<Vec<ProjectStatus>, ClientError> {
+        let request = ServiceRequest::Ps {
+            project: project.cloned(),
+        };
+        match self.send(&request)? {
+            ServiceResponse::Status(answer) => Ok(answer.into_projects()),
+            ServiceResponse::Error(body) => Err(ClientError::refusal(body, None, None)),
+            other @ (ServiceResponse::Hello { .. }
+            | ServiceResponse::Ok
+            | ServiceResponse::Batch(_)
+            | ServiceResponse::Log(_)
+            | ServiceResponse::Located(_)
+            | ServiceResponse::Screen(_)
+            | ServiceResponse::ShellNotes(_)
+            | ServiceResponse::Notices(_)
+            | ServiceResponse::Waited(_)
+            | ServiceResponse::Events(_)) => Err(ClientError::UnexpectedAnswer((&other).into())),
+        }
     }
 
     /// Sends `request` and returns the answer. A request the service could

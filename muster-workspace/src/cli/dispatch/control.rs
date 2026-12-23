@@ -2,7 +2,6 @@
 
 use muster_client::{
     Action, ActionReport, ExitView, Outcome, ProcessOutcome, ServiceClient, SettleWatch, WaitView,
-    process,
 };
 use muster_domain::{process::ProcessState, project::Project, value::PositiveDuration};
 use muster_os::path::home_dir;
@@ -104,7 +103,7 @@ impl Dispatcher<'_> {
         if crashed.is_empty() {
             return Vec::new();
         }
-        let Ok(status) = process::status(client, project) else {
+        let Ok(status) = client.for_project(project).status() else {
             return Vec::new();
         };
         let failed = status.processes().iter().filter(|process| {
@@ -142,7 +141,7 @@ impl Dispatcher<'_> {
             action.into(),
             |presenter, client, project, watch| {
                 let pick = named_or_chosen(project, name.as_ref(), presenter);
-                process::control(client, project, pick, action, watch)
+                client.for_project(project).control(pick, action, watch)
             },
         );
     }
@@ -164,15 +163,19 @@ impl Dispatcher<'_> {
         );
         let project = self.project_or_fail(json);
         let result = self.invocation.connect().and_then(|client| {
-            let name = named_or_chosen(&project, name.as_ref(), presenter)(&process::status(
-                &client, &project,
-            )?)?;
+            let name = named_or_chosen(&project, name.as_ref(), presenter)(
+                &client.for_project(&project).status()?,
+            )?;
             Ok(wait_through(
                 None,
                 None,
                 timeout.map(PositiveDuration::into_inner),
-                |spec| process::control_waiting(&client, &project, &name, action, spec),
-                |spec| process::wait(&client, &project, &name, spec),
+                |spec| {
+                    client
+                        .for_project(&project)
+                        .control_waiting(&name, action, spec)
+                },
+                |spec| client.for_project(&project).wait(&name, spec),
             )?)
         });
         Self::finish_wait(json, self.project_to_name(&project), result);
@@ -192,9 +195,9 @@ impl Dispatcher<'_> {
         let project = self.project_or_fail(json);
         let result = self.invocation.connect().and_then(|client| {
             let name = named_or_chosen(&project, args.name().as_ref(), presenter)(
-                &process::status(&client, &project)?,
+                &client.for_project(&project).status()?,
             )?;
-            let send = |spec: &WaitSpec| process::wait(&client, &project, &name, spec);
+            let send = |spec: &WaitSpec| client.for_project(&project).wait(&name, spec);
             Ok(wait_through(
                 until,
                 *args.since(),
@@ -239,7 +242,10 @@ impl Dispatcher<'_> {
                     .store()?
                     .stack(project.root())?
                     .is_some_and(|stack| stack.autostarts_any());
-                Ok(process::up(client, project, watch)?.with_none_autostart(none_autostart))
+                Ok(client
+                    .for_project(project)
+                    .up(watch)?
+                    .with_none_autostart(none_autostart))
             },
         );
     }
@@ -250,7 +256,7 @@ impl Dispatcher<'_> {
             Presenter::detect(json),
             json,
             Action::Down,
-            |_, client, project, watch| Ok(process::down(client, project, watch)?),
+            |_, client, project, watch| Ok(client.for_project(project).down(watch)?),
         );
     }
 }

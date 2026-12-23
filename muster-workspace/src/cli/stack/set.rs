@@ -2,10 +2,7 @@
 //! process keeps running and takes the change at its next start.
 
 use getset::{CopyGetters, Getters};
-use muster_client::{
-    DefinitionView, ProjectIdentityView, WorkingDirPlace,
-    process::{resolve_among, runs_now},
-};
+use muster_client::{DefinitionView, ProcessNames, ProjectIdentityView, WorkingDirPlace};
 use muster_domain::{
     config::{ConfigError, DeclaredPorts, FieldEdit, ProcessChange, StartAfter},
     coordination::Author,
@@ -164,12 +161,12 @@ pub fn set(invocation: &Invocation<'_>, args: SetArgs) -> Result<SetView, CliErr
         .ok_or_else(|| ConfigError::UnknownProject {
             root: root.as_ref().clone(),
         })?;
-    let name = resolve_among(stack.names(), &project, args.name())?;
+    let name = ProcessNames::new(&project, stack.names()).resolve(args.name())?;
     let applied =
         invocation
             .editor(store.as_ref())
             .change(root, &name, &change, &Author::human())?;
-    let running = runs_now(invocation.service(), root, applied.spec().name());
+    let running = invocation.service().runs_now(root, applied.spec().name());
     Ok(SetView::builder()
         .project(ProjectIdentityView::from(&project))
         .process(DefinitionView::from(applied.spec()))

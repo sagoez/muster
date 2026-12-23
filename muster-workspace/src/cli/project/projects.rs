@@ -8,9 +8,7 @@ use std::{
 
 use getset::{CopyGetters, Getters};
 use muster_application::StackEditor;
-use muster_client::{
-    ProjectIdentityView, ProjectTarget, ResolveError, ServiceClient, SettleWatch, process::down,
-};
+use muster_client::{ProjectIdentityView, ProjectTarget, ResolveError, ServiceClient, SettleWatch};
 use muster_domain::{
     config::ConfigError,
     coordination::Author,
@@ -323,7 +321,7 @@ pub fn remove(
     project: &Project,
     watch: &mut dyn SettleWatch,
 ) -> Result<ProjectRemoval, CliError> {
-    let stopped = match down(client, project, watch) {
+    let stopped = match client.for_project(project).down(watch) {
         Ok(stopped) => Some(stopped),
         Err(_)
             if matches!(

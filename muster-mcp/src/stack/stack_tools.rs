@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use muster_client::{LockView, NoticeView, ProjectIdentityView, Unwatched, process};
+use muster_client::{LockView, NoticeView, ProjectIdentityView, Unwatched};
 use muster_domain::{coordination::Lock, value::EpochSeconds};
 use muster_os::clock::epoch_now;
 use muster_protocol::service::{EventKind, EventSeq, Notice, ProjectStatus, WaitSpec};
@@ -56,8 +56,8 @@ impl MusterMcp {
         let edits = self.deps.edits().clone();
         let ((status, notices, locks), alerts) = self
             .ask(arg.project().clone(), move |client, project| {
-                let status = process::status(client, project)?;
-                let notices = process::notices(client, edits.as_ref(), project)?;
+                let status = client.for_project(project).status()?;
+                let notices = client.for_project(project).notices(edits.as_ref())?;
                 let locks = coordination.locks(project.root())?;
                 Ok((status, notices, locks))
             })
@@ -161,10 +161,14 @@ impl MusterMcp {
             .ask(arg.project().clone(), move |client, project| {
                 Ok(match &wait {
                     Some(spec) => {
-                        process::up_waiting(client, project, CALL_BOUND, spec, &mut Unwatched)?
+                        client
+                            .for_project(project)
+                            .up_waiting(CALL_BOUND, spec, &mut Unwatched)?
                     },
                     None => (
-                        process::up_within(client, project, CALL_BOUND, &mut Unwatched)?,
+                        client
+                            .for_project(project)
+                            .up_within(CALL_BOUND, &mut Unwatched)?,
                         Vec::new(),
                     ),
                 })
@@ -203,7 +207,7 @@ impl MusterMcp {
             .blocking(move |deps| {
                 let project = deps.project(project.as_deref())?;
                 let client = deps.service().connect()?;
-                Ok(process::events(&client, &project, since, &kinds, wait)?)
+                Ok(client.for_project(&project).events(since, &kinds, wait)?)
             })
             .await?;
         structured(&EventsView::from(&page), false)

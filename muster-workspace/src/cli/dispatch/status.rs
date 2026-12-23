@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use console::Term;
 use directories::BaseDirs;
-use muster_client::{NoticeView, ProjectTarget, ProjectView, ServiceClient, process};
+use muster_client::{NoticeLog, NoticeView, ProjectTarget, ProjectView, ServiceClient};
 use muster_domain::{config::Stack, project::Project, value::ProjectRoot};
 use muster_protocol::service::ProjectStatus;
 
@@ -122,7 +122,7 @@ impl Dispatcher<'_> {
             Some(self.invocation.project(store.as_ref())?)
         };
         let client = self.invocation.connect()?;
-        let statuses = process::ps(&client, project.as_ref().map(Project::root))?;
+        let statuses = client.ps(project.as_ref().map(Project::root))?;
         let (stacks, unread) = self.stored_stacks(&statuses);
         let reasons = if json || shape.wide() {
             Vec::new()
@@ -194,7 +194,7 @@ impl Dispatcher<'_> {
     pub(super) fn notices(&self, json: bool) {
         let project = self.project_or_fail(json);
         let result = self.invocation.store().and_then(|store| {
-            Ok(process::stored_notices(
+            Ok(NoticeLog::stored(
                 self.invocation.service(),
                 store.as_ref(),
                 &project,

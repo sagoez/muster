@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use muster_client::{ClientError, ServiceClient, process::locate};
+use muster_client::{ClientError, ServiceClient};
 use muster_domain::{
     constants::APP_NAME,
     project::Project,
@@ -88,7 +88,7 @@ pub fn attach_named(
     detach: DetachKey,
     announce: Announce,
 ) -> Result<AttachEnd, CliError> {
-    let target = locate(&client, project, &name)?;
+    let target = client.for_project(project).locate(&name)?;
     AttachSession::new(name, terminal, Box::new(HostSignals::default()), announce)
         .run(target, read_only, detach)
 }

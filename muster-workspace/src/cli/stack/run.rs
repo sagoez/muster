@@ -5,7 +5,6 @@ use getset::Getters;
 use muster_application::StackEditor;
 use muster_client::{
     ActionReport, ProjectIdentityView, ProjectTarget, ServiceClient, SettleWatch, WorkingDirPlace,
-    process::{ready_to_send, start_added},
 };
 use muster_domain::{
     config::ProcessDraft,
@@ -97,7 +96,7 @@ impl RunPlan {
         client: &ServiceClient,
         watch: &mut dyn SettleWatch,
     ) -> Result<(Project, ActionReport), CliError> {
-        ready_to_send(watch)?;
+        watch.ready_to_send()?;
         let name = self.draft.name().clone();
         let (registration, _) = editor
             .add(self.target.root(), self.draft, &Author::human())
@@ -106,7 +105,10 @@ impl RunPlan {
         let registered = registration
             .newly_registered()
             .then(|| ProjectIdentityView::from(&project));
-        let report = start_added(client, &project, name, watch)?.with_registered(registered);
+        let report = client
+            .for_project(&project)
+            .start_added(name, watch)?
+            .with_registered(registered);
         Ok((project, report))
     }
 }

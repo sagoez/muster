@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use console::Term;
-use muster_client::{ServiceClient, process};
+use muster_client::ServiceClient;
 use muster_domain::{
     project::Project,
     value::{OutputCursor, ProcessName, printable},
@@ -44,7 +44,10 @@ pub fn failure_reasons<'a>(
 ) -> Vec<FailureReason> {
     let failed: Vec<&ProcessStatus> = failed.into_iter().collect();
     let notices = if failed.iter().any(|process| never_launched(process)) {
-        process::service_notices(client, project).unwrap_or_default()
+        client
+            .for_project(project)
+            .service_notices()
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -55,7 +58,7 @@ pub fn failure_reasons<'a>(
             let whole = if unlaunched {
                 launch_error(&notices, process.name())
             } else {
-                let log = process::log_path(client, project, process.name()).ok()?;
+                let log = client.for_project(project).log_path(process.name()).ok()?;
                 reason_in(&log, (*process.run_start())?)
             }?;
             Some(

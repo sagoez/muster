@@ -1,5 +1,6 @@
 use crate::port::{
     CoordinationStore, Ledger, Mailbox, ProjectStore, SettingsStore, StackEditLog, StackStore,
+    TrackerStore,
 };
 
 /// Driven port: all of muster's local state as one handle, so a driver is
@@ -11,6 +12,7 @@ pub trait LocalState:
     + CoordinationStore
     + Mailbox
     + Ledger
+    + TrackerStore
     + StackEditLog
     + Send
     + Sync
@@ -24,6 +26,7 @@ impl<T> LocalState for T where
         + CoordinationStore
         + Mailbox
         + Ledger
+        + TrackerStore
         + StackEditLog
         + Send
         + Sync

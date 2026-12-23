@@ -32,7 +32,7 @@ impl McpDeps {
     /// # Errors
     /// Returns the caller's mistake for an unknown todo, or the store's
     /// failure.
-    fn require_todo(&self, root: &ProjectRoot, id: &TodoId) -> Result<(), ToolError> {
+    pub(crate) fn require_todo(&self, root: &ProjectRoot, id: &TodoId) -> Result<(), ToolError> {
         let store = self.coordination().as_ref();
         if store.todos(root)?.iter().any(|todo| todo.id() == id) {
             Ok(())

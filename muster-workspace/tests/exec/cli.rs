@@ -365,6 +365,7 @@ fn in_process_service(
             .listening(None)
             .shells(Arc::new(ShellFiles::under(&state_dir)))
             .wakes(None)
+            .trackers(None)
             .exit_signals(None)
             .build();
         ServiceRuntime::run(singleton, deps)

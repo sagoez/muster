@@ -13,6 +13,7 @@ use muster_os::clock::epoch_now;
 use rusqlite::{Row, named_params};
 
 use crate::{
+    coordination::tracker_rows::TrackerRows,
     sql::{BindInteger, Field, FromRow, ReadRows},
     sqlite_store::SqliteStore,
     state::project_rows::{FOLDER_NOT_ABSOLUTE, ProjectRows},
@@ -75,7 +76,7 @@ const ENTRY_ID: &str = "ledger entry id";
 /// What a stored todo id is called in a refusal.
 const TODO_ID: &str = "ledger todo id";
 /// What a stored entry kind is called in a refusal.
-const ENTRY_KIND: &str = "ledger entry kind";
+pub(super) const ENTRY_KIND: &str = "ledger entry kind";
 /// What a stored entry detail is called in a refusal.
 const ENTRY_DETAIL: &str = "ledger entry detail";
 /// What a stored write time is called in a refusal.
@@ -174,6 +175,11 @@ impl Ledger for SqliteStore {
                     |row| row.get(0),
                 )
                 .map_err(StoreError::sqlite)?;
+            if let Some(todo) = entry.todo()
+                && entry.kind().is_sent()
+            {
+                TrackerRows::new(conn, project).queue_entry(id, todo)?;
+            }
             EntryPosition::try_new(id).map_err(|error| Field(ENTRY_ID).refused(&error))
         })
     }

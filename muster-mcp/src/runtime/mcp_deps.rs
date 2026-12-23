@@ -7,6 +7,7 @@ use muster_domain::{
     port::{
         CoordinationStore, Ledger, MailFlags, MailImages, MailWaker, Mailbox, ProjectStore,
         SettingsStore, StackEditLog, StackStore, StateChangeNotifier, TerminalWorkspace,
+        TrackerStore,
     },
     project::Project,
 };
@@ -43,6 +44,9 @@ pub struct McpDeps {
     mail_images: Arc<dyn MailImages>,
     /// What agents recorded about their work.
     ledger: Arc<dyn Ledger + Send + Sync>,
+    /// Where each project's ledger is sent, and the issues its todos are
+    /// linked to.
+    trackers: Arc<dyn TrackerStore + Send + Sync>,
     /// What wakes an agent mail was sent to.
     mail_waker: Arc<dyn MailWaker + Send + Sync>,
     /// Each project's stack definition.

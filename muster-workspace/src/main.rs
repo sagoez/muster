@@ -12,6 +12,7 @@ use muster::{
     manifest_files::ManifestFiles,
     metrics::SysinfoMetrics,
     notifier::DesktopNotifier,
+    pause_notice::DesktopPauseNotice,
     port_occupants::OsPortOccupants,
     shell::ShellFiles,
     worktrees::GitWorktrees,
@@ -43,10 +44,11 @@ use muster_protocol::{
     service::{ServiceVersion, endpoint},
 };
 use muster_service::{
-    HolderRunner, ProjectPorts, ServiceDeps, ServiceError, ServiceRuntime, Singleton, WakeDeps,
-    redirect_stderr,
+    HolderRunner, ProjectPorts, ServiceDeps, ServiceError, ServiceRuntime, Singleton, TrackerDeps,
+    WakeDeps, redirect_stderr,
 };
 use muster_store::{DATABASE_FILE, ExistingDatabase, SqliteStore};
+use muster_tracker::{Linear, ShellToken};
 use muster_web::{ViewDeps, ViewServer, WebError};
 use signal_hook::{
     consts::{SIGHUP, SIGTERM},
@@ -77,6 +79,17 @@ fn main() {
 struct LocalPorts;
 
 impl LocalPorts {
+    /// What the service sends ledgers to their trackers through, over
+    /// `store`, a database connection of its own.
+    fn trackers(store: SqliteStore) -> TrackerDeps {
+        TrackerDeps::builder()
+            .queue(Arc::new(store.clone()))
+            .tracker(Arc::new(Linear::default()))
+            .tokens(Arc::new(ShellToken))
+            .pauses(Arc::new(DesktopPauseNotice::new(Arc::new(store))))
+            .build()
+    }
+
     /// The agent this MCP server serves, found as its hooks find theirs,
     /// marked beside the service socket; none when the agent cannot be
     /// identified.
@@ -207,6 +220,7 @@ impl CliPorts for LocalPorts {
             .coordination(Arc::new(store.clone()))
             .mailbox(Arc::new(store.clone()))
             .ledger(Arc::new(store.clone()))
+            .trackers(Arc::new(store.clone()))
             .mail_flags(self.mail_flags())
             .mail_images(Arc::new(MailImageFiles::under(&state_dir()?)))
             .mail_waker(Arc::new(Self::waker(
@@ -297,6 +311,7 @@ impl CliPorts for LocalPorts {
         let store = SqliteStore::open_default()?;
         let recorder_store = SqliteStore::open_default()?;
         let wake_store = SqliteStore::open_default()?;
+        let tracker_store = SqliteStore::open_default()?;
         let binary = env::current_exe()?;
         let launcher = ExecHolderLauncher::builder()
             .binary(binary.clone())
@@ -330,9 +345,13 @@ impl CliPorts for LocalPorts {
                     .mailbox(Arc::new(wake_store))
                     .build(),
             ))
+            .trackers(Some(Self::trackers(tracker_store)))
             .exit_signals(Some(Signals::new(SERVICE_EXIT_SIGNALS)?))
             .build();
-        Ok(ServiceRuntime::run(singleton, deps)?)
+        let ran = ServiceRuntime::run(singleton, deps);
+        // A token command or herdr call still running would outlive its bound.
+        child_group::end_all();
+        Ok(ran?)
     }
 
     fn run_holder(&self, spec: &Path) -> Result<(), MusterError> {

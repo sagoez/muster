@@ -168,6 +168,9 @@ pub enum ArgField {
     /// What a ledger entry says.
     #[strum(serialize = "detail")]
     Detail,
+    /// The issue a todo is linked to.
+    #[strum(serialize = "issue")]
+    Issue,
     /// Why a claimed todo is taken, recorded as its ledger intent.
     #[strum(serialize = "intent")]
     Intent,

@@ -1,8 +1,9 @@
 use getset::{CopyGetters, Getters};
+use muster_client::TrackerView;
 use serde::Serialize;
 use typed_builder::TypedBuilder;
 
-use super::ledger_entry_view::LedgerEntryView;
+use super::{ledger_entry_view::LedgerEntryView, link_view::LinkView};
 use crate::floor::reading::LedgerReading;
 
 /// The most ledger entries the view shows of one project: the newest.
@@ -17,6 +18,12 @@ pub(crate) struct LedgerView {
     /// Whether more entries are kept than `entries` holds.
     #[getset(get_copy = "pub")]
     more: bool,
+    /// The tracker it is sent to, none while it stays on this machine.
+    #[getset(get = "pub")]
+    tracker: Option<TrackerView>,
+    /// Every todo linked to one of that tracker's issues.
+    #[getset(get = "pub")]
+    links: Vec<LinkView>,
 }
 
 impl From<&LedgerReading> for LedgerView {
@@ -30,6 +37,14 @@ impl From<&LedgerReading> for LedgerView {
                     .collect(),
             )
             .more(reading.more())
+            .tracker(reading.tracker().clone())
+            .links(
+                reading
+                    .links()
+                    .iter()
+                    .map(|linked| LinkView::of(linked, reading.threads()))
+                    .collect(),
+            )
             .build()
     }
 }

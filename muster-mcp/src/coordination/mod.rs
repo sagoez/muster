@@ -6,3 +6,4 @@ mod locks;
 mod todos;
 
 pub(crate) use coordination_tools::unknown_todo;
+pub(crate) use todos::todo_id_arg::TodoIdArg;

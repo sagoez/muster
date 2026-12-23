@@ -340,6 +340,46 @@ test("the ledger reads by thread, follows new entries and filters", async ({ pag
   await expect(panel.locator(".list")).toContainText("Nothing matches.");
 });
 
+test("the ledger shows the tracker it is sent to and each linked issue", async ({ page }) => {
+  const thread = { id: "t1", title: "Port the store", status: "in-progress" };
+  const quiet = { id: "t2", title: "Write the docs", status: "pending" };
+  const entries = [recorded(1, "keep SQLite", { thread, entry: "decision" })];
+  const tracker = { kind: "linear", team: "ENG" };
+  const sent = { todo: "t1", thread, issue: "ENG-1", url: "https://linear.app/x/issue/ENG-1", sent: 1, waiting: 2, refused: 1, failure: MARKUP_LINE };
+  const odd = { todo: "t2", thread: quiet, issue: "ENG-2", url: "javascript:alert(1)", sent: 0, waiting: 0, refused: 0 };
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { ledgers: { demo: { entries, more: false, tracker, links: [sent, odd] } } })];
+  await page.goto(fake.url);
+  await page.locator("button#ledger-chip").click();
+  const panel = page.locator("section#ledger");
+  await expect(panel.locator(".row b")).toHaveText(["All work", "Linear ENG", "Port the store"]);
+
+  await panel.locator(".row").nth(1).click();
+  await expect(panel.locator(".links > li > b")).toHaveText(["Port the store", "Write the docs"]);
+  await expect(panel.locator("a.issue")).toHaveCount(1);
+  await expect(panel.locator(".failure")).toHaveText(MARKUP_LINE);
+  await expect(panel.locator("img")).toHaveCount(0);
+
+  await panel.locator(".row").nth(2).click();
+  await expect(panel.locator("a.issue")).toHaveAttribute("href", sent.url);
+  await expect(panel.locator("a.issue")).toHaveAttribute("rel", "noopener noreferrer");
+  await expect(panel.locator(".delivery")).toContainText("1 sent, 2 waiting, 1 refused");
+
+  const paused = { ...tracker, paused: "the tracker rejected the token" };
+  fake.send({ kind: "ledger", seq: 2, project: "demo", ledger: { entries, more: false, tracker: paused, links: [sent] } });
+  await expect(panel.locator(".delivery .tag")).toHaveText("Paused");
+  await panel.locator(".row").nth(1).click();
+  await expect(panel.locator("article")).toContainText("muster tracker resume");
+});
+
+test("a connected floor shows its tracker before anything is recorded", async ({ page }) => {
+  const tracker = { kind: "linear", team: "ENG" };
+  fake.script = [snapshot(1, [floor("demo", [face("web")])], { ledgers: { demo: { entries: [], more: false, tracker, links: [] } } })];
+  await page.goto(fake.url);
+  await page.locator("button#ledger-chip").click();
+  await expect(page.locator("section#ledger .row b")).toHaveText(["Linear ENG"]);
+  await expect(page.locator("section#ledger article")).toContainText("No todo is linked");
+});
+
 test("a note is drawn from its Markdown and never as markup", async ({ page }) => {
   const body = ["# Plan", "Do **this** with `just ci`:", "", "- one", "  - deeper", "", "```", "# kept", "```", "", MARKUP_LINE].join("\n");
   const note = { key: "plan", body, author: "claude", label: "claude", at: 1 };

@@ -29,6 +29,7 @@ use crate::{
         project::projects_command::ProjectsCommand,
         service::service_command::ServiceCommand,
         stack::{add_args::AddArgs, run_args::RunArgs, set_args::SetArgs},
+        tracker::tracker_command::TrackerCommand,
         transfer::coordination_command::CoordinationCommand,
     },
     shell::{HookShell, SHELL_REPORT_SUBCOMMAND},
@@ -361,6 +362,18 @@ pub enum Command {
         /// List from after this cursor, the one an earlier page printed.
         #[arg(long)]
         cursor: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Show or change where the ledger is sent.
+    ///
+    /// Shows the issue tracker this project's ledger is sent to, and each
+    /// todo linked to an issue with how many of its entries were sent. The
+    /// service sends them in the background while it runs.
+    Tracker {
+        #[command(subcommand)]
+        command: Option<TrackerCommand>,
         /// Print the result as JSON.
         #[arg(long, global = true)]
         json: bool,

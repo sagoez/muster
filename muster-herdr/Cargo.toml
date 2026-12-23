@@ -13,10 +13,8 @@ include = ["/src/**", "/LICENSE"]
 muster-domain = { workspace = true }
 muster-os = { workspace = true }
 
-crossbeam-channel = { workspace = true }
 getset = { workspace = true }
 humantime = { workspace = true }
-rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 strum = { workspace = true }

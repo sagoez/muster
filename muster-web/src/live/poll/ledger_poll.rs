@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use muster_client::TrackerView;
 use muster_domain::{
     coordination::{LedgerEntry, Todo, TodoId},
     port::LocalState,
@@ -13,8 +14,9 @@ use crate::{
 };
 
 /// The newest [`VIEW_LEDGER_MAX`] entries of `project`'s ledger, whether more
-/// are kept, and the todos that name their threads. An entry that does not
-/// read is left out. None while the ledger or a todo cannot be looked up, so
+/// are kept, the tracker it is sent to with the todos linked there, and the
+/// todos that name each thread. An entry that does not
+/// read is left out. None while the ledger, the tracker or a todo cannot be looked up, so
 /// the last good reading stands.
 pub fn read_ledger(store: &dyn LocalState, project: &Project) -> Option<HubEvent> {
     let rows = store
@@ -26,28 +28,33 @@ pub fn read_ledger(store: &dyn LocalState, project: &Project) -> Option<HubEvent
         .take(VIEW_LEDGER_MAX)
         .filter_map(Result::ok)
         .collect();
-    let threads = read_threads(store, project.root(), &entries)?;
+    let tracker = store.tracker(project.root()).ok()?;
+    let links = store.linked_threads(project.root()).ok()?;
+    let named = entries
+        .iter()
+        .filter_map(|entry| entry.todo().as_ref())
+        .chain(links.iter().map(|linked| linked.link().todo()))
+        .collect();
+    let threads = read_threads(store, project.root(), named)?;
     Some(HubEvent::Ledger(
         LedgerReading::builder()
             .root(project.root().clone())
             .entries(entries)
             .threads(threads)
             .more(more)
+            .tracker(tracker.as_ref().map(TrackerView::from))
+            .links(links)
             .build(),
     ))
 }
 
-/// The todo of each thread of `entries`, none for one deleted; a todo that
-/// does not read is left out. None when one cannot be looked up.
+/// The todo each of `ids` names, none for one deleted; a todo that does not
+/// read is left out. None when one cannot be looked up.
 fn read_threads(
     store: &dyn LocalState,
     root: &ProjectRoot,
-    entries: &[LedgerEntry],
+    ids: HashSet<&TodoId>,
 ) -> Option<HashMap<TodoId, Option<Todo>>> {
-    let ids: HashSet<&TodoId> = entries
-        .iter()
-        .filter_map(|entry| entry.todo().as_ref())
-        .collect();
     ids.into_iter()
         .filter_map(|id| match store.todo(root, id) {
             Ok(Some(Ok(todo))) => Some(Some((id.clone(), Some(todo)))),
@@ -64,9 +71,10 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Author, LedgerDetail, LedgerKind, NewLedgerEntry, NewTodoTitle, TodoDeps,
+            AgentId, Author, IssueKey, LedgerDetail, LedgerKind, NewLedgerEntry, NewTodoTitle,
+            TodoDeps, testing::linear_connection,
         },
-        port::{CoordinationStore, Ledger, ProjectStore, StackStore},
+        port::{CoordinationStore, Ledger, ProjectStore, StackStore, TrackerStore},
     };
     use muster_store::{
         SqliteStore,
@@ -84,29 +92,35 @@ mod tests {
         store.projects().unwrap().remove(0)
     }
 
-    /// Adds a todo called `title` with one entry on its thread.
-    fn thread(store: &SqliteStore, root: &ProjectRoot, title: &str) -> TodoId {
-        let author = Author::agent("builder");
-        let todo = store
+    /// Adds a todo called `title`.
+    fn todo(store: &SqliteStore, root: &ProjectRoot, title: &str) -> TodoId {
+        store
             .add_todo(
                 root,
-                &author,
+                &Author::agent("builder"),
                 &NewTodoTitle::try_new(title).unwrap(),
                 &TodoDeps::try_new(Vec::new()).unwrap(),
             )
-            .unwrap();
+            .unwrap()
+            .id()
+            .clone()
+    }
+
+    /// Adds a todo called `title` with one entry on its thread.
+    fn thread(store: &SqliteStore, root: &ProjectRoot, title: &str) -> TodoId {
+        let todo = todo(store, root, title);
         store
             .record(
                 &NewLedgerEntry::builder()
                     .agent(AgentId::parse("builder").unwrap())
                     .project(root.clone())
-                    .todo(Some(todo.id().clone()))
+                    .todo(Some(todo.clone()))
                     .kind(LedgerKind::Status)
                     .detail(LedgerDetail::try_new("under way").unwrap())
                     .build(),
             )
             .unwrap();
-        todo.id().clone()
+        todo
     }
 
     /// A todo that does not read leaves its own thread without one and names
@@ -131,5 +145,33 @@ mod tests {
         assert!(reading.threads()[&good].is_some());
         assert!(reading.threads()[&gone].is_none());
         assert!(!reading.threads().contains_key(&bad));
+    }
+
+    /// A linked todo is read and named though nothing was recorded on it,
+    /// beside the tracker it is linked into.
+    #[test]
+    fn a_linked_todo_is_read_without_an_entry() {
+        let (store, scratch) = fresh_store();
+        let project = project(&store, scratch.path());
+        let linked = todo(&store, project.root(), "port the store");
+        store
+            .connect_tracker(project.root(), &linear_connection("ENG", "true"))
+            .unwrap();
+        store
+            .link_issue(
+                project.root(),
+                &linked,
+                &IssueKey::try_new("ENG-1").unwrap(),
+            )
+            .unwrap();
+
+        let Some(HubEvent::Ledger(reading)) = read_ledger(&store, &project) else {
+            panic!("the ledger did not read");
+        };
+
+        assert!(reading.entries().is_empty());
+        assert_eq!(reading.links().len(), 1);
+        assert!(reading.tracker().is_some());
+        assert!(reading.threads()[&linked].is_some());
     }
 }

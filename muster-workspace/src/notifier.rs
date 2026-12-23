@@ -1,7 +1,11 @@
 use std::thread;
 
 use crossbeam_channel::{Sender, bounded};
-use muster_domain::{constants::APP_NAME, notification::Notification, port::Notifier};
+use muster_domain::{
+    constants::APP_NAME,
+    notification::Notification,
+    port::{Notifier, SettingsReader},
+};
 use notify_rust::Notification as OsNotification;
 
 /// Bounded backlog of pending desktop notifications. If the daemon stalls this
@@ -47,6 +51,14 @@ impl DesktopNotifier {
             .clone()
             .unwrap_or_else(|| notification.source().as_ref().to_string());
         Self::notification(&summary, notification.body().as_deref().unwrap_or_default())
+    }
+
+    /// Whether the `desktop-notifications` setting in `settings` is on; off
+    /// when it cannot be read.
+    pub(crate) fn is_on(settings: &dyn SettingsReader) -> bool {
+        settings
+            .load()
+            .is_ok_and(|settings| *settings.desktop_notifications())
     }
 
     /// One OS notification from muster: `summary` over the plain-text `body`.

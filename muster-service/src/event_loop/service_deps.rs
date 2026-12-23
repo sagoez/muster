@@ -10,7 +10,7 @@ use typed_builder::TypedBuilder;
 
 use crate::{
     event_loop::project_ports::ProjectPorts, holder_client::pool::holder_pool::HolderPool,
-    wake::WakeDeps,
+    tracking::TrackerDeps, wake::WakeDeps,
 };
 
 /// What the service runs on. No `Getters`: the service takes it apart once.
@@ -61,6 +61,9 @@ pub struct ServiceDeps {
     /// What retries the wake of an agent that was mid-turn when mail arrived;
     /// absent for a service that wakes no one, such as a test's.
     pub(super) wakes: Option<WakeDeps>,
+    /// What sends each connected project's ledger to its issue tracker;
+    /// absent for a service that sends none, such as a test's.
+    pub(super) trackers: Option<TrackerDeps>,
     /// The signals that stop the service as a client's stop does; absent
     /// for a service run inside another program, such as a test.
     pub(super) exit_signals: Option<Signals>,

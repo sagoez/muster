@@ -23,7 +23,7 @@ use muster_domain::{
         StackRevision,
     },
 };
-use muster_os::locked::Locked;
+use muster_os::{child_group, locked::Locked};
 use muster_protocol::{
     holder::{HolderError, HolderRecord},
     service::{
@@ -75,6 +75,7 @@ use crate::{
     supervisor::{
         HolderScreen, ScreenReply, SpawnGeneration, StaleRelease, Supervisor, SupervisorDeps,
     },
+    tracking::{LedgerSender, SendSchedule},
     wake::{RetrySchedule, WakeRetrier},
 };
 
@@ -218,6 +219,8 @@ pub struct ServiceRuntime {
     /// Retries the wake of agents that were mid-turn when mail arrived;
     /// absent where nothing wakes agents.
     wake_retrier: Option<WakeRetrier>,
+    /// Sends ledgers to their trackers for as long as the service runs.
+    ledger_sender: Option<LedgerSender>,
     /// When the known shells are next checked.
     sweep_deadline: Instant,
     /// Notes for each shell found after its report was answered.
@@ -265,6 +268,8 @@ impl ServiceRuntime {
         runtime.restore_shells(Instant::now());
         runtime.restore_idle_stops(Instant::now(), SystemTime::now());
         let exit = runtime.serve(&events);
+        // Told first, so what the exit cuts short pauses no project.
+        drop(runtime.ledger_sender.take());
         runtime.shutdown();
         acceptor.close();
         endpoint::withdraw_socket(&state_dir, &socket);
@@ -312,6 +317,7 @@ impl ServiceRuntime {
             listening,
             shells,
             wakes,
+            trackers,
             exit_signals: _,
         } = deps;
         let notices = Notices::shared(Some(endpoint::log_path(state_dir)));
@@ -342,6 +348,9 @@ impl ServiceRuntime {
             ports_deadline: Instant::now(),
             usage_sampler: metrics.map(UsageSampler::new),
             shell_sweeper: ShellSweeper::spawn(Arc::clone(&shells), events.clone()),
+            ledger_sender: trackers.map(|trackers| {
+                LedgerSender::spawn(trackers, Arc::clone(&notices), SendSchedule::service())
+            }),
             wake_retrier: wakes.map(|wakes| WakeRetrier::spawn(wakes, RetrySchedule::service())),
             shells,
             occupancy: Occupancy::new(),
@@ -1799,8 +1808,10 @@ fn relay_exit_signals(
 }
 
 /// Ends the service at once on `signal`, as its default action does, for a
-/// second terminate or hangup while a graceful exit runs.
+/// second terminate or hangup while a graceful exit runs. A helper call in
+/// flight, such as a token command, ends with it.
 fn exit_at_once(signal: i32) {
+    child_group::kill_all();
     let _ = emulate_default_handler(signal);
 }
 

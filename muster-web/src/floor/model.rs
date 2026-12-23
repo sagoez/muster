@@ -748,11 +748,12 @@ fn speaking(project: &ProjectName, name: &ProcessName, on: bool) -> FloorMessage
 mod tests {
     use std::{collections::HashMap, slice, time::UNIX_EPOCH};
 
+    use muster_client::TrackerView;
     use muster_domain::{
         coordination::{
-            AgentId, Audience, Author, BROADCAST_MAX, EntryPosition, LedgerDetail, LedgerEntry,
-            LedgerKind, MessageBody, MessageKind, ScratchpadKey, Todo, TodoId, TodoStatus,
-            TodoTitle,
+            AgentId, Audience, Author, BROADCAST_MAX, EntryPosition, IssueKey, IssueLink,
+            LedgerDetail, LedgerEntry, LedgerKind, LinkedThread, MessageBody, MessageKind,
+            ScratchpadKey, Todo, TodoId, TodoStatus, TodoTitle, TrackerKind,
         },
         process::{ProcessIcon, ProcessState, Readiness},
         project::Project,
@@ -2182,6 +2183,28 @@ mod tests {
                 (gone, None),
             ]))
             .more(false)
+            .tracker(Some(
+                TrackerView::builder()
+                    .kind(TrackerKind::Linear.to_string())
+                    .team("ENG".to_string())
+                    .paused(None)
+                    .build(),
+            ))
+            .links(vec![
+                LinkedThread::builder()
+                    .link(
+                        IssueLink::builder()
+                            .todo(todo.id().clone())
+                            .issue(IssueKey::try_new("ENG-1").unwrap())
+                            .found(None)
+                            .build(),
+                    )
+                    .waiting(1)
+                    .sent(2)
+                    .refused(0)
+                    .failure(None)
+                    .build(),
+            ])
             .build();
 
         let sent = floor.read_ledger(&reading);
@@ -2199,6 +2222,11 @@ mod tests {
         assert_eq!(entries[2]["thread"]["title"], "port the store");
         assert_eq!(entries[2]["thread"]["status"], "in-progress");
         assert_eq!(message["ledger"]["more"], false);
+        assert_eq!(message["ledger"]["tracker"]["team"], "ENG");
+        let link = &message["ledger"]["links"][0];
+        assert_eq!(link["issue"], "ENG-1");
+        assert_eq!(link["thread"]["title"], "port the store");
+        assert_eq!((&link["sent"], &link["waiting"]), (&json!(2), &json!(1)));
         assert!(same.is_empty(), "{same:?}");
         assert_eq!(snapshot["ledgers"][SHOP], message["ledger"]);
         assert_eq!(snapshot["ledgers"][BLOG]["entries"], json!([]));

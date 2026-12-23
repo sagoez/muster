@@ -1,11 +1,11 @@
-use muster_client::{PageSize, TodoPage, TodoView};
+use muster_client::{LinkedIssueView, PageSize, TodoPage, TodoView};
 use muster_domain::{
     coordination::{
-        Author, ClaimState, NewTodoTitle, NewTodoTitleError, TODO_DEPS_MAX, TODO_ID_MAX_CHARS,
-        TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeps, TodoId, TodoIdError, TodoStatus,
-        TodoUpdate,
+        Author, ClaimState, IssueKey, NewTodoTitle, NewTodoTitleError, TODO_DEPS_MAX,
+        TODO_ID_MAX_CHARS, TODO_TITLE_MAX_CHARS, Todo, TodoChange, TodoDeps, TodoId, TodoIdError,
+        TodoStatus, TodoUpdate,
     },
-    port::CoordinationStore,
+    port::{CoordinationStore, TrackerStore},
     value::{EpochSeconds, ProjectRoot},
 };
 use muster_os::clock::epoch_now;
@@ -16,6 +16,7 @@ use crate::cli::{
     coordination::{page_cursor::PageCursor, todo_command::TodoCommand},
     failure::error::CliError,
     rows::{answer::Answer, attribution::Attribution, row::Row, row_kind::RowKind},
+    tracker::{tracker_run::TrackerRun, tracker_words::TrackerWords},
 };
 
 /// What a refusal calls a todo's title.
@@ -34,6 +35,8 @@ const MORE_NOTE: &str = "more follow; read on with `muster todo --cursor ";
 const ID: &str = "id";
 /// The JSON key of whether a delete found something.
 const DELETED: &str = "deleted";
+/// The JSON key of whether an unlink found a link.
+const UNLINKED: &str = "unlinked";
 
 /// The todos of a project, as `muster todo` reads and changes them.
 #[derive(Clone, Copy, TypedBuilder)]
@@ -44,6 +47,8 @@ pub struct Todos<'a> {
     project: &'a ProjectRoot,
     /// Who a change is credited to.
     author: &'a Author,
+    /// Where each todo's link to an issue is kept.
+    trackers: &'a dyn TrackerStore,
 }
 
 impl Todos<'_> {
@@ -65,6 +70,8 @@ impl Todos<'_> {
             None => self.list(limit, cursor, epoch_now()),
             Some(TodoCommand::Add { title, deps }) => self.add(&title, &deps),
             Some(TodoCommand::Status { id, status, force }) => self.set_status(&id, status, force),
+            Some(TodoCommand::Link { id, issue }) => self.link(&id, &issue),
+            Some(TodoCommand::Unlink { id }) => self.unlink(&id),
             Some(TodoCommand::Rm { id }) => self.remove(&id),
         }
     }
@@ -218,6 +225,46 @@ impl Todos<'_> {
         }
     }
 
+    /// Links the todo identified by `id` to `issue`, showing the link.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidTodoId`] for a blank id,
+    /// [`CliError::InvalidArgument`] for an issue key out of form, or a
+    /// store failure, which a project with no tracker, an unknown todo and
+    /// an issue of another team are.
+    fn link(&self, id: &str, issue: &str) -> Result<Answer, CliError> {
+        let parsed = Self::id(id)?;
+        let issue = IssueKey::try_new(issue).map_err(|_| {
+            CliError::InvalidArgument(format!("{} {issue}", TrackerWords::NotAnIssue))
+        })?;
+        self.trackers.link_issue(self.project, &parsed, &issue)?;
+        let threads = self.trackers.linked_threads(self.project)?;
+        let link = threads
+            .iter()
+            .find(|thread| *thread.link().todo() == parsed)
+            .map(LinkedIssueView::from);
+        Answer::of(link.iter().map(TrackerRun::link_row).collect(), &link)
+    }
+
+    /// Unlinks the todo identified by `id`. Unlinking one that is not linked
+    /// is not an error.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidTodoId`] for a blank id, or a store failure.
+    fn unlink(&self, id: &str) -> Result<Answer, CliError> {
+        let parsed = Self::id(id)?;
+        let unlinked = self.trackers.unlink_issue(self.project, &parsed)?;
+        let row = if unlinked {
+            Row::unlabeled(RowKind::Ok, format!("unlinked '{parsed}'"))
+        } else {
+            Row::unlabeled(RowKind::Hint, format!("'{parsed}' is linked to no issue"))
+        };
+        Answer::of(
+            vec![row],
+            &json!({ ID: parsed.as_ref(), UNLINKED: unlinked }),
+        )
+    }
+
     /// Deletes the todo identified by `id`. Deleting an absent todo is not an error.
     ///
     /// # Errors
@@ -254,12 +301,13 @@ mod tests {
     use super::*;
 
     /// The todos of a project, `project`, changed by the human.
-    fn todos<'a>(store: &'a dyn CoordinationStore, project: &'a ProjectRoot) -> Todos<'a> {
+    fn todos<'a>(store: &'a SqliteStore, project: &'a ProjectRoot) -> Todos<'a> {
         static HUMAN: LazyLock<Author> = LazyLock::new(Author::human);
         Todos::builder()
             .store(store)
             .project(project)
             .author(&HUMAN)
+            .trackers(store)
             .build()
     }
 

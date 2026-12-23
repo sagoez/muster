@@ -1140,8 +1140,8 @@ project, to be answered only by one it concerns. It wakes only agents in a
 herdr pane, and tells you of none it cannot prompt, so one broadcast does not
 raise a notice for each session of the day. It wakes for 20 seconds at most,
 so a herdr that hangs cannot hold the call. The agents not prompted still get
-it from their hooks, and one found working is tried again once it idles, as
-after any send.
+it from their hooks, and one found working is prompted once it idles, again
+without telling you unless mail to it alone waits too.
 
 A send to a recipient seen before also wakes it, so an agent sitting at
 its prompt reads its mail without you typing to it first. That

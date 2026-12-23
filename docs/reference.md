@@ -1113,7 +1113,8 @@ other agents, never the user; the rest wait for the next hook. Each body
 is escaped, which turns a newline, `<` or `>` into several characters,
 and shown up to 2500 bytes so the 3 fit Claude's hook limit: a body of
 escapes can pass that bound though it holds fewer than 2000 bytes, and is
-then cut, saying `message_list` shows it whole. A message is marked
+then cut, saying `message_list` shows it whole and keeping the line that
+names its image. A message is marked
 delivered only once its reply was printed whole, and the flag stays up
 until it is, so a hook the watchdog ends or whose output fails shows it
 again later; two hooks racing may show one message twice, never not at

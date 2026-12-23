@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use muster_domain::coordination::{Audience, Delivery, MailTrust, Message};
+use muster_domain::coordination::{Audience, Delivery, MailTrust, Message, MessageBody};
 use muster_protocol::wire::WireForm;
 use strum::Display;
 
@@ -12,6 +12,11 @@ use crate::cli::mcp::{
 /// The most bytes a message's body takes as shown: past the most a body
 /// holds, so only one escaped into more than it is gets cut.
 pub const BODY_SHOWN_MAX_BYTES: usize = 2_500;
+/// The most bytes the line naming a cut body's image takes as shown, half
+/// the body's, so words are always shown before it.
+const IMAGE_LINE_SHOWN_MAX_BYTES: usize = BODY_SHOWN_MAX_BYTES / 2;
+/// Parts a cut body's words from the line naming its image.
+const LINE_BREAK: char = '\n';
 /// The most characters a hook's added context or stop reason holds before
 /// Claude Code cuts it.
 pub const HOOK_TEXT_MAX_CHARS: usize = 10_000;
@@ -137,16 +142,27 @@ impl MailLetter {
         if cut == 0 {
             return format!("{line}:\n{body}\n");
         }
-        let Some(image) = message.body().image_line() else {
-            return format!("{line}:\n{body}{ending}\n");
-        };
-        // Cut before the image's line, which the recipient cannot guess.
-        let (image_shown, _) = Rendering::Body.fitted(image, BODY_SHOWN_MAX_BYTES, 0);
-        let words = message.body().strip_suffix(image).unwrap_or_default();
-        let room = BODY_SHOWN_MAX_BYTES.saturating_sub(image_shown.len() + 1);
-        let (words, cut) = Rendering::Body.fitted(words.trim_end(), room, ending.len());
-        let ending = if cut == 0 { String::new() } else { ending };
-        format!("{line}:\n{words}{ending}\n{image_shown}\n")
+        Self::cut_before_image(message.body(), &ending).map_or_else(
+            || format!("{line}:\n{body}{ending}\n"),
+            |shown| format!("{line}:\n{shown}\n"),
+        )
+    }
+
+    /// `body` cut before the line naming its image, which the recipient
+    /// cannot guess, with `ending` saying so, all within
+    /// [`BODY_SHOWN_MAX_BYTES`]; none when it names no image, or in a line
+    /// leaving no room for words before it, which a sender must have typed.
+    fn cut_before_image(body: &MessageBody, ending: &str) -> Option<String> {
+        let image = body.image_line()?;
+        let words = body.strip_suffix(image)?.trim_end();
+        let (image, left_off) = Rendering::Body.fitted(image, IMAGE_LINE_SHOWN_MAX_BYTES, 0);
+        if left_off > 0 {
+            return None;
+        }
+        let room = BODY_SHOWN_MAX_BYTES - image.len() - LINE_BREAK.len_utf8();
+        let (words, cut) = Rendering::Body.fitted(words, room, ending.len());
+        let ending = if cut == 0 { "" } else { ending };
+        Some(format!("{words}{ending}{LINE_BREAK}{image}"))
     }
 }
 
@@ -184,9 +200,7 @@ mod tests {
     use std::path::Path;
 
     use muster_domain::{
-        coordination::{
-            AgentId, Author, EntryPosition, MESSAGE_BODY_MAX_BYTES, MessageBody, MessageKind,
-        },
+        coordination::{AgentId, Author, EntryPosition, MESSAGE_BODY_MAX_BYTES, MessageKind},
         value::{EpochSeconds, ProjectRoot},
     };
     use strum::IntoEnumIterator;
@@ -247,6 +261,25 @@ mod tests {
             "{}",
             shown.len()
         );
+    }
+
+    /// A line too long to be a kept image's, which a sender typed, is cut
+    /// like any other text and says so, with or without words before it.
+    #[test]
+    fn a_long_line_typed_as_an_image_says_it_was_cut() {
+        let typed = format!("[image: {}]", "<".repeat(1_900));
+        let heading = MailLetter::message(&message(Author::human(), "x"), false).len();
+
+        for body in [typed.clone(), format!("look\n{typed}")] {
+            let shown = MailLetter::message(&message(Author::human(), &body), false);
+
+            assert!(shown.contains(&MailLetter::Cut.to_string()), "{shown}");
+            assert!(
+                shown.len() <= heading + BODY_SHOWN_MAX_BYTES,
+                "{}",
+                shown.len()
+            );
+        }
     }
 
     /// A body cannot close the block or open another, a CLI sender is

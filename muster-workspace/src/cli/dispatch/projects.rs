@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use muster_client::resolve_project;
+use muster_domain::port::LocalState;
 use muster_os::path::{expand_home, home_dir};
 
 use super::{dispatcher::Dispatcher, ending::YES_FLAG, machine_wide::MachineWide};
@@ -13,16 +14,18 @@ use crate::cli::{
         presenter::Presenter,
     },
     project::{
-        idle_stop_override::IdleStopOverride,
-        projects::{
-            REMOVE_ASKED, REMOVE_QUESTION, add_project, addition_rows, idle_stop_rows, list,
-            list_rows, removal_rows, remove, remove_unreadable, set_idle_stop, unreadable_named,
-        },
-        projects_command::ProjectsCommand,
+        idle_stop_override::IdleStopOverride, project_editor::ProjectEditor,
+        project_listing::ProjectListing, projects_command::ProjectsCommand,
     },
+    rows::report::Report,
     status::Title,
 };
 
+/// The question `projects rm` asks at a terminal.
+const REMOVE_QUESTION: &str =
+    "Remove this project, its processes and its shared notes, todos and values?";
+/// What the plain layout says it could not ask.
+const REMOVE_ASKED: &str = "whether to remove the project";
 /// How `projects rm` ends when the person declined.
 const NOTHING_REMOVED: &str = "nothing removed";
 /// The command words of `muster projects rm`, for its title.
@@ -45,14 +48,13 @@ impl Dispatcher<'_> {
         match command {
             None => {
                 MachineWide::Projects.refuse_project(self.invocation, json);
-                let listed = self
-                    .invocation
-                    .store()
-                    .and_then(|store| list(store.as_ref(), &self.invocation.cwd()?));
+                let listed = self.invocation.store().and_then(|store| {
+                    ProjectListing::every(store.as_ref(), &self.invocation.cwd()?)
+                });
                 match listed {
-                    Ok(listings) => {
-                        print_result(json, &listings, |listings| Self::show(&list_rows(listings)))
-                    },
+                    Ok(listings) => print_result(json, &listings, |listings| {
+                        Self::show(&ProjectListing::report(listings))
+                    }),
                     Err(error) => fail_command(json, &error),
                 }
             },
@@ -68,16 +70,12 @@ impl Dispatcher<'_> {
                         || cwd.clone(),
                         |named| cwd.join(expand_home(Path::new(&named))),
                     );
-                    add_project(
-                        store.as_ref(),
-                        &self.invocation.editor(store.as_ref()),
-                        &folder,
-                        home_dir().as_deref(),
-                    )
+                    self.project_editor(store.as_ref())
+                        .add(&folder, home_dir().as_deref())
                 });
                 match added {
                     Ok(addition) => print_result(json, &addition, |addition| {
-                        Self::show(&addition_rows(addition))
+                        Self::show(&Report::from(addition))
                     }),
                     Err(error) => fail_command(json, &error),
                 }
@@ -97,6 +95,15 @@ impl Dispatcher<'_> {
                 }
             },
         }
+    }
+
+    /// What changes the projects in `store`, telling a running service.
+    fn project_editor<'s>(&'s self, store: &'s dyn LocalState) -> ProjectEditor<'s> {
+        ProjectEditor::builder()
+            .store(store)
+            .editor(self.invocation.editor(store))
+            .notifier(self.invocation.notifier())
+            .build()
     }
 
     /// The project a `projects` action names: its operand, or else the global
@@ -123,16 +130,12 @@ impl Dispatcher<'_> {
                 },
                 None => self.invocation.editing_project(store.as_ref())?,
             };
-            set_idle_stop(
-                store.as_ref(),
-                &self.invocation.editor(store.as_ref()),
-                &project,
-                choice,
-            )
+            self.project_editor(store.as_ref())
+                .set_idle_stop(&project, choice)
         });
         match result {
             Ok(view) => print_result(json, &view, |view| {
-                written(presenter.show(&idle_stop_rows(view)));
+                written(presenter.show(&Report::from(view)));
             }),
             Err(error) => fail_command(json, &error),
         }
@@ -145,7 +148,7 @@ impl Dispatcher<'_> {
         let presenter = Presenter::detect(json);
         let prepared = self.invocation.store().and_then(|store| {
             let cwd = self.invocation.cwd()?;
-            let target = match unreadable_named(store.as_ref(), named, &cwd)? {
+            let target = match ProjectListing::unreadable_named(store.as_ref(), named, &cwd)? {
                 Some(root) => Err(root),
                 None => Ok(resolve_project(Some(named), None, &cwd, store.as_ref())?.registered()?),
             };
@@ -170,24 +173,20 @@ impl Dispatcher<'_> {
                 Err(error) => fail_framed(presenter, json, &error),
             }
         }
+        let projects = self.project_editor(store.as_ref());
         let mut spinners = presenter.spinners();
         let result = match &target {
-            Ok(project) => self.invocation.connect().and_then(|client| {
-                remove(
-                    &client,
-                    store.as_ref(),
-                    self.invocation.notifier(),
-                    project,
-                    &mut spinners,
-                )
-            }),
-            Err(root) => remove_unreadable(store.as_ref(), self.invocation.notifier(), root),
+            Ok(project) => self
+                .invocation
+                .connect()
+                .and_then(|client| projects.remove(&client, project, &mut spinners)),
+            Err(root) => projects.remove_unreadable(root),
         };
         drop(spinners);
         match result {
             Ok(removal) => {
                 finish_result(json, removal.failed(), &removal, |removal| {
-                    written(presenter.finish(&removal_rows(removal, home_dir().as_deref())));
+                    written(presenter.finish(&removal.report(home_dir().as_deref())));
                 });
             },
             Err(error) => fail_framed(presenter, json, &error),

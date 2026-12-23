@@ -1178,6 +1178,9 @@ agent's next prompt or the next send to it. A service that starts resumes the
 retries of the wakes the log last shows as mid-turn, inside the 10 minutes, for
 agents with mail still unread.
 
+A session an agent starts, resumes, clears or forks (never a compaction) is told, in its session-start hook, which agents still have not read mail
+it sent them over an hour ago, by name and nothing of the bodies.
+
 `muster wakes` lists the newest 500 wakes: each send's wake and the retry that
 ended a wait, with how far it got. Retries that still find the agent working
 are not logged.

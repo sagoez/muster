@@ -1,6 +1,7 @@
 use getset::CopyGetters;
 use muster_application::{MailCheck, MailRoom};
 use muster_domain::{coordination::MailTrust, value::Pid};
+use muster_os::clock::epoch_now;
 use typed_builder::TypedBuilder;
 
 use crate::cli::{
@@ -9,9 +10,15 @@ use crate::cli::{
         context::fence::Fence,
         hook_agent::HookAgent,
         hook_event::HookEvent,
-        inbox::{inbox_input::InboxInput, inbox_reply::InboxReply, mail_letter::MailLetter},
+        inbox::{
+            inbox_input::InboxInput, inbox_reply::InboxReply, mail_letter::MailLetter,
+            unread_sent::UnreadSent,
+        },
     },
 };
+
+/// Between the mail letter and the note of unread mail.
+const PARAGRAPH_BREAK: &str = "\n\n";
 
 /// The most messages one hook shows, so the fullest letter fits what an
 /// agent reads of a hook's text; the rest wait for the next hook.
@@ -79,7 +86,11 @@ impl InboxAnswer<'_> {
         let delivery = room
             .collect(&me, project.as_ref(), DELIVERY_MAX, check)
             .ok()??;
-        if delivery.messages().is_empty() {
+        let unread = input
+            .changes_the_conversation()
+            .then(|| UnreadSent::found(state.as_ref(), &me, epoch_now()).note())
+            .flatten();
+        if delivery.messages().is_empty() && unread.is_none() {
             let _ = room.acknowledge(&me, &delivery);
             return None;
         }
@@ -88,7 +99,9 @@ impl InboxAnswer<'_> {
         let trust = state
             .load()
             .map_or(MailTrust::Information, |settings| *settings.mail_trust());
-        let text = event.reply(&MailLetter::of(&delivery, trust, &Fence::fresh()));
+        let mail = (!delivery.messages().is_empty())
+            .then(|| MailLetter::of(&delivery, trust, &Fence::fresh()));
+        let text = event.reply(&Self::joined(mail, unread));
         Some(
             InboxReply::builder()
                 .text(text)
@@ -98,6 +111,16 @@ impl InboxAnswer<'_> {
                 .flags(flags)
                 .build(),
         )
+    }
+
+    /// The mail letter and the note of unread mail, whichever there are,
+    /// one after the other.
+    fn joined(mail: Option<String>, unread: Option<String>) -> String {
+        [mail, unread]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(PARAGRAPH_BREAK)
     }
 }
 
@@ -172,6 +195,32 @@ mod tests {
             .build();
         assert!(woken.address().is_some());
         assert_eq!(ports.waker().woken(), [woken]);
+    }
+
+    /// A new session learns of its earlier mail only once it went unread for
+    /// the wait: mail it sent a moment ago says nothing.
+    #[test]
+    fn a_new_session_is_told_nothing_of_mail_just_sent() {
+        let (store, _scratch) = fresh_store();
+        let ports = FakePorts::new(store);
+        let state = ports.open_state().unwrap();
+        MailRoom::builder()
+            .mailbox(state.as_ref())
+            .flags(ports.mail_flags().as_ref())
+            .build()
+            .send(
+                &Outgoing::builder()
+                    .sender(agent().author())
+                    .recipient(AgentId::exactly("claude-2").unwrap())
+                    .project(None)
+                    .body(MessageBody::try_new("the api is up").unwrap())
+                    .build(),
+                ports.waker(),
+            )
+            .unwrap();
+        let started = json!({"hook_event_name": "SessionStart", "source": "startup", "cwd": "/"});
+
+        assert_eq!(answer(&ports, &started), None);
     }
 
     /// The reply to the hook input `input` run over `ports`, not yet shown.

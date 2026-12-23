@@ -14,7 +14,7 @@ use typed_builder::TypedBuilder;
 use crate::cli::{
     command_line::{CommandName, invocation::Invocation},
     failure::error::CliError,
-    project::registration::registered_row,
+    project::registration::Registration,
     rows::{report::Report, row::Row, row_kind::RowKind},
     stack::{add_args::AddArgs, command_words::command_string},
     status::Title,
@@ -106,7 +106,7 @@ pub fn add_rows(view: &AddView) -> Report {
         format!("{ADDED} {}{GAP}{}", process.name(), process.command()),
     )];
     if let Some(registered) = view.registered() {
-        rows.push(registered_row(registered));
+        rows.push(Registration::Done.row(registered));
     }
     rows.push(Row::unlabeled(RowKind::Dim, start_hint(process)));
     Report::new(

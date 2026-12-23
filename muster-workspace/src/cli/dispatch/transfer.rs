@@ -17,11 +17,12 @@ use crate::cli::{
         emit::{emit_bytes, fail_command, finish_result, print_result, written},
         presenter::Presenter,
     },
+    rows::report::Report,
     transfer::{
         coordination::coordination,
         coordination_command::CoordinationCommand,
         export::{Exported, export_rows},
-        import::{apply, dry_run_view, import_rows, plan, read},
+        import::{ImportEdit, StackRead},
     },
 };
 
@@ -31,8 +32,8 @@ impl Dispatcher<'_> {
     pub(super) fn import(&self, file: Option<&str>, mode: ImportMode, dry_run: bool, json: bool) {
         let presenter = Presenter::detect(json);
         let prepared = self.invocation.store().and_then(|store| {
-            let stack = read(self.invocation, store.as_ref(), file)?;
-            let planned = plan(store.as_ref(), &stack, mode)?;
+            let stack = StackRead::of(self.invocation, store.as_ref(), file)?;
+            let planned = stack.plan(store.as_ref(), mode)?;
             Ok((store, stack, planned))
         });
         let (store, stack, planned) = match prepared {
@@ -40,37 +41,37 @@ impl Dispatcher<'_> {
             Err(error) => fail_command(json, &error),
         };
         if dry_run {
-            let view =
-                match dry_run_view(store.as_ref(), self.invocation.service(), &stack, &planned) {
-                    Ok(view) => view,
-                    Err(error) => fail_command(json, &error),
-                };
+            let view = match stack.dry_run(store.as_ref(), self.invocation.service(), &planned) {
+                Ok(view) => view,
+                Err(error) => fail_command(json, &error),
+            };
             print_result(json, &view, |view| {
-                written(presenter.show(&import_rows(view)))
+                written(presenter.show(&Report::from(view)))
             });
             return;
         }
         let mut spinners = presenter.spinners();
         let editor = self.invocation.editor(store.as_ref());
         let result = if planned.removed().is_empty() {
-            apply(store.as_ref(), &editor, &stack, mode, None, &mut spinners)
+            Ok(None)
         } else {
-            self.invocation.connect().and_then(|client| {
-                apply(
-                    store.as_ref(),
-                    &editor,
-                    &stack,
-                    mode,
-                    Some(&client),
-                    &mut spinners,
-                )
-            })
-        };
+            self.invocation.connect().map(Some)
+        }
+        .and_then(|client| {
+            ImportEdit::builder()
+                .store(store.as_ref())
+                .editor(&editor)
+                .read(&stack)
+                .mode(mode)
+                .client(client.as_ref())
+                .build()
+                .apply(&mut spinners)
+        });
         drop(spinners);
         match result {
             Ok(view) => {
                 finish_result(json, view.failed(), &view, |view| {
-                    written(presenter.show(&import_rows(view)))
+                    written(presenter.show(&Report::from(view)))
                 });
             },
             Err(error) => fail_command(json, &error),

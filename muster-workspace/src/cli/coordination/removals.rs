@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use muster_client::RemovalFailure;
 use muster_domain::{
@@ -23,6 +23,13 @@ impl Removals {
             removed: Vec::new(),
             failed: Vec::new(),
         }
+    }
+
+    /// Whether `path` was removed or refused, so its listing row gives way to
+    /// the row saying which.
+    pub(super) fn has_handled(&self, path: &Path) -> bool {
+        self.removed.iter().any(|removed| removed == path)
+            || self.failed.iter().any(|failure| failure.path() == path)
     }
 
     /// Removes each safe worktree of `listed` through `worktrees`, going on

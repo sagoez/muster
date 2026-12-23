@@ -1,6 +1,6 @@
 ---
 name: muster
-description: How to work with muster. Use when starting any task, when you learn something worth keeping, when work touches another repository, when running or debugging dev processes, and when coordinating with other agents.
+description: How to work with muster. Use when starting any task, when you learn something worth keeping, when work touches another repository, when running or debugging dev processes, when coordinating with other agents, and when the user wants the work shown on Linear or Jira issues.
 ---
 
 # Working with muster
@@ -120,10 +120,40 @@ Notes are for what should outlast the moment.
   on that todo's thread.
 - `ledger_read` shows what others recorded, narrowed by todo, agent or
   kind; read a todo's thread before taking its work up.
-- The user may have connected the project to an issue tracker
-  (`tracker_status` shows it). A todo linked with `todo_link` has its
-  intents, decisions and handovers posted on the issue, where the user's
-  whole team may read them: write them for that reader, and never a secret.
+
+## Send the work to Linear or Jira
+
+A project may be connected to one Linear team or Jira Cloud project
+(`tracker_status` shows it). muster never guesses an issue: a todo's
+intents, decisions and handovers are posted as comments on the issue it is
+linked to, and an unlinked todo sends nothing.
+
+Link the todo yourself with `todo_link` when the project is connected and
+the issue is plain: the user named it for this work, or the branch you work
+on carries its key. Never pick one by a similar title. Entries already on
+the todo are posted too, and everyone who can read the issue reads them:
+write for that reader, and never a secret.
+
+When the user asks to connect a project, do it for them, and only then:
+
+1. Work out the team key, the `ENG` of `ENG-123`, from what the user said,
+   branch names or a tracker tool you have. For Jira also the site, such as
+   `acme.atlassian.net`. Ask only for what you cannot find.
+2. The one step that is the user's: creating the API token and saving it in
+   their password manager. Linear: Settings, Security & access, a personal
+   API key that may read and create comments. Jira: an API token without
+   scopes. Never ask for the token in the chat, and never print it.
+3. Build the command that prints it from the manager they use, such as
+   `op read "op://<vault>/<item>/<field>"` or `secret-tool lookup <attribute>
+   <value>`. For Jira it prints `email:token`. Do not run it to check it, as
+   its output is the token.
+4. Say which team's issues will get comments, then run in the project:
+   `muster tracker connect linear --team ENG --token-command '<command>'`, or
+   `muster tracker connect jira --site <site> --team SHOP --token-command
+   '<command>'`.
+5. Link the todo at hand when its issue is plain, and check `tracker_status`:
+   entries should go from waiting to sent. When it says paused, tell the user
+   why, and run `muster tracker resume` once they fixed it.
 
 ## Which tools are loaded
 

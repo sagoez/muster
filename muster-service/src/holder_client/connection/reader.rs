@@ -219,8 +219,9 @@ fn holder_serves(socket: &Path, window: Duration) -> bool {
     let Ok(mut probe) = ipc::connect(socket) else {
         return false;
     };
+    // macOS refuses the option on a socket its listener's close shut down.
     if probe.set_read_timeout(Some(window)).is_err() {
-        return true;
+        return false;
     }
     match probe.read(&mut [0; 1]) {
         Ok(read) => read > 0,

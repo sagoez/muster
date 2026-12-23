@@ -1,6 +1,6 @@
 use muster_client::LogRead;
 use muster_domain::value::printable;
-use muster_protocol::holder::{HolderError, read_log_tail};
+use muster_protocol::holder::{HolderError, ProcessLog};
 
 use crate::floor::LocatedLog;
 
@@ -19,7 +19,7 @@ const LINE_BREAK: char = '\n';
 /// # Errors
 /// Returns [`HolderError::Io`] when the log cannot be read.
 pub fn read_tail(log: &LocatedLog) -> Result<Vec<String>, HolderError> {
-    let (_, bytes) = read_log_tail(log.path(), TAIL_BYTES)?;
+    let (_, bytes) = ProcessLog::at(log.path()).tail(TAIL_BYTES)?;
     let read = LogRead::builder()
         .name(log.name().clone())
         .log(Some(log.path().clone()))

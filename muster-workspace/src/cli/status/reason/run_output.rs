@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use muster_domain::value::{OutputCursor, printable};
-use muster_protocol::holder::{LineFilter, LineLimit, LogQuery, log_end, read_log};
+use muster_protocol::holder::{LineFilter, LineLimit, LogQuery, ProcessLog};
 use typed_builder::TypedBuilder;
 
 /// How many of a run's newest lines are searched for its last non-empty one.
@@ -25,7 +25,7 @@ impl RunOutput<'_> {
     /// the log's end and made printable; `None` when the run logged nothing
     /// or the log cannot be read.
     pub(super) fn last_line(&self) -> Option<String> {
-        let end = log_end(self.log).ok()?;
+        let end = ProcessLog::at(self.log).end().ok()?;
         let from = self.start.max(OutputCursor::new(
             end.offset().saturating_sub(REASON_WINDOW_BYTES),
         ));
@@ -34,7 +34,7 @@ impl RunOutput<'_> {
             .lines(LineLimit::try_new(REASON_LOOKBACK_LINES).ok()?)
             .filter(LineFilter::All)
             .build();
-        let slice = read_log(self.log, &query).ok()?;
+        let slice = ProcessLog::at(self.log).slice(&query).ok()?;
         slice
             .lines()
             .iter()

@@ -1939,7 +1939,7 @@ mod tests {
         test_wait::{POLL, REPLY, WAIT, wait_until, wait_within},
     };
     use muster_protocol::{
-        holder::{ClientMessage, ClientRole, HolderId, LogQuery, client::greet, read_log},
+        holder::{ClientMessage, ClientRole, HolderId, LogQuery, ProcessLog, client::greet},
         ipc,
         service::{
             BatchOutcome, EventPage, OccupancyStatus, StateGoal, WaitCondition, WaitSpec,
@@ -2967,7 +2967,9 @@ mod tests {
             first_line.at()
         );
         assert!(*second_line.at() >= run_start);
-        let slice = read_log(&log, &LogQuery::builder().since(Some(run_start)).build()).unwrap();
+        let slice = ProcessLog::at(&log)
+            .slice(&LogQuery::builder().since(Some(run_start)).build())
+            .unwrap();
         assert_eq!(slice.lines(), &vec![second_line.line().clone()]);
         assert_ne!(first_line.line(), second_line.line());
         service.stop();

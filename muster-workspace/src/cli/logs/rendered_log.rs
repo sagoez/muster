@@ -163,8 +163,7 @@ mod tests {
         value::{ProcessName, ProjectName, ProjectRoot},
     };
     use muster_protocol::holder::{
-        FULL_SCREEN_LINE, LineLimit, LogQuery, gated_log::GatedLog, last_lines, read_log,
-        read_log_stream,
+        FULL_SCREEN_LINE, LineLimit, LogQuery, ProcessLog, gated_log::GatedLog,
     };
     use muster_service::OutputTap;
     use muster_terminal::render_fault;
@@ -339,7 +338,7 @@ mod tests {
         }
         let second_start = log.start_run();
         let second_sent = log.write(&second);
-        let (_, stream) = read_log_stream(&path).unwrap();
+        let (_, stream) = ProcessLog::at(&path).stream().unwrap();
         let expected = [
             "before",
             FULL_SCREEN_LINE,
@@ -400,21 +399,21 @@ mod tests {
             .end(Some(log.end()))
             .bytes(stream.clone())
             .build();
-        let newest = read_log(
-            &path,
-            &LogQuery::builder()
-                .lines(LineLimit::try_new(expected.len()).unwrap())
-                .build(),
-        )
-        .unwrap();
-        let scanned = last_lines(
-            &path,
-            OutputCursor::new(0),
-            log.end(),
-            expected.len(),
-            stream.len() as u64,
-        )
-        .unwrap();
+        let newest = ProcessLog::at(&path)
+            .slice(
+                &LogQuery::builder()
+                    .lines(LineLimit::try_new(expected.len()).unwrap())
+                    .build(),
+            )
+            .unwrap();
+        let scanned = ProcessLog::at(&path)
+            .last_lines(
+                OutputCursor::new(0),
+                log.end(),
+                expected.len(),
+                stream.len() as u64,
+            )
+            .unwrap();
         let mut tap = OutputTap::new(OutputCursor::new(0));
         let mut tapped = Vec::new();
         tap.begin_run_at(first_start);

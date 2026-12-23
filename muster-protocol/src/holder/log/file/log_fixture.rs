@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 use crate::holder::log::{
     file::log::RotatingLog,
-    read::{log_query::LogQuery, log_reader::read_log, log_slice::LogSlice},
+    read::{log_query::LogQuery, log_reader::ProcessLog, log_slice::LogSlice},
 };
 
 /// A log in a scratch directory, written through the holder's own log.
@@ -46,7 +46,7 @@ impl Fixture {
 
     /// Reads the log as `query` asks.
     pub fn read(&self, query: &LogQuery) -> LogSlice {
-        read_log(&self.path, query).unwrap()
+        ProcessLog::at(&self.path).slice(query).unwrap()
     }
 }
 

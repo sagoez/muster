@@ -2,7 +2,7 @@ use std::{convert::Infallible, io::Write};
 
 use muster_client::{ClientError, LogRead, ServiceClient};
 use muster_domain::{project::Project, value::ProcessName};
-use muster_protocol::{holder::read_log_stream, service::ProjectStatus};
+use muster_protocol::{holder::ProcessLog, service::ProjectStatus};
 use muster_terminal::coloring::Coloring;
 use typed_builder::TypedBuilder;
 
@@ -37,8 +37,9 @@ impl LogFollow<'_> {
     ) -> Result<Infallible, CliError> {
         let name = pick(&client.for_project(self.project).status()?)?;
         let path = client.for_project(self.project).log_path(&name)?;
-        let (start, bytes) =
-            read_log_stream(&path).map_err(|error| ClientError::log_read(&path, error))?;
+        let (start, bytes) = ProcessLog::at(&path)
+            .stream()
+            .map_err(|error| ClientError::log_read(&path, error))?;
         let kept = KeptLog::builder()
             .name(name.clone())
             .path(path.clone())

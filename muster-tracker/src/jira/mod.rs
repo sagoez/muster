@@ -4,5 +4,6 @@
 mod answer;
 mod client;
 mod document;
+mod project_type;
 
 pub(crate) use client::Jira;

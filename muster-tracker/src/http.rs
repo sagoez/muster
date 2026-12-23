@@ -3,8 +3,11 @@
 
 use std::time::Duration;
 
-use muster_domain::coordination::TrackerFailure;
+use getset::Getters;
+use muster_domain::{coordination::TrackerFailure, value::printable};
+use serde::Deserialize;
 use serde_json::Value;
+use typed_builder::TypedBuilder;
 use ureq::{
     Agent, Body, Error as HttpError,
     http::{
@@ -14,13 +17,15 @@ use ureq::{
 };
 
 /// The status of a token that is not accepted.
-pub(crate) const UNAUTHORIZED: u16 = 401;
+const UNAUTHORIZED: u16 = 401;
 /// The status of one request too many.
-pub(crate) const TOO_MANY_REQUESTS: u16 = 429;
+const TOO_MANY_REQUESTS: u16 = 429;
+/// The status of a tracker that is down for now.
+const UNAVAILABLE: u16 = 503;
 /// The first status that is not a success.
-pub(crate) const NOT_SUCCESS: u16 = 300;
+const NOT_SUCCESS: u16 = 300;
 /// Most characters kept of what a tracker says about a failure.
-pub(crate) const MESSAGE_MAX_CHARS: usize = 200;
+const MESSAGE_MAX_CHARS: usize = 200;
 /// Why an answer that is not the JSON asked for is no answer.
 pub(crate) const UNREADABLE: &str = "its answer could not be read";
 /// What every body is, sent or answered.
@@ -40,13 +45,15 @@ pub(crate) struct HttpClient {
 
 /// What a tracker answered: its status, how long it asked to be left alone
 /// and its body.
+#[derive(Getters, TypedBuilder)]
+#[getset(get = "pub(crate)")]
 pub(crate) struct RawAnswer {
     /// The HTTP status.
-    pub(crate) status: u16,
+    status: u16,
     /// What `Retry-After` said, in seconds.
-    pub(crate) retry_after: Option<Duration>,
+    retry_after: Option<Duration>,
     /// The body.
-    pub(crate) body: Vec<u8>,
+    body: Vec<u8>,
 }
 
 /// What a request may travel over.
@@ -135,20 +142,49 @@ impl HttpClient {
             .limit(self.answer_max)
             .read_to_vec()
             .map_err(|error| unanswered(&error))?;
-        Ok(RawAnswer {
-            status: answer.status().as_u16(),
-            retry_after: answer
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|seconds| seconds.trim().parse().ok())
-                .map(Duration::from_secs),
-            body,
-        })
+        let retry_after = answer
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|seconds| seconds.trim().parse().ok())
+            .map(Duration::from_secs);
+        Ok(RawAnswer::builder()
+            .status(answer.status().as_u16())
+            .retry_after(retry_after)
+            .body(body)
+            .build())
     }
 }
 
 impl RawAnswer {
+    /// Nothing, unless the token was not accepted or the tracker asks to be
+    /// left alone, which every tracker says by the same statuses.
+    ///
+    /// # Errors
+    /// Returns the [`TrackerFailure`] the status means.
+    pub(crate) fn admitted(&self) -> Result<(), TrackerFailure> {
+        match self.status {
+            UNAUTHORIZED => Err(TrackerFailure::TokenRejected),
+            TOO_MANY_REQUESTS => Err(self.rate_limited()),
+            UNAVAILABLE if self.retry_after.is_some() => Err(self.rate_limited()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the status is a success.
+    pub(crate) fn is_success(&self) -> bool {
+        self.status < NOT_SUCCESS
+    }
+
+    /// The body as the JSON it should be.
+    ///
+    /// # Errors
+    /// Returns [`TrackerFailure::Unanswered`] when it does not read.
+    pub(crate) fn json<T: for<'de> Deserialize<'de>>(&self) -> Result<T, TrackerFailure> {
+        serde_json::from_slice(&self.body)
+            .map_err(|_| TrackerFailure::Unanswered(UNREADABLE.to_string()))
+    }
+
     /// One request too many, and how long to wait.
     pub(crate) fn rate_limited(&self) -> TrackerFailure {
         TrackerFailure::RateLimited {
@@ -161,6 +197,11 @@ impl RawAnswer {
     pub(crate) fn unexplained(&self) -> TrackerFailure {
         TrackerFailure::Unanswered(format!("status {}", self.status))
     }
+}
+
+/// What a tracker said, made printable and short.
+pub(crate) fn said(message: &str) -> String {
+    printable(&message.chars().take(MESSAGE_MAX_CHARS).collect::<String>())
 }
 
 /// The failure of a request that met `error`, in words that quote nothing of

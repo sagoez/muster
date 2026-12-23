@@ -2,6 +2,7 @@
 //! prints a tracker's token. Every call is bounded in time and in what it
 //! reads, and no failure carries a token.
 
+mod described_issue;
 #[cfg(test)]
 mod fake_server;
 mod http;

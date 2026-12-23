@@ -10,6 +10,9 @@ pub enum TrackerFailure {
     /// It did not accept the token.
     #[error("the tracker rejected the token")]
     TokenRejected,
+    /// The token is not of the form it takes, so nothing was asked.
+    #[error("the token is not of the form the tracker takes: {0}")]
+    OddToken(String),
     /// It takes no more requests for now.
     #[error("the tracker is taking no more requests for now")]
     RateLimited {

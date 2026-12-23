@@ -4,8 +4,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        DeliveryOutcome, DueDelivery, NewComment, PauseReason, TokenCommand, TrackerConnection,
-        TrackerFailure, TrackerIssueId, TrackerToken,
+        DeliveryOutcome, DueDelivery, NewComment, PauseReason, SoughtComments, TokenCommand,
+        TrackerConnection, TrackerFailure, TrackerIssueId, TrackerToken,
     },
     value::{EpochSeconds, ProjectRoot},
 };
@@ -178,9 +178,10 @@ impl SendRun {
                 return self.pause(delivery, PauseReason::TokenRejected, now);
             },
             TrackerFailure::NotAllowed(_) => {
-                let again = DeliveryOutcome::Again { due: now, why };
-                self.deps.queue.settle(delivery, &again)?;
-                return self.pause(delivery, PauseReason::NotAllowed, now);
+                return self.pause_waiting(delivery, PauseReason::NotAllowed, why, now);
+            },
+            TrackerFailure::OddToken(_) => {
+                return self.pause_waiting(delivery, PauseReason::OddToken, why, now);
             },
             TrackerFailure::OtherTeam(_) | TrackerFailure::Refused(_) => {
                 // A connection that changed meanwhile may well take it.
@@ -193,7 +194,9 @@ impl SendRun {
             TrackerFailure::RateLimited { retry_after } => {
                 let until = now.after(self.schedule.rate_limit_wait(retry_after));
                 self.hold(delivery, until);
-                (until, Next::Leave)
+                // Past the hold when it was tried often, so other issues go first.
+                let retry = now.after(self.schedule.retry_after(*delivery.tries()));
+                (until.max(retry), Next::Leave)
             },
             TrackerFailure::Unanswered(_) => (
                 now.after(self.schedule.retry_after(*delivery.tries())),
@@ -203,6 +206,25 @@ impl SendRun {
         let again = DeliveryOutcome::Again { due, why };
         self.deps.queue.settle(delivery, &again)?;
         Ok(next)
+    }
+
+    /// Pauses the project of `delivery` for `reason`, its entry waiting with
+    /// `why` it was not sent, and forgets the token, so the command runs again
+    /// once the user resumes.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] when the store cannot be used.
+    fn pause_waiting(
+        &mut self,
+        delivery: &DueDelivery,
+        reason: PauseReason,
+        why: String,
+        now: EpochSeconds,
+    ) -> Result<Next, ConfigError> {
+        self.tokens.remove(delivery.entry().project());
+        let again = DeliveryOutcome::Again { due: now, why };
+        self.deps.queue.settle(delivery, &again)?;
+        self.pause(delivery, reason, now)
     }
 
     /// Adds `delivery` to its issue, once the issue is seen to still be the
@@ -262,13 +284,16 @@ impl SendRun {
         if *delivery.tries() > 0 {
             tried.push(delivery.comment().clone());
         }
-        let tracker = self.deps.trackers.at(delivery.connection().tracker());
-        for comment in &tried {
-            if tracker.has_comment(token, issue, comment)? {
-                return Ok(true);
-            }
+        if tried.is_empty() {
+            return Ok(false);
         }
-        Ok(false)
+        let sought = SoughtComments::builder()
+            .issue(issue.clone())
+            .ids(tried)
+            .since(*delivery.entry().at())
+            .build();
+        let tracker = self.deps.trackers.at(delivery.connection().tracker());
+        Ok(tracker.has_any(token, &sought)?)
     }
 
     /// The token `delivery` goes out with, printed by its connection's
@@ -632,6 +657,41 @@ mod tests {
         assert!(matches!(fixture.queue.outcomes()[..], [
             DeliveryOutcome::Again { .. }
         ]));
+    }
+
+    /// A token out of form pauses for a reason of its own, and is printed
+    /// again once the user resumes.
+    #[test]
+    fn a_token_out_of_form_pauses_and_is_printed_again() {
+        let mut fixture = Fixture::new(&[("ENG-1", "one")], &["odd", "good"]);
+        fixture
+            .tracker
+            .fail_next(TrackerFailure::OddToken("no email".to_string()));
+        fixture.look();
+        assert_eq!(fixture.pauses.told(), [PauseReason::OddToken]);
+
+        fixture.queue.resume();
+        fixture.look();
+        assert_eq!(fixture.tokens.asked(), 2);
+        assert_eq!(fixture.tracker.comments(), ["one"]);
+    }
+
+    /// An entry that keeps meeting the rate limit falls due after the hold,
+    /// so the project's other issues go first.
+    #[test]
+    fn a_rate_limited_entry_lets_other_issues_go_first() {
+        let mut fixture = Fixture::new(&[("ENG-1", "one")], &["t"]);
+        let schedule = SendSchedule::service();
+        let pause = schedule.first_retry();
+        for _ in 0..2 {
+            fixture.tracker.fail_next(TrackerFailure::RateLimited {
+                retry_after: Some(pause),
+            });
+            fixture.queue.make_due();
+            fixture.run.holds.clear();
+            fixture.look();
+        }
+        assert!(fixture.due_again() > now().after(pause));
     }
 
     /// An entry its issue was sent under an earlier key is not sent again.

@@ -2,8 +2,8 @@ use std::{mem, sync::Mutex};
 
 use muster_domain::{
     coordination::{
-        CommentId, FoundIssue, IssueReference, IssueUrl, NewComment, TeamKey, TrackedIssue,
-        Tracker, TrackerFailure, TrackerIssueId, TrackerToken,
+        CommentId, FoundIssue, IssueReference, IssueUrl, NewComment, SoughtComments, TeamKey,
+        TrackedIssue, Tracker, TrackerFailure, TrackerIssueId, TrackerToken,
     },
     port::{IssueTracker, Trackers},
 };
@@ -149,14 +149,16 @@ impl IssueTracker for &FakeTracker {
         Ok(())
     }
 
-    fn has_comment(
+    fn has_any(
         &self,
         token: &TrackerToken,
-        _issue: &TrackerIssueId,
-        id: &CommentId,
+        sought: &SoughtComments,
     ) -> Result<bool, TrackerFailure> {
         let mut state = self.0.locked();
         state.admit(token)?;
-        Ok(state.comments.iter().any(|(held, _)| held == id))
+        Ok(state
+            .comments
+            .iter()
+            .any(|(held, _)| sought.ids().contains(held)))
     }
 }

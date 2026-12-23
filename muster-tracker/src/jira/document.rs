@@ -1,4 +1,4 @@
-use muster_domain::coordination::LedgerEntry;
+use muster_domain::{coordination::LedgerEntry, value::printable};
 use serde_json::{Value, json};
 
 /// The version of the document format.
@@ -28,14 +28,18 @@ pub(super) fn comment_document(entry: &LedgerEntry) -> Value {
     })
 }
 
-/// The nodes that show `text` with each of its lines kept. An empty line is
-/// its break alone, since a text node must not be empty.
+/// The nodes that show `text` with each of its lines kept, a lone carriage
+/// return ending one too. An empty line is its break alone, since a text node
+/// must not be empty. Each character that shows as nothing or reorders the rest
+/// is written out.
 fn lines(text: &str) -> Vec<Value> {
-    text.lines()
+    text.replace("\r\n", "\n")
+        .split(['\n', '\r'])
         .enumerate()
         .flat_map(|(place, line)| {
             let ended = (place > 0).then(|| json!({ "type": "hardBreak" }));
-            let shown = (!line.is_empty()).then(|| json!({ "type": "text", "text": line }));
+            let shown =
+                (!line.is_empty()).then(|| json!({ "type": "text", "text": printable(line) }));
             ended.into_iter().chain(shown)
         })
         .collect()
@@ -54,6 +58,11 @@ mod tests {
             json!({ "type": "hardBreak" }),
             json!({ "type": "hardBreak" }),
             json!({ "type": "text", "text": "  b" }),
+        ]);
+        assert_eq!(lines("a\r\nb"), lines("a\nb"));
+        assert_eq!(lines("a\rb"), lines("a\nb"));
+        assert_eq!(lines("a\u{202e}b"), [
+            json!({ "type": "text", "text": "a\\u{202e}b" })
         ]);
     }
 }

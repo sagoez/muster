@@ -1,18 +1,16 @@
 use std::collections::BTreeMap;
 
-use muster_domain::{coordination::TrackerFailure, value::printable};
+use muster_domain::coordination::TrackerFailure;
 use serde::Deserialize;
 
-use crate::http::{
-    MESSAGE_MAX_CHARS, NOT_SUCCESS, RawAnswer, TOO_MANY_REQUESTS, UNAUTHORIZED, UNREADABLE,
-};
+use crate::http::{RawAnswer, said};
 
 /// The status of a request that does not do.
 const BAD_REQUEST: u16 = 400;
 /// The status of what the token may not do.
 const FORBIDDEN: u16 = 403;
 /// The status of an issue that is not there or that the token may not see.
-const NOT_FOUND: u16 = 404;
+pub(super) const NOT_FOUND: u16 = 404;
 /// The status of a comment past the most an issue holds.
 const TOO_LARGE: u16 = 413;
 /// What a [`NOT_FOUND`] means.
@@ -33,16 +31,14 @@ struct ErrorCollection {
 
 impl JiraAnswer {
     /// Nothing, for a request that was carried out. An issue not found is
-    /// asked for again later, not refused: Jira says the same of one the
-    /// token may not see, so an expired token would refuse a whole ledger. A
-    /// refusal is only what Jira itself explains.
+    /// asked for again later, not refused, since Jira says the same of one the
+    /// token may not see. A refusal is only what Jira itself explains.
     ///
     /// # Errors
     /// Returns the [`TrackerFailure`] the status means.
     pub(super) fn done(&self) -> Result<(), TrackerFailure> {
-        match self.0.status {
-            UNAUTHORIZED => Err(TrackerFailure::TokenRejected),
-            TOO_MANY_REQUESTS => Err(self.0.rate_limited()),
+        self.0.admitted()?;
+        match *self.0.status() {
             FORBIDDEN => Err(self
                 .words()
                 .map_or_else(|| self.0.unexplained(), TrackerFailure::NotAllowed)),
@@ -50,8 +46,8 @@ impl JiraAnswer {
             BAD_REQUEST | TOO_LARGE => Err(self
                 .words()
                 .map_or_else(|| self.0.unexplained(), TrackerFailure::Refused)),
-            NOT_SUCCESS.. => Err(self.0.unexplained()),
-            _ => Ok(()),
+            _ if self.0.is_success() => Ok(()),
+            _ => Err(self.0.unexplained()),
         }
     }
 
@@ -62,22 +58,19 @@ impl JiraAnswer {
     /// does not read.
     pub(super) fn data<T: for<'de> Deserialize<'de>>(&self) -> Result<T, TrackerFailure> {
         self.done()?;
-        serde_json::from_slice(&self.0.body)
-            .map_err(|_| TrackerFailure::Unanswered(UNREADABLE.to_string()))
+        self.0.json()
     }
 
     /// The first thing Jira says went wrong, made printable and short.
     fn words(&self) -> Option<String> {
-        let said: ErrorCollection = serde_json::from_slice(&self.0.body).ok()?;
-        let first = said
+        let errors: ErrorCollection = self.0.json().ok()?;
+        errors
             .error_messages
             .into_iter()
             .flatten()
-            .chain(said.errors.into_iter().flat_map(BTreeMap::into_values))
-            .find(|message| !message.trim().is_empty())?;
-        Some(printable(
-            &first.chars().take(MESSAGE_MAX_CHARS).collect::<String>(),
-        ))
+            .chain(errors.errors.into_iter().flat_map(BTreeMap::into_values))
+            .find(|message| !message.trim().is_empty())
+            .map(|message| said(&message))
     }
 }
 
@@ -89,11 +82,13 @@ mod tests {
 
     /// How an answer of `status` and `body` fails.
     fn failure(status: u16, body: &str) -> TrackerFailure {
-        JiraAnswer(RawAnswer {
-            status,
-            retry_after: Some(Duration::from_secs(7)),
-            body: body.as_bytes().to_vec(),
-        })
+        JiraAnswer(
+            RawAnswer::builder()
+                .status(status)
+                .retry_after(Some(Duration::from_secs(7)))
+                .body(body.as_bytes().to_vec())
+                .build(),
+        )
         .done()
         .unwrap_err()
     }
@@ -115,7 +110,7 @@ mod tests {
             failure(403, r#"{"errorMessages":["no"]}"#),
             TrackerFailure::NotAllowed("no".into())
         );
-        for status in [302, 400, 403, 404, 413, 500, 503] {
+        for status in [302, 400, 403, 404, 413, 500] {
             assert!(
                 matches!(failure(status, "<html>"), TrackerFailure::Unanswered(_)),
                 "{status}"
@@ -126,8 +121,10 @@ mod tests {
             TrackerFailure::Unanswered(_)
         ));
         assert_eq!(failure(401, ""), TrackerFailure::TokenRejected);
-        assert_eq!(failure(429, ""), TrackerFailure::RateLimited {
-            retry_after: Some(Duration::from_secs(7))
-        });
+        for status in [429, 503] {
+            assert_eq!(failure(status, ""), TrackerFailure::RateLimited {
+                retry_after: Some(Duration::from_secs(7))
+            });
+        }
     }
 }

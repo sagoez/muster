@@ -22,6 +22,25 @@ pub(crate) struct FakeServer {
     requests: Receiver<FakeRequest>,
 }
 
+/// What the stand-in answers one request.
+#[derive(Clone)]
+pub(crate) struct FakeAnswer {
+    /// The status.
+    status: u16,
+    /// The body.
+    body: String,
+}
+
+impl FakeAnswer {
+    /// An answer of `status` and `body`.
+    pub(crate) fn new(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+        }
+    }
+}
+
 /// A request the stand-in got.
 pub(crate) struct FakeRequest {
     /// Its request line and headers.
@@ -68,18 +87,17 @@ impl FakeRequest {
 impl FakeServer {
     /// A stand-in that answers its one request `status` and `body`.
     pub(crate) fn answering(status: u16, body: &str) -> Self {
-        Self::answering_each(&[(status, body)])
+        Self::answering_each(&[FakeAnswer::new(status, body)])
     }
 
-    /// A stand-in that gives each request in turn one of `answers`, a status
-    /// and a body.
-    pub(crate) fn answering_each(answers: &[(u16, &str)]) -> Self {
+    /// A stand-in that gives each request in turn one of `answers`.
+    pub(crate) fn answering_each(answers: &[FakeAnswer]) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (sent, requests) = channel();
         let answers: Vec<String> = answers
             .iter()
-            .map(|(status, body)| {
+            .map(|FakeAnswer { status, body }| {
                 format!(
                     "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

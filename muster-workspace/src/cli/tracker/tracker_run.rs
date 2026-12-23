@@ -77,15 +77,21 @@ impl TrackerRun<'_> {
         Answer::of(rows, &status)
     }
 
-    /// The row of `tracker`: its team, and its site or why it is paused.
+    /// The row of `tracker`: its team, its site when it has one, and why it is
+    /// paused.
     fn tracker_row(tracker: &TrackerView) -> Row {
-        let label = format!("{} {}", tracker.kind(), tracker.team());
+        let site = tracker
+            .site()
+            .as_ref()
+            .map(|site| format!(" {site}"))
+            .unwrap_or_default();
+        let label = format!("{} {}{site}", tracker.kind(), tracker.team());
         match tracker.paused() {
             None => Row::stated(
                 RowKind::Ok,
                 label,
                 TrackerWords::Connected.to_string(),
-                tracker.site().clone().unwrap_or_default(),
+                String::new(),
             ),
             Some(why) => Row::stated(
                 RowKind::Fail,

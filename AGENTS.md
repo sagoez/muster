@@ -379,6 +379,7 @@ Chosen libraries (extend deliberately, same rules apply):
 | `muster view`'s request heads, on its own std `TcpListener` server (no async runtime, no HTTP framework) | `httparse` |
 | Opening the view in the default browser | std `Command` over a non-empty `$BROWSER` alone (its failure is reported), and only when it is unset or empty `xdg-open`, `wslview`, `sensible-browser` and `x-www-browser` (`open` on macOS) until one works, in a process group of its own, which no crate offers |
 | The basic authorization Jira takes | `base64` |
+| Reading when a Jira comment was created | `chrono` |
 | Decoding the view's log query values, exactly once | `percent-encoding` |
 | The view's page | Preact, htm and @preact/signals, vendored as ES modules under `muster-web/assets` with each licence beside it, embedded in the binary; no build step, no bundler, no Node at install |
 | The view's page tests (dev only, `muster-web/page-tests`) | `@playwright/test` on Node through mise |
@@ -532,7 +533,8 @@ uses, its case attribute is kebab-case: `#[strum(serialize_all =
 outside muster fixes, spelled on each variant with `#[strum(serialize =
 "...")]`: `muster_mcp::ToolName`, MCP tool names agents call in snake_case,
 muster-mcp's `ArgField`, the snake_case argument names agents pass them,
-muster-tracker's `LinearErrorType`, the types Linear gives its errors, the
+muster-tracker's `LinearErrorType`, the types Linear gives its errors, and
+`InternalProjectType`, the types Jira gives its projects, the
 guard's `HookTool`, the tool names agents send its hook, the hooks'
 `HookEvent`, the hook event names agents send them, and the store's column
 enums (`ProcessColumn`, `SettingsColumn`), the column names a shipped

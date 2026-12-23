@@ -1,13 +1,12 @@
-use muster_domain::{coordination::TrackerFailure, value::printable};
+use muster_domain::coordination::TrackerFailure;
 use serde::Deserialize;
 
 use super::error_type::LinearErrorType;
-use crate::http::{
-    MESSAGE_MAX_CHARS, NOT_SUCCESS, RawAnswer, TOO_MANY_REQUESTS, UNAUTHORIZED, UNREADABLE,
-};
+use crate::http::{RawAnswer, UNREADABLE, said};
 
 /// The code Linear gives one request too many in `extensions.code`.
 const RATE_LIMITED_CODE: &str = "RATELIMITED";
+
 /// What Linear answered.
 pub(super) struct LinearAnswer(pub(super) RawAnswer);
 
@@ -49,12 +48,8 @@ impl LinearAnswer {
     /// # Errors
     /// Returns the [`TrackerFailure`] the status or the first error means.
     pub(super) fn data<T: for<'de> Deserialize<'de>>(self) -> Result<T, TrackerFailure> {
-        match self.0.status {
-            UNAUTHORIZED => return Err(TrackerFailure::TokenRejected),
-            TOO_MANY_REQUESTS => return Err(self.0.rate_limited()),
-            _ => {},
-        }
-        let read = serde_json::from_slice::<GraphQlAnswer<T>>(&self.0.body);
+        self.0.admitted()?;
+        let read = self.0.json::<GraphQlAnswer<T>>();
         if let Ok(GraphQlAnswer {
             errors: Some(errors),
             ..
@@ -63,11 +58,11 @@ impl LinearAnswer {
         {
             return Err(self.failure(error));
         }
-        if self.0.status >= NOT_SUCCESS {
+        if !self.0.is_success() {
             return Err(self.0.unexplained());
         }
-        read.ok()
-            .and_then(|answer| answer.data)
+        read?
+            .data
             .ok_or_else(|| TrackerFailure::Unanswered(UNREADABLE.to_string()))
     }
 
@@ -99,13 +94,13 @@ impl LinearAnswer {
 impl GraphQlError {
     /// What it says, made printable and short.
     fn words(&self) -> String {
-        let said = self
+        let message = self
             .extensions
             .as_ref()
             .and_then(|more| more.user_presentable_message.as_deref())
             .or(self.message.as_deref())
             .unwrap_or(UNREADABLE);
-        printable(&said.chars().take(MESSAGE_MAX_CHARS).collect::<String>())
+        said(message)
     }
 }
 
@@ -119,11 +114,13 @@ mod tests {
 
     /// What an answer of `status` with `body` fails as.
     fn failure(status: u16, body: &str) -> TrackerFailure {
-        LinearAnswer(RawAnswer {
-            status,
-            retry_after: Some(Duration::from_secs(7)),
-            body: body.as_bytes().to_vec(),
-        })
+        LinearAnswer(
+            RawAnswer::builder()
+                .status(status)
+                .retry_after(Some(Duration::from_secs(7)))
+                .body(body.as_bytes().to_vec())
+                .build(),
+        )
         .data::<Value>()
         .unwrap_err()
     }

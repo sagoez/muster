@@ -1,16 +1,27 @@
+use std::{collections::HashMap, time::Duration};
+
 use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::DateTime;
 use muster_domain::{
     coordination::{
-        CommentId, FoundIssue, IssueKey, IssueReference, IssueUrl, JiraSite, NewComment, TeamKey,
-        TrackedIssue, TrackerFailure, TrackerIssueId, TrackerToken,
+        CommentId, IssueKey, IssueReference, JiraSite, NewComment, SoughtComments, TrackedIssue,
+        TrackerFailure, TrackerIssueId, TrackerToken,
     },
     port::IssueTracker,
+    value::EpochSeconds,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{answer::JiraAnswer, document::comment_document};
-use crate::http::HttpClient;
+use super::{
+    answer::{JiraAnswer, NOT_FOUND},
+    document::comment_document,
+    project_type::InternalProjectType,
+};
+use crate::{
+    described_issue::{DescribedIssue, ODD_ISSUE},
+    http::{HttpClient, RawAnswer},
+};
 
 /// The most bytes read of an answer: a page of the longest comments.
 const ANSWER_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -24,12 +35,23 @@ const COMMENT_PAGE: usize = 50;
 const COMMENT_PAGES_MAX: usize = 200;
 /// What parts the email from the token in what the token command prints.
 const EMAIL_END: char = ':';
-/// The project type whose comments its customers read.
-const SERVICE_DESK: &str = "service_desk";
-/// Why an issue of such a project is refused.
-const CUSTOMERS_READ: &str = "it is in a service project, whose customers would read the comments";
-/// Why an issue whose id, key or project is out of form is refused.
-const ODD_ISSUE: &str = "it described the issue in a form muster does not read";
+/// Parts a site from the number it knows an issue by, in the id muster keeps:
+/// each site numbers its own issues, so the number alone names several.
+const SITE_END: char = '/';
+/// Who the token belongs to, which only a good token is told.
+const MYSELF: &str = "myself";
+/// The permission to add comments.
+const ADD_COMMENTS: &str = "ADD_COMMENTS";
+/// How Jira writes when a comment was created.
+const CREATED_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f%z";
+/// How far this machine's clock may be from Jira's.
+const CLOCK_MARGIN: Duration = Duration::from_secs(24 * 60 * 60);
+/// Why an issue of a project not known to be internal is refused.
+const CUSTOMERS_READ: &str = "it is in a project of a type whose customers may read the comments";
+/// Why a site that does not know its own user is no answer.
+const NO_SITE: &str = "no Jira answers at the site";
+/// Why a token that may read an issue but not comment on it does not do.
+const MAY_NOT_COMMENT: &str = "the token may not add comments to the issue";
 /// Why a token with no email does not do.
 const NO_EMAIL: &str = "Jira needs the token command to print email:token";
 /// Where comments are read with what was kept with them.
@@ -88,8 +110,21 @@ struct ProjectAnswer {
 struct CommentPage {
     /// The comments.
     comments: Vec<CommentAnswer>,
-    /// How many the issue has.
-    total: usize,
+}
+
+/// What the token may do.
+#[derive(Deserialize)]
+struct PermissionsAnswer {
+    /// Each permission asked about, by its key.
+    permissions: HashMap<String, PermissionAnswer>,
+}
+
+/// Whether the token has a permission.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionAnswer {
+    /// Whether it does.
+    have_permission: bool,
 }
 
 /// Comments asked for by their ids.
@@ -104,6 +139,8 @@ struct CommentList {
 struct CommentAnswer {
     /// Its own id, a number.
     id: String,
+    /// When it was created.
+    created: Option<String>,
     /// What was kept with it, when it was asked for.
     properties: Option<Vec<PropertyAnswer>>,
 }
@@ -131,12 +168,17 @@ impl Jira {
         JiraAt {
             http: &self.http,
             site,
-            address: format!("https://{site}"),
+            address: site.address(),
         }
     }
 }
 
 impl JiraAt<'_> {
+    /// Where the API answers `path`.
+    fn url(&self, path: &str) -> String {
+        format!("{}/{API}/{path}", self.address)
+    }
+
     /// What the API answers a read of `path`.
     ///
     /// # Errors
@@ -146,29 +188,60 @@ impl JiraAt<'_> {
         token: &TrackerToken,
         path: &str,
     ) -> Result<T, TrackerFailure> {
-        let url = format!("{}/{API}/{path}", self.address);
-        JiraAnswer(self.http.get(&url, &authorization(token)?)?).data()
+        let answer = self.http.get(&self.url(path), &authorization(token)?)?;
+        self.known(token, answer)?.data()
     }
 
     /// What the API answers `body` sent to `path`.
     ///
     /// # Errors
     /// Returns a [`TrackerFailure`], never naming the token.
-    fn post(
+    fn post<T: for<'de> Deserialize<'de>>(
         &self,
         token: &TrackerToken,
         path: &str,
         body: &Value,
-    ) -> Result<JiraAnswer, TrackerFailure> {
-        let url = format!("{}/{API}/{path}", self.address);
-        Ok(JiraAnswer(self.http.post(
-            &url,
-            &authorization(token)?,
-            body,
-        )?))
+    ) -> Result<T, TrackerFailure> {
+        let answer = self
+            .http
+            .post(&self.url(path), &authorization(token)?, body)?;
+        self.known(token, answer)?.data()
     }
 
-    /// Whether one of `comments` was posted by muster as `id`.
+    /// `answer`, once Jira is seen to know the token. It takes one that
+    /// expired for no token at all and then finds no issue, so when it finds
+    /// nothing it is asked whose the token is.
+    ///
+    /// # Errors
+    /// Returns [`TrackerFailure::TokenRejected`] when it knows no such token,
+    /// or why it cannot say.
+    fn known(&self, token: &TrackerToken, answer: RawAnswer) -> Result<JiraAnswer, TrackerFailure> {
+        if *answer.status() == NOT_FOUND {
+            let myself = self.http.get(&self.url(MYSELF), &authorization(token)?)?;
+            if *myself.status() == NOT_FOUND {
+                return Err(TrackerFailure::Unanswered(NO_SITE.to_string()));
+            }
+            JiraAnswer(myself).done()?;
+        }
+        Ok(JiraAnswer(answer))
+    }
+
+    /// Whether the token may add comments to the issue numbered `issue`.
+    ///
+    /// # Errors
+    /// Returns a [`TrackerFailure`] when Jira cannot say.
+    fn may_comment(&self, token: &TrackerToken, issue: &str) -> Result<bool, TrackerFailure> {
+        let answer: PermissionsAnswer = self.get(
+            token,
+            &format!("mypermissions?issueId={issue}&permissions={ADD_COMMENTS}"),
+        )?;
+        Ok(answer
+            .permissions
+            .get(ADD_COMMENTS)
+            .is_some_and(|permission| permission.have_permission))
+    }
+
+    /// Whether one of `comments` was posted by muster as one of `sought`.
     ///
     /// # Errors
     /// Returns a [`TrackerFailure`] when Jira cannot say.
@@ -176,15 +249,14 @@ impl JiraAt<'_> {
         &self,
         token: &TrackerToken,
         comments: &[CommentAnswer],
-        id: &CommentId,
+        sought: &SoughtComments,
     ) -> Result<bool, TrackerFailure> {
         let ids: Vec<u64> = comments
             .iter()
             .filter_map(|comment| comment.id.parse().ok())
             .collect();
-        let list: CommentList = self
-            .post(token, COMMENTS_WITH_PROPERTIES, &json!({ "ids": ids }))?
-            .data()?;
+        let list: CommentList =
+            self.post(token, COMMENTS_WITH_PROPERTIES, &json!({ "ids": ids }))?;
         if list.values.len() < comments.len() {
             return Err(TrackerFailure::Unanswered(COMMENTS_LEFT_OUT.to_string()));
         }
@@ -192,64 +264,83 @@ impl JiraAt<'_> {
             .values
             .iter()
             .flat_map(|comment| comment.properties.iter().flatten())
-            .any(|property| property.key == PROPERTY && property.value == property_value(id)))
+            .filter(|property| property.key == PROPERTY)
+            .any(|property| {
+                sought
+                    .ids()
+                    .iter()
+                    .any(|id| property.value == property_value(id))
+            }))
     }
 
     /// `answer` as an issue of this site.
     ///
     /// # Errors
     /// Returns [`TrackerFailure::Refused`] for an issue whose comments
-    /// customers read, or one out of form.
+    /// customers may read, or one out of form.
     fn tracked(&self, answer: IssueAnswer) -> Result<TrackedIssue, TrackerFailure> {
         let project = answer.fields.project;
-        if project.project_type_key == SERVICE_DESK {
+        if project
+            .project_type_key
+            .parse::<InternalProjectType>()
+            .is_err()
+        {
             return Err(TrackerFailure::Refused(CUSTOMERS_READ.to_string()));
         }
-        let url = IssueKey::try_new(answer.key)
-            .ok()
-            .and_then(|key| IssueUrl::try_new(format!("https://{}/browse/{key}", self.site)).ok());
-        match (
-            TrackerIssueId::try_new(answer.id),
-            url,
-            TeamKey::try_new(project.key),
-        ) {
-            (Ok(id), Some(url), Ok(team)) => Ok(TrackedIssue::builder()
-                .found(FoundIssue::builder().id(id).url(url).build())
-                .team(team)
-                .build()),
-            _ => Err(TrackerFailure::Refused(ODD_ISSUE.to_string())),
-        }
+        let key = IssueKey::try_new(answer.key)
+            .map_err(|_| TrackerFailure::Refused(ODD_ISSUE.to_string()))?;
+        DescribedIssue::builder()
+            .id(format!("{}{SITE_END}{}", self.site, answer.id))
+            .url(format!("{}/browse/{key}", self.site.address()))
+            .team(project.key)
+            .build()
+            .try_into()
+    }
+
+    /// The number this site knows the issue `id` by.
+    ///
+    /// # Errors
+    /// Returns [`TrackerFailure::Refused`] for an id of another site, or one
+    /// that could name another path.
+    fn number<'b>(&self, id: &'b TrackerIssueId) -> Result<&'b str, TrackerFailure> {
+        id.as_ref()
+            .strip_prefix(self.site.as_ref())
+            .and_then(|rest| rest.strip_prefix(SITE_END))
+            .filter(|number| {
+                !number.is_empty() && number.chars().all(|digit| digit.is_ascii_digit())
+            })
+            .ok_or_else(|| TrackerFailure::Refused(ODD_ISSUE.to_string()))
+    }
+}
+
+impl CommentAnswer {
+    /// Whether it was surely created before `moment`. One that does not say
+    /// when was not.
+    fn is_before(&self, moment: EpochSeconds) -> bool {
+        self.created
+            .as_deref()
+            .and_then(|created| DateTime::parse_from_str(created, CREATED_FORMAT).ok())
+            .and_then(|created| u64::try_from(created.timestamp()).ok())
+            .is_some_and(|created| EpochSeconds::new(created) < moment.before(CLOCK_MARGIN))
     }
 }
 
 /// What `token`, an email and an API token, authorizes a request with.
 ///
 /// # Errors
-/// Returns [`TrackerFailure::NotAllowed`] when it holds no email.
+/// Returns [`TrackerFailure::OddToken`] when it holds no email.
 fn authorization(token: &TrackerToken) -> Result<String, TrackerFailure> {
     token
         .as_ref()
         .split_once(EMAIL_END)
         .filter(|(email, secret)| !email.is_empty() && !secret.is_empty())
         .map(|_| format!("Basic {}", STANDARD.encode(token.as_ref())))
-        .ok_or_else(|| TrackerFailure::NotAllowed(NO_EMAIL.to_string()))
+        .ok_or_else(|| TrackerFailure::OddToken(NO_EMAIL.to_string()))
 }
 
 /// What the property of the comment muster knows as `id` holds.
 fn property_value(id: &CommentId) -> Value {
     json!({ "id": id.as_ref() })
-}
-
-/// `reference` as one segment of a path.
-///
-/// # Errors
-/// Returns [`TrackerFailure::Refused`] when it could name another path.
-fn segment(reference: &str) -> Result<&str, TrackerFailure> {
-    reference
-        .chars()
-        .all(|char| char.is_ascii_alphanumeric() || char == '-')
-        .then_some(reference)
-        .ok_or_else(|| TrackerFailure::Refused(ODD_ISSUE.to_string()))
 }
 
 impl IssueTracker for JiraAt<'_> {
@@ -258,29 +349,40 @@ impl IssueTracker for JiraAt<'_> {
         token: &TrackerToken,
         reference: IssueReference<'_>,
     ) -> Result<TrackedIssue, TrackerFailure> {
-        let path = format!("issue/{}?fields=project", segment(reference.as_ref())?);
-        self.tracked(self.get(token, &path)?)
+        let issue = match reference {
+            IssueReference::Key(key) => key.as_ref(),
+            IssueReference::Id(id) => self.number(id)?,
+        };
+        self.tracked(self.get(token, &format!("issue/{issue}?fields=project"))?)
     }
 
     /// Jira gives a comment its own id, so muster's goes with it as a
-    /// property.
+    /// property. It does not say apart what the token may not do from what is
+    /// wrong with the comment, so a refusal is checked against the token's
+    /// permissions.
     fn comment(&self, token: &TrackerToken, comment: &NewComment) -> Result<(), TrackerFailure> {
-        let path = format!("issue/{}/comment", segment(comment.issue_id().as_ref())?);
+        let issue = self.number(comment.issue_id())?;
         let body = json!({
             "body": comment_document(comment.entry()),
             "properties": [{ "key": PROPERTY, "value": property_value(comment.id()) }],
         });
-        self.post(token, &path, &body)?.done()
+        match self.post::<CommentAnswer>(token, &format!("issue/{issue}/comment"), &body) {
+            Ok(_) => Ok(()),
+            Err(TrackerFailure::Refused(_)) if !self.may_comment(token, issue)? => {
+                Err(TrackerFailure::NotAllowed(MAY_NOT_COMMENT.to_string()))
+            },
+            Err(failure) => Err(failure),
+        }
     }
 
-    /// Looks through the issue's comments, newest first.
-    fn has_comment(
+    /// Looks through the issue's comments, newest first, back to the first
+    /// made before the entry was recorded.
+    fn has_any(
         &self,
         token: &TrackerToken,
-        issue: &TrackerIssueId,
-        id: &CommentId,
+        sought: &SoughtComments,
     ) -> Result<bool, TrackerFailure> {
-        let issue = segment(issue.as_ref())?;
+        let issue = self.number(sought.issue())?;
         let mut seen = 0;
         for _ in 0..COMMENT_PAGES_MAX {
             let page: CommentPage = self.get(
@@ -289,16 +391,16 @@ impl IssueTracker for JiraAt<'_> {
                     "issue/{issue}/comment?orderBy=-created&maxResults={COMMENT_PAGE}&startAt={seen}"
                 ),
             )?;
-            if page.comments.is_empty() {
+            let Some(oldest) = page.comments.last() else {
                 return Ok(false);
-            }
-            if self.holds(token, &page.comments, id)? {
+            };
+            if self.holds(token, &page.comments, sought)? {
                 return Ok(true);
             }
-            seen += page.comments.len();
-            if seen >= page.total {
+            if oldest.is_before(*sought.since()) {
                 return Ok(false);
             }
+            seen += page.comments.len();
         }
         Err(TrackerFailure::Unanswered(TOO_MANY_COMMENTS.to_string()))
     }
@@ -311,10 +413,18 @@ mod tests {
     use muster_domain::{coordination::testing::decision, value::ProjectRoot};
 
     use super::*;
-    use crate::fake_server::FakeServer;
+    use crate::fake_server::{FakeAnswer, FakeServer};
 
     /// What the token command prints.
     const TOKEN: &str = "ana@example.com:secret";
+    /// When the entry looked for was recorded, 2026-01-01.
+    const RECORDED: u64 = 1_767_225_600;
+    /// A moment after it, as Jira writes one.
+    const AFTER: &str = "2026-01-02T10:00:00.000+0100";
+    /// A moment well before it.
+    const BEFORE: &str = "2025-12-01T10:00:00.000+0100";
+    /// Whose the token is, as Jira answers it.
+    const ANA: &str = r#"{"accountId":"1"}"#;
 
     /// Jira as a stand-in plays it.
     struct Fixture {
@@ -328,7 +438,7 @@ mod tests {
 
     impl Fixture {
         /// A stand-in that gives each request in turn one of `answers`.
-        fn answering(answers: &[(u16, &str)]) -> Self {
+        fn answering(answers: &[FakeAnswer]) -> Self {
             Self {
                 server: FakeServer::answering_each(answers),
                 jira: Jira {
@@ -354,7 +464,12 @@ mod tests {
 
         /// Whether it holds the comment `id`.
         fn has(&self, id: &CommentId) -> Result<bool, TrackerFailure> {
-            self.jira().has_comment(&token(TOKEN), &issue_id(), id)
+            self.jira().has_any(&token(TOKEN), &sought(id))
+        }
+
+        /// How posting a comment goes.
+        fn post(&self) -> Result<(), TrackerFailure> {
+            self.jira().comment(&token(TOKEN), &new_comment())
         }
     }
 
@@ -363,37 +478,73 @@ mod tests {
         TrackerToken::try_new(printed).unwrap()
     }
 
-    /// The id Jira knows the issue by.
+    /// The id muster keeps for the issue.
     fn issue_id() -> TrackerIssueId {
-        TrackerIssueId::try_new("10010").unwrap()
+        TrackerIssueId::try_new("acme.atlassian.net/10010").unwrap()
+    }
+
+    /// The comment `id`, looked for on the issue.
+    fn sought(id: &CommentId) -> SoughtComments {
+        SoughtComments::builder()
+            .issue(issue_id())
+            .ids(vec![id.clone()])
+            .since(EpochSeconds::new(RECORDED))
+            .build()
+    }
+
+    /// A comment to add.
+    fn new_comment() -> NewComment {
+        let root = ProjectRoot::try_new(PathBuf::from("/shop")).unwrap();
+        NewComment::builder()
+            .id(CommentId::generate().unwrap())
+            .issue_id(issue_id())
+            .entry(decision(&root, "use @x"))
+            .build()
     }
 
     /// An issue of a project of the type `kind`, as Jira answers it.
-    fn issue_of(kind: &str) -> String {
-        json!({ "id": "10010", "key": "SHOP-2", "fields": {
+    fn issue_of(kind: &str) -> FakeAnswer {
+        let issue = json!({ "id": "10010", "key": "SHOP-2", "fields": {
             "project": { "key": "SHOP", "projectTypeKey": kind }
-        } })
-        .to_string()
+        } });
+        FakeAnswer::new(200, issue.to_string())
     }
 
-    /// A page of `total` comments holding the comment `id`.
-    fn page(id: &str, total: usize) -> String {
-        json!({ "comments": [{ "id": id }], "total": total }).to_string()
+    /// A page holding the comment `id`, created at `created`.
+    fn page(id: &str, created: &str) -> FakeAnswer {
+        let page = json!({ "comments": [{ "id": id, "created": created }] });
+        FakeAnswer::new(200, page.to_string())
+    }
+
+    /// A page past the last comment.
+    fn empty_page() -> FakeAnswer {
+        FakeAnswer::new(200, r#"{"comments":[]}"#)
     }
 
     /// The comment 7 with muster's `id` of it, as a list answers it.
-    fn listed(id: &CommentId) -> String {
-        json!({ "values": [{ "id": "7", "properties": [
+    fn listed(id: &CommentId) -> FakeAnswer {
+        let list = json!({ "values": [{ "id": "7", "properties": [
             { "key": PROPERTY, "value": { "id": id.as_ref() } }
-        ] }] })
-        .to_string()
+        ] }] });
+        FakeAnswer::new(200, list.to_string())
     }
 
-    /// An issue is asked for with the email and token, and opens under the
-    /// key it has now.
+    /// The comment 8, which muster did not post, as a list answers it.
+    fn listed_other() -> FakeAnswer {
+        FakeAnswer::new(200, r#"{"values":[{"id":"8","properties":[]}]}"#)
+    }
+
+    /// Whether the token may comment, as Jira answers it.
+    fn permission(held: bool) -> FakeAnswer {
+        let answer = json!({ "permissions": { ADD_COMMENTS: { "havePermission": held } } });
+        FakeAnswer::new(200, answer.to_string())
+    }
+
+    /// An issue is asked for with the email and token, opens under the key it
+    /// has now, and is known by its site and number.
     #[test]
     fn an_issue_is_looked_up_by_its_key() {
-        let fixture = Fixture::answering(&[(200, &issue_of("software"))]);
+        let fixture = Fixture::answering(&[issue_of("software")]);
         let issue = fixture.issue().unwrap();
         assert_eq!(*issue.found().id(), issue_id());
         assert_eq!(
@@ -412,37 +563,50 @@ mod tests {
         assert!(head.contains(&expected), "{head}");
     }
 
-    /// An issue whose comments customers read is refused.
+    /// An issue whose comments customers may read is refused, as is one of a
+    /// type muster does not know.
     #[test]
-    fn a_service_project_is_refused() {
-        let fixture = Fixture::answering(&[(200, &issue_of(SERVICE_DESK))]);
-        assert_eq!(
-            fixture.issue(),
-            Err(TrackerFailure::Refused(CUSTOMERS_READ.to_string()))
+    fn only_an_internal_project_is_sent_to() {
+        for kind in ["service_desk", "customer_service", "invented"] {
+            assert_eq!(
+                Fixture::answering(&[issue_of(kind)]).issue(),
+                Err(TrackerFailure::Refused(CUSTOMERS_READ.to_string())),
+                "{kind}"
+            );
+        }
+        let untyped = r#"{"id":"1","key":"SHOP-1","fields":{"project":{"key":"SHOP"}}}"#;
+        assert!(
+            Fixture::answering(&[FakeAnswer::new(200, untyped)])
+                .issue()
+                .is_err()
         );
     }
 
-    /// An issue whose project does not say what it is for is not taken for
-    /// one no customer reads.
+    /// An issue not found is a rejected token when Jira does not know the
+    /// token, and is tried again when it does or there is no such site.
     #[test]
-    fn a_project_of_no_known_type_is_not_sent_to() {
-        let fixture = Fixture::answering(&[(
-            200,
-            r#"{"id":"1","key":"SHOP-1","fields":{"project":{"key":"SHOP"}}}"#,
-        )]);
-        assert!(fixture.issue().is_err());
+    fn an_expired_token_is_told_from_a_missing_issue() {
+        let missing = FakeAnswer::new(404, "{}");
+        let expired = Fixture::answering(&[missing.clone(), FakeAnswer::new(401, "")]);
+        assert_eq!(expired.issue(), Err(TrackerFailure::TokenRejected));
+        expired.server.request();
+        let asked = expired.server.request();
+        assert!(asked.head().starts_with("GET /rest/api/3/myself "));
+
+        let gone = Fixture::answering(&[missing.clone(), FakeAnswer::new(200, ANA)]);
+        assert!(matches!(gone.issue(), Err(TrackerFailure::Unanswered(_))));
+        let no_site = Fixture::answering(&[missing.clone(), missing]);
+        assert_eq!(
+            no_site.issue(),
+            Err(TrackerFailure::Unanswered(NO_SITE.to_string()))
+        );
     }
 
     /// A comment carries muster's id as a property.
     #[test]
     fn a_comment_carries_its_own_id() {
-        let fixture = Fixture::answering(&[(201, "{}")]);
-        let root = ProjectRoot::try_new(PathBuf::from("/shop")).unwrap();
-        let comment = NewComment::builder()
-            .id(CommentId::generate().unwrap())
-            .issue_id(issue_id())
-            .entry(decision(&root, "use @x"))
-            .build();
+        let fixture = Fixture::answering(&[FakeAnswer::new(201, r#"{"id":"7"}"#)]);
+        let comment = new_comment();
         fixture.jira().comment(&token(TOKEN), &comment).unwrap();
 
         let request = fixture.server.request();
@@ -457,21 +621,40 @@ mod tests {
         assert_eq!(body["body"]["content"][1]["content"][0]["text"], "use @x");
     }
 
-    /// A comment is looked for page after page, by muster's id alone.
+    /// A success that names no comment did not come from Jira.
+    #[test]
+    fn a_page_in_between_adds_no_comment() {
+        let fixture = Fixture::answering(&[FakeAnswer::new(200, "<html>")]);
+        assert!(matches!(fixture.post(), Err(TrackerFailure::Unanswered(_))));
+    }
+
+    /// A refused comment is the token's fault when it may not comment, and
+    /// the comment's when it may.
+    #[test]
+    fn a_token_that_may_not_comment_is_told_from_a_bad_comment() {
+        let refused = FakeAnswer::new(400, r#"{"errorMessages":["no"]}"#);
+        let read_only = Fixture::answering(&[refused.clone(), permission(false)]);
+        assert_eq!(
+            read_only.post(),
+            Err(TrackerFailure::NotAllowed(MAY_NOT_COMMENT.to_string()))
+        );
+        let bad = Fixture::answering(&[refused, permission(true)]);
+        assert_eq!(bad.post(), Err(TrackerFailure::Refused("no".to_string())));
+    }
+
+    /// A comment is looked for page after page, by muster's id alone, until
+    /// no comment is left.
     #[test]
     fn a_comment_is_found_by_its_property() {
         let id = CommentId::generate().unwrap();
         let other = CommentId::generate().unwrap();
         let answers = [
-            (200, page("8", 2)),
-            (200, r#"{"values":[{"id":"8"}]}"#.to_string()),
-            (200, page("7", 2)),
-            (200, listed(&id)),
+            page("8", AFTER),
+            listed_other(),
+            page("7", AFTER),
+            listed(&id),
+            empty_page(),
         ];
-        let answers = answers
-            .each_ref()
-            .map(|(status, body)| (*status, body.as_str()));
-
         let found = Fixture::answering(&answers);
         assert_eq!(found.has(&id), Ok(true));
         found.server.request();
@@ -480,56 +663,68 @@ mod tests {
         assert_eq!(Fixture::answering(&answers).has(&other), Ok(false));
     }
 
-    /// An issue with no comment holds none, while a failure says nothing.
+    /// The search ends at a comment older than the entry, so a long issue is
+    /// not read whole.
+    #[test]
+    fn the_search_ends_before_the_entry_was_recorded() {
+        let id = CommentId::generate().unwrap();
+        let fixture = Fixture::answering(&[page("8", BEFORE), listed_other()]);
+        assert_eq!(fixture.has(&id), Ok(false));
+    }
+
+    /// A failure, or a comment left out of an answer, does not say that a
+    /// comment is missing.
     #[test]
     fn a_comment_is_missing_only_when_jira_says_so() {
         let id = CommentId::generate().unwrap();
-        let empty = Fixture::answering(&[(200, r#"{"comments":[],"total":0}"#)]);
-        assert_eq!(empty.has(&id), Ok(false));
+        assert_eq!(Fixture::answering(&[empty_page()]).has(&id), Ok(false));
         for (status, body) in [(404, "{}"), (503, ""), (200, "<html>")] {
             assert!(
-                Fixture::answering(&[(status, body)]).has(&id).is_err(),
+                Fixture::answering(&[FakeAnswer::new(status, body)])
+                    .has(&id)
+                    .is_err(),
                 "{status}"
             );
         }
-        for (comment, listed) in [("7", r#"{"values":[]}"#), ("odd", r#"{"values":[]}"#)] {
-            let page = page(comment, 1);
-            let left_out = Fixture::answering(&[(200, &page), (200, listed)]);
-            assert!(left_out.has(&id).is_err(), "{comment}");
+        for comment in ["7", "odd"] {
+            let left_out = FakeAnswer::new(200, r#"{"values":[]}"#);
+            let fixture = Fixture::answering(&[page(comment, BEFORE), left_out]);
+            assert!(fixture.has(&id).is_err(), "{comment}");
         }
-        let unlisted = page("7", 1);
-        assert!(
-            Fixture::answering(&[(200, &unlisted), (500, "")])
-                .has(&id)
-                .is_err()
-        );
+        let fails = Fixture::answering(&[page("7", BEFORE), FakeAnswer::new(500, "")]);
+        assert!(fails.has(&id).is_err());
     }
 
     /// A token with no email is told apart, before anything is sent and
     /// without being repeated.
     #[test]
     fn a_token_with_no_email_sends_nothing() {
-        let fixture = Fixture::answering(&[(200, "{}")]);
+        let fixture = Fixture::answering(&[empty_page()]);
+        let id = CommentId::generate().unwrap();
         for printed in ["secret", ":secret", "ana@example.com:"] {
-            let refused = fixture
-                .jira()
-                .has_comment(
-                    &token(printed),
-                    &issue_id(),
-                    &CommentId::generate().unwrap(),
-                )
-                .unwrap_err();
-            assert_eq!(refused, TrackerFailure::NotAllowed(NO_EMAIL.to_string()));
+            assert_eq!(
+                fixture.jira().has_any(&token(printed), &sought(&id)),
+                Err(TrackerFailure::OddToken(NO_EMAIL.to_string()))
+            );
         }
         assert!(!fixture.server.was_asked());
     }
 
-    /// Nothing but an issue's key or id stands in a path.
+    /// An id of another site, or one that could name another path, asks
+    /// nothing.
     #[test]
-    fn a_reference_names_no_other_path() {
-        assert_eq!(segment("SHOP-1"), Ok("SHOP-1"));
-        for odd in ["../user", "1/comment", "1?x", "1%2f"] {
-            assert!(segment(odd).is_err(), "{odd}");
+    fn an_issue_is_known_only_at_its_site() {
+        let fixture = Fixture::answering(&[empty_page()]);
+        assert_eq!(fixture.jira().number(&issue_id()), Ok("10010"));
+        for odd in [
+            "10010",
+            "other.atlassian.net/10010",
+            "acme.atlassian.net/",
+            "acme.atlassian.net/1/comment",
+            "acme.atlassian.net/../user",
+        ] {
+            let id = TrackerIssueId::try_new(odd).unwrap();
+            assert!(fixture.jira().number(&id).is_err(), "{odd}");
         }
     }
 }

@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 use crate::{
     coordination::ledger_rows::ENTRY_KIND,
-    sql::{BindInteger, Field, FromRow, ReadRows},
+    sql::{BindInteger, Field, FromRow, OUT_OF_FORM, ReadRows},
     sqlite_store::SqliteStore,
     state::project_rows::ProjectRows,
     store_error::StoreError,
@@ -62,10 +62,13 @@ INSERT INTO issue_links (project_id, todo_id, issue) VALUES (:project, :todo, :i
 /// Unlinks `:todo` of `:project`.
 const DELETE_LINK: &str = "\
 DELETE FROM issue_links WHERE project_id = :project AND todo_id = :todo";
-/// Keeps what looking an issue up gave, on the link that names it.
+/// Keeps what looking an issue up gave, on the link that names it, while its
+/// project still has the connection it was looked up over.
 const KEEP_ISSUE: &str = "\
 UPDATE issue_links SET issue_id = :id, url = :url \
-WHERE project_id = :project AND todo_id = :todo AND issue = :issue";
+WHERE project_id = :project AND todo_id = :todo AND issue = :issue AND EXISTS (\
+    SELECT 1 FROM trackers t WHERE t.project_id = :project \
+      AND t.kind = :kind AND t.site IS :site AND t.team = :team AND t.token_command = :command)";
 /// The entries of `:todo` of `:project` with no delivery to `:issue`.
 const SELECT_UNQUEUED: &str = "\
 SELECT l.id, l.kind FROM ledger l WHERE l.project_id = :project AND l.todo_id = :todo \
@@ -177,8 +180,6 @@ const DELIVERY_COUNT: &str = "delivery count";
 const ISSUE_ID: &str = "linked issue id";
 /// What a stored issue address is called in a refusal.
 const ISSUE_URL: &str = "linked issue address";
-/// Why a stored value that does not read as its type is refused.
-const OUT_OF_FORM: &str = "it is not in the form muster writes";
 
 /// What the row of the oldest due entry holds.
 enum DueRow {
@@ -434,30 +435,15 @@ impl FromRow for TrackerConnection {
             .map_err(|error| Field(TRACKER_KIND).corrupt(error))?;
         let site: Option<String> = row.get("site").map_err(StoreError::sqlite)?;
         let site = site
-            .map(|site| {
-                JiraSite::try_new(site.as_str())
-                    .ok()
-                    .filter(|read| read.as_ref() == site)
-                    .ok_or_else(|| Field(TRACKER_SITE).corrupt(OUT_OF_FORM))
-            })
+            .map(|site| Field(TRACKER_SITE).as_written(&site, JiraSite::try_new))
             .transpose()?;
         let team: String = row.get("team").map_err(StoreError::sqlite)?;
         let command: String = row.get("token_command").map_err(StoreError::sqlite)?;
         let paused: Option<String> = row.get("paused").map_err(StoreError::sqlite)?;
         Ok(TrackerConnection::builder()
             .tracker(Tracker::at(kind, site).map_err(|_| Field(TRACKER_SITE).corrupt(OUT_OF_FORM))?)
-            .team(
-                TeamKey::try_new(team.as_str())
-                    .ok()
-                    .filter(|read| read.as_ref() == team)
-                    .ok_or_else(|| Field(TEAM_KEY).corrupt(OUT_OF_FORM))?,
-            )
-            .token_command(
-                TokenCommand::try_new(command.as_str())
-                    .ok()
-                    .filter(|read| read.as_ref() == command)
-                    .ok_or_else(|| Field(TOKEN_COMMAND).corrupt(OUT_OF_FORM))?,
-            )
+            .team(Field(TEAM_KEY).as_written(&team, TeamKey::try_new)?)
+            .token_command(Field(TOKEN_COMMAND).as_written(&command, TokenCommand::try_new)?)
             .paused(
                 paused
                     .map(|reason| reason.parse::<PauseReason>())
@@ -780,7 +766,12 @@ impl DeliveryQueue for SqliteStore {
 
     fn keep_issue(&self, delivery: &DueDelivery, found: &FoundIssue) -> Result<(), ConfigError> {
         self.write(|conn| {
+            let connection = delivery.connection();
             conn.execute(KEEP_ISSUE, named_params! {
+                ":kind": connection.tracker().kind().to_string(),
+                ":site": connection.tracker().site().map(AsRef::<str>::as_ref),
+                ":team": connection.team().as_ref(),
+                ":command": connection.token_command().as_ref(),
                 ":project": TrackerRows::of(conn, delivery.entry().project())?.project,
                 ":todo": delivery.link().todo().as_ref(),
                 ":issue": delivery.link().issue().as_ref(),
@@ -1333,6 +1324,12 @@ mod tests {
             .link_issue(&shop.root, &id, &issue("SHOP-1"))
             .unwrap();
         assert!(!shop.store.is_wanted(&old).unwrap());
+        let found = FoundIssue::builder()
+            .id(issue_id())
+            .url(IssueUrl::try_new("https://acme.atlassian.net/browse/SHOP-1").unwrap())
+            .build();
+        shop.store.keep_issue(&old, &found).unwrap();
+        assert_eq!(*shop.due().unwrap().link().found(), None);
         assert!(
             !shop
                 .store
@@ -1361,6 +1358,16 @@ mod tests {
                 .unwrap();
             assert!(shop.store.due_delivery(&shop.root, epoch_now()).is_err());
         }
+
+        let shop = Shop::new();
+        shop.store
+            .connect_tracker(&shop.root, &jira_connection("acme.atlassian.net", "SHOP"))
+            .unwrap();
+        Connection::open(database(&shop.scratch))
+            .unwrap()
+            .execute("UPDATE trackers SET site = 'ACME.atlassian.net'", [])
+            .unwrap();
+        assert!(shop.store.tracker(&shop.root).is_err());
     }
 
     /// An issue that came under another key is known by the tracker's id for

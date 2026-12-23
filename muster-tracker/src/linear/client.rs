@@ -1,7 +1,7 @@
 use muster_domain::{
     coordination::{
-        CommentId, FoundIssue, IssueReference, IssueUrl, NewComment, TeamKey, TrackedIssue,
-        TrackerFailure, TrackerIssueId, TrackerToken,
+        CommentId, IssueReference, NewComment, SoughtComments, TrackedIssue, TrackerFailure,
+        TrackerIssueId, TrackerToken,
     },
     port::IssueTracker,
 };
@@ -9,7 +9,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{answer::LinearAnswer, markdown::comment_body};
-use crate::http::HttpClient;
+use crate::{
+    described_issue::{DescribedIssue, ODD_ISSUE},
+    http::HttpClient,
+};
 
 /// Where Linear's API answers.
 const ENDPOINT: &str = "https://api.linear.app/graphql";
@@ -25,8 +28,6 @@ const COMMENT_QUERY: &str = "query Comment($id: String!) { comment(id: $id) { id
 /// Adds a comment.
 const COMMENT_MUTATION: &str = "\
 mutation Comment($input: CommentCreateInput!) { commentCreate(input: $input) { success } }";
-/// Why an issue whose id, team or address is out of form is refused.
-const ODD_ISSUE: &str = "it described the issue in a form muster does not read";
 /// Why a comment Linear says it did not add is refused.
 const NOT_ADDED: &str = "it did not add the comment";
 
@@ -130,27 +131,43 @@ impl Linear {
     }
 }
 
+impl Linear {
+    /// Whether the comment `id` is on `issue`. Linear answers an id no
+    /// comment has with an error, so a refusal means there is none.
+    ///
+    /// # Errors
+    /// Returns a [`TrackerFailure`] when Linear cannot say.
+    fn holds(
+        &self,
+        token: &TrackerToken,
+        issue: &TrackerIssueId,
+        id: &CommentId,
+    ) -> Result<bool, TrackerFailure> {
+        match self.ask::<CommentData>(token, COMMENT_QUERY, &json!({ "id": id.as_ref() })) {
+            Ok(found) => Ok(found.comment.is_some_and(|comment| {
+                comment.id == id.as_ref() && comment.issue_id.as_deref() == Some(issue.as_ref())
+            })),
+            Err(TrackerFailure::Refused(_)) => Ok(false),
+            Err(failure) => Err(failure),
+        }
+    }
+}
+
 impl TryFrom<IssueAnswer> for TrackedIssue {
     type Error = TrackerFailure;
 
     /// Refuses an id, a team or an address out of form, and an address that
     /// is not Linear's own.
     fn try_from(answer: IssueAnswer) -> Result<Self, TrackerFailure> {
-        let odd = TrackerFailure::Refused(ODD_ISSUE.to_string());
         if !answer.url.starts_with(ISSUE_ADDRESS) {
-            return Err(odd);
+            return Err(TrackerFailure::Refused(ODD_ISSUE.to_string()));
         }
-        match (
-            TrackerIssueId::try_new(answer.id),
-            IssueUrl::try_new(answer.url),
-            TeamKey::try_new(answer.team.key),
-        ) {
-            (Ok(id), Ok(url), Ok(team)) => Ok(TrackedIssue::builder()
-                .found(FoundIssue::builder().id(id).url(url).build())
-                .team(team)
-                .build()),
-            _ => Err(odd),
-        }
+        DescribedIssue::builder()
+            .id(answer.id)
+            .url(answer.url)
+            .team(answer.team.key)
+            .build()
+            .try_into()
     }
 }
 
@@ -181,21 +198,17 @@ impl IssueTracker for &Linear {
         }
     }
 
-    /// Linear answers an id no comment has with an error, so a refusal means
-    /// there is none.
-    fn has_comment(
+    fn has_any(
         &self,
         token: &TrackerToken,
-        issue: &TrackerIssueId,
-        id: &CommentId,
+        sought: &SoughtComments,
     ) -> Result<bool, TrackerFailure> {
-        match self.ask::<CommentData>(token, COMMENT_QUERY, &json!({ "id": id.as_ref() })) {
-            Ok(found) => Ok(found.comment.is_some_and(|comment| {
-                comment.id == id.as_ref() && comment.issue_id.as_deref() == Some(issue.as_ref())
-            })),
-            Err(TrackerFailure::Refused(_)) => Ok(false),
-            Err(failure) => Err(failure),
+        for id in sought.ids() {
+            if self.holds(token, sought.issue(), id)? {
+                return Ok(true);
+            }
         }
+        Ok(false)
     }
 }
 
@@ -205,7 +218,7 @@ mod tests {
 
     use muster_domain::{
         coordination::{IssueKey, testing::decision},
-        value::ProjectRoot,
+        value::{EpochSeconds, ProjectRoot},
     };
 
     use super::*;
@@ -224,6 +237,15 @@ mod tests {
     /// The issue comments are looked for on.
     fn issue() -> TrackerIssueId {
         TrackerIssueId::try_new("issue-uuid").unwrap()
+    }
+
+    /// The comment `id`, looked for on the issue.
+    fn sought(id: &CommentId) -> SoughtComments {
+        SoughtComments::builder()
+            .issue(issue())
+            .ids(vec![id.clone()])
+            .since(EpochSeconds::new(1))
+            .build()
     }
 
     /// A comment carrying a decision that says `text`.
@@ -316,7 +338,7 @@ mod tests {
                 json!({ "data": { "comment": { "id": id.as_ref(), "issueId": held_by } } });
             let fake = FakeServer::answering(200, &answer.to_string());
             assert_eq!(
-                (&Linear::at(fake.endpoint())).has_comment(&token(), &issue(), &id),
+                (&Linear::at(fake.endpoint())).has_any(&token(), &sought(&id)),
                 Ok(found)
             );
         }
@@ -331,7 +353,7 @@ mod tests {
             r#"{"errors":[{"message":"Entity not found","extensions":{"type":"invalid input"}}]}"#,
         );
         assert_eq!(
-            (&Linear::at(missing.endpoint())).has_comment(&token(), &issue(), &id),
+            (&Linear::at(missing.endpoint())).has_any(&token(), &sought(&id)),
             Ok(false)
         );
         let forbidden = r#"{"errors":[{"message":"no","extensions":{"type":"forbidden"}}]}"#;
@@ -339,7 +361,7 @@ mod tests {
             let fake = FakeServer::answering(status, body);
             assert!(
                 (&Linear::at(fake.endpoint()))
-                    .has_comment(&token(), &issue(), &id)
+                    .has_any(&token(), &sought(&id))
                     .is_err(),
                 "{status} {body}"
             );

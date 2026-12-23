@@ -16,6 +16,13 @@ const LABEL_MAX_CHARS: usize = 63;
 )]
 pub struct JiraSite(String);
 
+impl JiraSite {
+    /// The address of the site, with no slash at its end.
+    pub fn address(&self) -> String {
+        format!("{HTTPS}{self}")
+    }
+}
+
 /// The host in `site`, which may be written as an address.
 fn bare_host(site: String) -> String {
     let site = site.trim().to_ascii_lowercase();

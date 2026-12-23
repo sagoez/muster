@@ -17,6 +17,9 @@ const NANOS_PER_MILLI: u128 = 1_000_000;
 /// What a stored author is called in a refusal.
 pub(crate) const AUTHOR: &str = "author";
 
+/// Why a stored value that does not read as its type is refused.
+pub(crate) const OUT_OF_FORM: &str = "it is not in the form muster writes";
+
 /// What a stored value is called in a refusal.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Field<'a>(pub(crate) &'a str);
@@ -35,6 +38,22 @@ impl Field<'_> {
     /// Rust type: the reason is the plain sentence its [`Refusal`] reads as.
     pub(crate) fn refused(self, error: &impl Refusal) -> ConfigError {
         self.corrupt(error.reason())
+    }
+
+    /// What the text `stored` reads as through `read`, once it is seen to be
+    /// just as muster writes it, since statements compare the stored text.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::CorruptRow`] when it is not.
+    pub(crate) fn as_written<T: AsRef<str>, E>(
+        self,
+        stored: &str,
+        read: impl FnOnce(String) -> Result<T, E>,
+    ) -> Result<T, ConfigError> {
+        read(stored.to_string())
+            .ok()
+            .filter(|read| read.as_ref() == stored)
+            .ok_or_else(|| self.corrupt(OUT_OF_FORM))
     }
 
     /// `value` as the integer SQLite stores.

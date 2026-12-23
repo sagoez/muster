@@ -1,11 +1,23 @@
-use crate::coordination::{JiraSite, TrackerKind, TrackerRefusal};
+use strum::{Display, EnumDiscriminants, EnumIter, EnumMessage, EnumString};
 
-/// An issue tracker and where it answers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+use crate::coordination::{JiraSite, TrackerRefusal};
+
+/// An issue tracker a project's ledger can be sent to, and where it answers.
+/// A [`TrackerKind`] says which it is, and its message is the name people know
+/// it by.
+#[derive(Clone, Debug, PartialEq, Eq, EnumDiscriminants)]
+#[strum_discriminants(
+    name(TrackerKind),
+    vis(pub),
+    derive(Hash, Display, EnumString, EnumIter, EnumMessage),
+    strum(serialize_all = "kebab-case")
+)]
 pub enum Tracker {
     /// Linear, which has one address.
+    #[strum_discriminants(strum(message = "Linear"))]
     Linear,
     /// Jira Cloud, at one site.
+    #[strum_discriminants(strum(message = "Jira"))]
     Jira(JiraSite),
 }
 
@@ -26,10 +38,7 @@ impl Tracker {
 
     /// Which tracker it is.
     pub fn kind(&self) -> TrackerKind {
-        match self {
-            Self::Linear => TrackerKind::Linear,
-            Self::Jira(_) => TrackerKind::Jira,
-        }
+        self.into()
     }
 
     /// The site it answers at, for one that has several.
@@ -38,5 +47,12 @@ impl Tracker {
             Self::Linear => None,
             Self::Jira(site) => Some(site),
         }
+    }
+}
+
+impl TrackerKind {
+    /// The name people know it by.
+    pub fn name(self) -> &'static str {
+        self.get_message().unwrap_or_default()
     }
 }

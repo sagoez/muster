@@ -19,9 +19,9 @@ use crate::cli::{
     },
     rows::report::Report,
     transfer::{
-        coordination::coordination,
+        coordination::CoordinationState,
         coordination_command::CoordinationCommand,
-        export::{Exported, export_rows},
+        export::Exported,
         import::{ImportEdit, StackRead},
     },
 };
@@ -89,7 +89,11 @@ impl Dispatcher<'_> {
             },
         };
         self.with_root(json, CommandName::Coordination, |store, root| {
-            coordination(command, store, root)
+            CoordinationState::builder()
+                .store(store)
+                .project(root)
+                .build()
+                .run(command)
         });
     }
 
@@ -112,7 +116,7 @@ impl Dispatcher<'_> {
             Ok(Exported::Written(view)) => {
                 let presenter = Presenter::detect(json);
                 print_result(json, &view, |view| {
-                    written(presenter.show(&export_rows(view)))
+                    written(presenter.show(&Report::from(view)))
                 });
             },
             Err(error) => fail_command(json, &error),

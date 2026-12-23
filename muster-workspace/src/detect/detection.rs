@@ -1,65 +1,64 @@
 use std::collections::{HashMap, HashSet};
 
-use muster_domain::value::{ProcessName, ProjectRoot};
+use muster_domain::value::ProcessName;
 
-use super::{
-    candidate::Candidate, compose, justfile, makefile, package_json, procfile,
-    source_file::new_name,
-};
+use super::{candidate::Candidate, source_folder::SourceFolder};
 
-/// Every candidate the files under `root` offer, by source in a fixed order,
-/// leaving out each name `taken` says the project already has. A name
-/// offered by two sources is offered as `<source>-<name>` from each, and a
-/// name a source repeats is offered once.
-pub fn detect(root: &ProjectRoot, taken: impl Fn(&ProcessName) -> bool) -> Vec<Candidate> {
-    let root = root.as_ref();
-    let found: Vec<Candidate> = [
-        package_json::detect(root),
-        procfile::detect(root),
-        justfile::detect(root),
-        makefile::detect(root),
-        compose::detect(root),
-    ]
-    .into_iter()
-    .flat_map(first_of_each_name)
-    .filter(|candidate| !taken(candidate.name()))
-    .collect();
-    let mut sources: HashMap<String, usize> = HashMap::new();
-    for candidate in &found {
-        *sources.entry(candidate.name().key()).or_default() += 1;
+impl SourceFolder<'_> {
+    /// Every candidate its files offer, by source in a fixed order, leaving
+    /// out each name `taken` says the project already has. A name
+    /// offered by two sources is offered as `<source>-<name>` from each, and a
+    /// name a source repeats is offered once.
+    pub fn candidates(self, taken: impl Fn(&ProcessName) -> bool) -> Vec<Candidate> {
+        let found: Vec<Candidate> = [
+            self.package_scripts(),
+            self.procfile_processes(),
+            self.just_recipes(),
+            self.make_targets(),
+            self.compose_stack(),
+        ]
+        .into_iter()
+        .flat_map(Self::first_of_each_name)
+        .filter(|candidate| !taken(candidate.name()))
+        .collect();
+        let mut sources: HashMap<String, usize> = HashMap::new();
+        for candidate in &found {
+            *sources.entry(candidate.name().key()).or_default() += 1;
+        }
+        found
+            .into_iter()
+            .filter_map(|candidate| {
+                if sources
+                    .get(&candidate.name().key())
+                    .copied()
+                    .unwrap_or_default()
+                    < 2
+                {
+                    return Some(candidate);
+                }
+                let renamed = format!("{}-{}", candidate.source(), candidate.name());
+                Candidate::new_name(&renamed)
+                    .filter(|name| !taken(name))
+                    .map(|name| candidate.with_name(name))
+            })
+            .collect()
     }
-    found
-        .into_iter()
-        .filter_map(|candidate| {
-            if sources
-                .get(&candidate.name().key())
-                .copied()
-                .unwrap_or_default()
-                < 2
-            {
-                return Some(candidate);
-            }
-            let renamed = format!("{}-{}", candidate.source(), candidate.name());
-            new_name(&renamed)
-                .filter(|name| !taken(name))
-                .map(|name| candidate.with_name(name))
-        })
-        .collect()
-}
 
-/// `candidates` of one source with a repeated name kept once, first wins.
-fn first_of_each_name(candidates: Vec<Candidate>) -> Vec<Candidate> {
-    let mut seen = HashSet::new();
-    candidates
-        .into_iter()
-        .filter(|candidate| seen.insert(candidate.name().key()))
-        .collect()
+    /// `candidates` of one source with a repeated name kept once, first wins.
+    fn first_of_each_name(candidates: Vec<Candidate>) -> Vec<Candidate> {
+        let mut seen = HashSet::new();
+        candidates
+            .into_iter()
+            .filter(|candidate| seen.insert(candidate.name().key()))
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
+    use muster_domain::value::ProjectRoot;
     use tempfile::TempDir;
 
     use super::*;
@@ -83,7 +82,8 @@ mod tests {
         fs::write(dir.path().join("justfile"), "dev:\n    cargo run\n").unwrap();
         fs::write(dir.path().join("compose.yaml"), "services: {}\n").unwrap();
 
-        let found: Vec<(String, DetectSource)> = detect(&root(&dir), |_| false)
+        let found: Vec<(String, DetectSource)> = SourceFolder(root(&dir).as_ref())
+            .candidates(|_| false)
             .iter()
             .map(|candidate| (candidate.name().to_string(), candidate.source()))
             .collect();
@@ -109,7 +109,8 @@ mod tests {
         fs::write(dir.path().join("Procfile"), "dev: other\nlint: x\n").unwrap();
         let taken = ["dev", "procfile-lint"];
 
-        let found: Vec<String> = detect(&root(&dir), |name| taken.contains(&name.as_ref()))
+        let found: Vec<String> = SourceFolder(root(&dir).as_ref())
+            .candidates(|name| taken.contains(&name.as_ref()))
             .iter()
             .map(|candidate| candidate.name().to_string())
             .collect();
@@ -124,7 +125,8 @@ mod tests {
         fs::write(dir.path().join("Procfile"), "web: puma\nworker: sidekiq\n").unwrap();
         fs::write(dir.path().join("Procfile.dev"), "web: rails s\n").unwrap();
 
-        let found: Vec<(String, String)> = detect(&root(&dir), |_| false)
+        let found: Vec<(String, String)> = SourceFolder(root(&dir).as_ref())
+            .candidates(|_| false)
             .iter()
             .map(|candidate| {
                 (
@@ -150,7 +152,7 @@ mod tests {
         )
         .unwrap();
 
-        let found = detect(&root(&dir), |_| false);
+        let found = SourceFolder(root(&dir).as_ref()).candidates(|_| false);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].command().as_ref(), "npm run dev");
     }
@@ -158,6 +160,10 @@ mod tests {
     /// An empty folder offers nothing.
     #[test]
     fn an_empty_folder_offers_nothing() {
-        assert!(detect(&root(&TempDir::new().unwrap()), |_| false).is_empty());
+        assert!(
+            SourceFolder(root(&TempDir::new().unwrap()).as_ref())
+                .candidates(|_| false)
+                .is_empty()
+        );
     }
 }

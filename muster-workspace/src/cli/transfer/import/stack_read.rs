@@ -19,7 +19,7 @@ use crate::{
         command_line::invocation::Invocation, failure::error::CliError,
         transfer::stack_path::StackPath,
     },
-    exchange::{EntryError, ExchangeError, read_stack_file},
+    exchange::{EntryError, ExchangeError, StackFile},
 };
 
 /// Names stdin as the file read.
@@ -66,7 +66,7 @@ impl StackRead {
             path: path.clone(),
             source,
         })?;
-        let processes = read_stack_file(&text)
+        let processes = StackFile::read(&text)
             .and_then(|processes| Self::stay_inside(target.root(), processes))
             .map_err(|source| CliError::StackFile { path, source })?;
         Ok(Self::builder().target(target).processes(processes).build())

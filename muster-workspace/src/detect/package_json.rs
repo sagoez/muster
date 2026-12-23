@@ -1,21 +1,19 @@
-use std::path::Path;
-
 use serde_json::Value;
 
 use super::{
-    candidate::Candidate,
-    detect_source::DetectSource,
-    source_file::{any_exists, candidate, read_first, shell_word, suggested},
+    candidate::Candidate, detect_source::DetectSource, shell_word::ShellWord,
+    source_folder::SourceFolder, suggested_names::SuggestedNames,
 };
 
 /// The file the scripts are read from.
 const PACKAGE_JSON: &str = "package.json";
 /// The key holding the scripts.
 const SCRIPTS_KEY: &str = "scripts";
-/// Scripts suggested by name.
-const SUGGESTED: &[&str] = &["dev", "start", "serve", "watch"];
-/// Scripts suggested by prefix.
-const SUGGESTED_PREFIXES: &[&str] = &["dev:", "watch:"];
+/// Scripts suggested by name or prefix.
+const SUGGESTED: SuggestedNames = SuggestedNames {
+    words: &["dev", "start", "serve", "watch"],
+    prefixes: &["dev:", "watch:"],
+};
 /// Each package manager, after the lockfiles that mark it; npm when none.
 const LOCKFILES: &[(&[&str], &str)] = &[
     (&["pnpm-lock.yaml"], "pnpm"),
@@ -27,33 +25,35 @@ const DEFAULT_MANAGER: &str = "npm";
 /// The package manager's subcommand that runs a script.
 const RUN_WORD: &str = "run";
 
-/// One candidate per `scripts` entry of `package.json`, run through the
-/// package manager its lockfile names.
-pub fn detect(root: &Path) -> Vec<Candidate> {
-    let Some(text) = read_first(root, &[PACKAGE_JSON]) else {
-        return Vec::new();
-    };
-    let Ok(Value::Object(package)) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    let Some(Value::Object(scripts)) = package.get(SCRIPTS_KEY) else {
-        return Vec::new();
-    };
-    let manager = LOCKFILES
-        .iter()
-        .find(|(files, _)| any_exists(root, files))
-        .map_or(DEFAULT_MANAGER, |(_, manager)| manager);
-    scripts
-        .keys()
-        .filter_map(|script| {
-            candidate(
-                script,
-                &format!("{manager} {RUN_WORD} {}", shell_word(script)),
-                DetectSource::PackageJson,
-                suggested(script, SUGGESTED, SUGGESTED_PREFIXES),
-            )
-        })
-        .collect()
+impl SourceFolder<'_> {
+    /// One candidate per `scripts` entry of `package.json`, run through the
+    /// package manager its lockfile names.
+    pub fn package_scripts(self) -> Vec<Candidate> {
+        let Some(text) = self.read_first(&[PACKAGE_JSON]) else {
+            return Vec::new();
+        };
+        let Ok(Value::Object(package)) = serde_json::from_str::<Value>(&text) else {
+            return Vec::new();
+        };
+        let Some(Value::Object(scripts)) = package.get(SCRIPTS_KEY) else {
+            return Vec::new();
+        };
+        let manager = LOCKFILES
+            .iter()
+            .find(|(files, _)| self.any_exists(files))
+            .map_or(DEFAULT_MANAGER, |(_, manager)| manager);
+        scripts
+            .keys()
+            .filter_map(|script| {
+                Candidate::offered(
+                    DetectSource::PackageJson,
+                    script,
+                    &format!("{manager} {RUN_WORD} {}", ShellWord(script)),
+                )
+                .map(|candidate| candidate.with_suggested(SUGGESTED.suggest(script)))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -90,7 +90,7 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("pnpm-lock.yaml"), "").unwrap();
 
-        let mut found = summary(&detect(dir.path()));
+        let mut found = summary(&SourceFolder(dir.path()).package_scripts());
         found.sort();
         assert_eq!(found, vec![
             ("build".to_string(), "pnpm run build".to_string(), false),
@@ -109,12 +109,10 @@ mod tests {
             r#"{"scripts": {"start": "node ."}}"#,
         )
         .unwrap();
-        assert_eq!(summary(&detect(dir.path())), vec![(
-            "start".to_string(),
-            "npm run start".to_string(),
-            true
-        )]);
+        assert_eq!(summary(&SourceFolder(dir.path()).package_scripts()), vec![
+            ("start".to_string(), "npm run start".to_string(), true)
+        ]);
         fs::write(dir.path().join(PACKAGE_JSON), "not json").unwrap();
-        assert!(detect(dir.path()).is_empty());
+        assert!(SourceFolder(dir.path()).package_scripts().is_empty());
     }
 }

@@ -1,15 +1,15 @@
-use std::path::Path;
-
 use super::{
-    candidate::Candidate,
-    detect_source::DetectSource,
-    source_file::{candidate, read_first, shell_word, suggested},
+    candidate::Candidate, detect_source::DetectSource, shell_word::ShellWord,
+    source_folder::SourceFolder, suggested_names::SuggestedNames,
 };
 
 /// The justfile names `just` looks for.
 const JUSTFILES: &[&str] = &["justfile", "Justfile", ".justfile"];
 /// Recipes suggested by name.
-const SUGGESTED: &[&str] = &["dev", "serve", "watch", "start", "run"];
+const SUGGESTED: SuggestedNames = SuggestedNames {
+    words: &["dev", "serve", "watch", "start", "run"],
+    prefixes: &[],
+};
 /// The program that runs a recipe.
 const JUST: &str = "just";
 /// Marks a recipe that does not echo its lines.
@@ -33,80 +33,89 @@ const PRIVATE_PREFIX: char = '_';
 /// Opens a comment line.
 const COMMENT: char = '#';
 
-/// One candidate per public recipe header at column 0 of the justfile: none
-/// marked `[private]` or named with a leading `_`.
-pub fn detect(root: &Path) -> Vec<Candidate> {
-    let Some(text) = read_first(root, JUSTFILES) else {
-        return Vec::new();
-    };
-    let mut private = false;
-    let mut recipes = Vec::new();
-    for line in text.lines() {
-        if let Some(attributes) = attributes(line) {
-            private |= attributes.contains(&PRIVATE_ATTRIBUTE);
-            continue;
-        }
-        if line.trim().is_empty() || line.starts_with(COMMENT) {
-            continue;
-        }
-        if let Some(name) = recipe(line)
-            && !private
-            && !name.starts_with(PRIVATE_PREFIX)
-        {
-            recipes.push(name);
-        }
-        private = false;
+/// A line of a justfile.
+#[derive(Clone, Copy, Debug)]
+struct JustfileLine<'a>(&'a str);
+
+impl<'a> JustfileLine<'a> {
+    /// The names of the attributes a `[name, name(argument)]` line gives the
+    /// item after it, or none for any other line.
+    fn attributes(self) -> Option<Vec<&'a str>> {
+        let inside = self
+            .0
+            .strip_prefix(ATTRIBUTES_OPEN)?
+            .trim_end()
+            .strip_suffix(ATTRIBUTES_CLOSE)?;
+        Some(
+            inside
+                .split(ATTRIBUTE_SEPARATOR)
+                .map(|attribute| {
+                    attribute
+                        .split(ATTRIBUTE_ARGUMENTS)
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                })
+                .collect(),
+        )
     }
-    recipes
-        .into_iter()
-        .filter_map(|name| {
-            candidate(
-                name,
-                &format!("{JUST} {}", shell_word(name)),
-                DetectSource::Justfile,
-                suggested(name, SUGGESTED, &[]),
-            )
-        })
-        .collect()
+
+    /// The recipe a line declares: a name at column 0, optionally quiet, then
+    /// parameters and a colon that does not start an assignment.
+    fn recipe(self) -> Option<&'a str> {
+        let header = self.0.strip_prefix(QUIET_PREFIX).unwrap_or(self.0);
+        let first = header.chars().next()?;
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+        let (before, after) = header.split_once(HEADER_END)?;
+        if after.starts_with(ASSIGNMENT) {
+            return None;
+        }
+        let name = before.split_whitespace().next()?;
+        name.chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+            .then_some(name)
+    }
 }
 
-/// The names of the attributes a `[name, name(argument)]` line gives the
-/// item after it, or none for any other line.
-fn attributes(line: &str) -> Option<Vec<&str>> {
-    let inside = line
-        .strip_prefix(ATTRIBUTES_OPEN)?
-        .trim_end()
-        .strip_suffix(ATTRIBUTES_CLOSE)?;
-    Some(
-        inside
-            .split(ATTRIBUTE_SEPARATOR)
-            .map(|attribute| {
-                attribute
-                    .split(ATTRIBUTE_ARGUMENTS)
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
+impl SourceFolder<'_> {
+    /// One candidate per public recipe header at column 0 of the justfile: none
+    /// marked `[private]` or named with a leading `_`.
+    pub fn just_recipes(self) -> Vec<Candidate> {
+        let Some(text) = self.read_first(JUSTFILES) else {
+            return Vec::new();
+        };
+        let mut private = false;
+        let mut recipes = Vec::new();
+        for line in text.lines() {
+            if let Some(attributes) = JustfileLine(line).attributes() {
+                private |= attributes.contains(&PRIVATE_ATTRIBUTE);
+                continue;
+            }
+            if line.trim().is_empty() || line.starts_with(COMMENT) {
+                continue;
+            }
+            if let Some(name) = JustfileLine(line).recipe()
+                && !private
+                && !name.starts_with(PRIVATE_PREFIX)
+            {
+                recipes.push(name);
+            }
+            private = false;
+        }
+        recipes
+            .into_iter()
+            .filter_map(|name| {
+                Candidate::offered(
+                    DetectSource::Justfile,
+                    name,
+                    &format!("{JUST} {}", ShellWord(name)),
+                )
+                .map(|candidate| candidate.with_suggested(SUGGESTED.suggest(name)))
             })
-            .collect(),
-    )
-}
-
-/// The recipe a line declares: a name at column 0, optionally quiet, then
-/// parameters and a colon that does not start an assignment.
-fn recipe(line: &str) -> Option<&str> {
-    let header = line.strip_prefix(QUIET_PREFIX).unwrap_or(line);
-    let first = header.chars().next()?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return None;
+            .collect()
     }
-    let (before, after) = header.split_once(HEADER_END)?;
-    if after.starts_with(ASSIGNMENT) {
-        return None;
-    }
-    let name = before.split_whitespace().next()?;
-    name.chars()
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
-        .then_some(name)
 }
 
 #[cfg(test)]
@@ -128,7 +137,8 @@ mod tests {
         )
         .unwrap();
 
-        let found: Vec<(String, String, bool)> = detect(dir.path())
+        let found: Vec<(String, String, bool)> = SourceFolder(dir.path())
+            .just_recipes()
             .iter()
             .map(|candidate| {
                 (
@@ -156,7 +166,8 @@ mod tests {
         )
         .unwrap();
 
-        let found: Vec<String> = detect(dir.path())
+        let found: Vec<String> = SourceFolder(dir.path())
+            .just_recipes()
             .iter()
             .map(|candidate| candidate.name().to_string())
             .collect();

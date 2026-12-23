@@ -12,6 +12,7 @@ use muster::{
     manifest_files::ManifestFiles,
     metrics::SysinfoMetrics,
     notifier::DesktopNotifier,
+    pause_notice::DesktopPauseNotice,
     port_occupants::OsPortOccupants,
     shell::ShellFiles,
     worktrees::GitWorktrees,
@@ -43,10 +44,11 @@ use muster_protocol::{
     service::{ServiceVersion, endpoint},
 };
 use muster_service::{
-    HolderRunner, ProjectPorts, ServiceDeps, ServiceError, ServiceRuntime, Singleton, WakeDeps,
-    redirect_stderr,
+    HolderRunner, ProjectPorts, ServiceDeps, ServiceError, ServiceRuntime, Singleton, TrackerDeps,
+    WakeDeps, redirect_stderr,
 };
 use muster_store::{DATABASE_FILE, ExistingDatabase, SqliteStore};
+use muster_tracker::{Linear, ShellToken};
 use muster_web::{ViewDeps, ViewServer, WebError};
 use signal_hook::{
     consts::{SIGHUP, SIGTERM},
@@ -297,6 +299,7 @@ impl CliPorts for LocalPorts {
         let store = SqliteStore::open_default()?;
         let recorder_store = SqliteStore::open_default()?;
         let wake_store = SqliteStore::open_default()?;
+        let tracker_store = SqliteStore::open_default()?;
         let binary = env::current_exe()?;
         let launcher = ExecHolderLauncher::builder()
             .binary(binary.clone())
@@ -328,6 +331,14 @@ impl CliPorts for LocalPorts {
                         Arc::new(NoWakeRetry),
                     )))
                     .mailbox(Arc::new(wake_store))
+                    .build(),
+            ))
+            .trackers(Some(
+                TrackerDeps::builder()
+                    .queue(Arc::new(tracker_store.clone()))
+                    .tracker(Arc::new(Linear::default()))
+                    .tokens(Arc::new(ShellToken))
+                    .pauses(Arc::new(DesktopPauseNotice::new(Arc::new(tracker_store))))
                     .build(),
             ))
             .exit_signals(Some(Signals::new(SERVICE_EXIT_SIGNALS)?))

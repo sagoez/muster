@@ -173,6 +173,7 @@ impl Fixture {
                 .listening(None)
                 .shells(Arc::new(shells))
                 .wakes(None)
+                .trackers(None)
                 .exit_signals(None)
                 .build();
             ServiceRuntime::run(singleton, deps)

@@ -17,6 +17,7 @@ pub mod mail_notice;
 pub mod manifest_files;
 pub mod metrics;
 pub mod notifier;
+pub mod pause_notice;
 pub mod port_occupants;
 pub mod process_tree;
 pub mod shell;

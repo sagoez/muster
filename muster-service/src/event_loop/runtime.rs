@@ -75,6 +75,7 @@ use crate::{
     supervisor::{
         HolderScreen, ScreenReply, SpawnGeneration, StaleRelease, Supervisor, SupervisorDeps,
     },
+    tracking::{LedgerSender, SendSchedule},
     wake::{RetrySchedule, WakeRetrier},
 };
 
@@ -218,6 +219,8 @@ pub struct ServiceRuntime {
     /// Retries the wake of agents that were mid-turn when mail arrived;
     /// absent where nothing wakes agents.
     wake_retrier: Option<WakeRetrier>,
+    /// Sends ledgers to their trackers for as long as the service runs.
+    _ledger_sender: Option<LedgerSender>,
     /// When the known shells are next checked.
     sweep_deadline: Instant,
     /// Notes for each shell found after its report was answered.
@@ -312,6 +315,7 @@ impl ServiceRuntime {
             listening,
             shells,
             wakes,
+            trackers,
             exit_signals: _,
         } = deps;
         let notices = Notices::shared(Some(endpoint::log_path(state_dir)));
@@ -342,6 +346,9 @@ impl ServiceRuntime {
             ports_deadline: Instant::now(),
             usage_sampler: metrics.map(UsageSampler::new),
             shell_sweeper: ShellSweeper::spawn(Arc::clone(&shells), events.clone()),
+            _ledger_sender: trackers.map(|trackers| {
+                LedgerSender::spawn(trackers, Arc::clone(&notices), SendSchedule::service())
+            }),
             wake_retrier: wakes.map(|wakes| WakeRetrier::spawn(wakes, RetrySchedule::service())),
             shells,
             occupancy: Occupancy::new(),

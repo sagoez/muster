@@ -15,11 +15,12 @@ use rusqlite::{Connection, named_params};
 
 use crate::{
     coordination::{
-        coordination_rows::{find_todo, project_todos},
-        mail_rows::{MessageRow, bare_sender, see, store_message},
+        coordination_rows::EntryRows,
+        mail_rows::{MailRows, MessageRow},
         notice_reason::NoticeReason,
     },
-    sqlite_store::{count_param, db_error, epoch_param, refused},
+    sql::{BindInteger, Field},
+    store_error::StoreError,
 };
 
 /// The ids of the todos of `:project` someone waits on.
@@ -50,207 +51,229 @@ const UNDO_NOTICES: &str = "ROLLBACK TO todo_notices; RELEASE todo_notices";
 /// What a stored waiter or waited todo is called in a refusal.
 const WAITED_TODO: &str = "waited todo id";
 
-/// The project and writer every notice of one todo write shares.
+/// The writer and time every notice of one todo write shares.
 #[derive(Clone, Copy)]
 pub(super) struct NoticeScope<'a> {
-    /// The row id of the project written.
-    pub(super) project_id: i64,
     /// Who made the write, whom the notices are from.
     pub(super) by: &'a Author,
     /// When the write was made.
     pub(super) now: EpochSeconds,
 }
 
-/// The notices `work` stores, run in a savepoint so a failure undoes them
-/// alone and leaves their waits standing, answering none: a notice never
-/// fails the todo write it rides on.
-pub(super) fn noticed(
-    conn: &Connection,
-    work: impl FnOnce(&Connection) -> Result<Vec<Notice>, ConfigError>,
-) -> Vec<Notice> {
-    if conn.execute_batch(OPEN_NOTICES).is_err() {
-        return Vec::new();
-    }
-    match work(conn).and_then(|notices| {
-        conn.execute_batch(KEEP_NOTICES).map_err(db_error)?;
-        Ok(notices)
-    }) {
-        Ok(notices) => notices,
-        Err(_) => {
-            let _ = conn.execute_batch(UNDO_NOTICES);
-            Vec::new()
-        },
-    }
-}
-
-/// Tells the waiters of every todo of the scope's project that can now be
-/// claimed, or is finished, and drops their waits.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the todos or waits cannot be read or a
-/// notice cannot be written.
-pub(super) fn notify_waiters(
-    conn: &Connection,
-    scope: NoticeScope<'_>,
-) -> Result<Vec<Notice>, ConfigError> {
-    let waited = waited_todos(conn, scope.project_id)?;
-    if waited.is_empty() {
-        return Ok(Vec::new());
-    }
-    let todos = project_todos(conn, scope.project_id)?;
-    let finished = todos
-        .iter()
-        .filter(|todo| *todo.status() == TodoStatus::Done && waited.contains(todo.id()))
-        .map(|todo| (todo, NoticeReason::Finished));
-    let ready = ready_among(&todos, &waited, scope.now).map(|todo| (todo, NoticeReason::Ready));
-    let mut notices = Vec::new();
-    for (todo, reason) in ready.chain(finished) {
-        notices.extend(notify(conn, scope, todo, reason)?);
-    }
-    Ok(notices)
-}
-
-/// Tells the waiters of `todo` why, and drops their waits.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the waits cannot be taken or a notice
-/// cannot be written.
-pub(super) fn notify(
-    conn: &Connection,
-    scope: NoticeScope<'_>,
-    todo: &Todo,
-    reason: NoticeReason,
-) -> Result<Vec<Notice>, ConfigError> {
-    let waiters: Vec<String> = conn
-        .prepare(TAKE_WAITERS)
-        .and_then(|mut statement| {
-            statement
-                .query_map(
-                    named_params! { ":project": scope.project_id, ":todo": todo.id().as_ref() },
-                    |row| row.get(0),
-                )?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(db_error)?;
-    let sender = bare_sender(scope.by);
-    let body = reason.body(todo.id().as_ref(), todo.title().as_ref(), sender.label());
-    waiters
-        .iter()
-        .filter_map(|name| AgentId::exactly(name))
-        .map(|recipient| {
-            let sent = store_message(
-                conn,
-                &MessageRow::builder()
-                    .sender(&sender)
-                    .recipient(&recipient)
-                    .project_id(Some(scope.project_id))
-                    .body(&body)
-                    .kind(MessageKind::from(reason))
-                    .audience(Audience::One)
-                    .now(scope.now)
-                    .build(),
-                Vec::new(),
-            )?;
-            Ok(Notice::builder().recipient(recipient).sent(sent).build())
-        })
-        .collect()
-}
-
-/// The ids of the todos of `project_id` someone waits on.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the waits cannot be read.
-fn waited_todos(conn: &Connection, project_id: i64) -> Result<HashSet<TodoId>, ConfigError> {
-    let ids: Vec<String> = conn
-        .prepare(WAITED)
-        .and_then(|mut statement| {
-            statement
-                .query_map(named_params! { ":project": project_id }, |row| row.get(0))?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(db_error)?;
-    ids.into_iter()
-        .map(|id| TodoId::try_new(id).map_err(|error| refused(WAITED_TODO, &error)))
-        .collect()
-}
-
-/// Has `agent` wait on the todo `id` of `project_id` at `now`, unless it
-/// is missing, done or claimable already, or the agent waits on as many as
-/// it may.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the todos or waits cannot be read or
-/// written.
-pub(super) fn register(
-    conn: &Connection,
+/// The agents waiting on one project's todos, reached inside one
+/// transaction.
+#[derive(Clone, Copy)]
+pub(super) struct WaiterRows<'a> {
+    /// The transaction every statement runs in.
+    conn: &'a Connection,
+    /// The row id of the project.
     project_id: i64,
-    agent: &AgentId,
-    id: &TodoId,
-    now: EpochSeconds,
-) -> Result<TodoWait, ConfigError> {
-    let Some(todo) = find_todo(conn, project_id, id)? else {
-        return Ok(TodoWait::Missing);
-    };
-    if *todo.status() == TodoStatus::Done {
-        return Ok(TodoWait::Done(todo));
+}
+
+impl<'a> WaiterRows<'a> {
+    /// The rows reached through `conn` of the project `project_id`.
+    pub(super) fn new(conn: &'a Connection, project_id: i64) -> Self {
+        Self { conn, project_id }
     }
-    let only = HashSet::from([id.clone()]);
-    if ready_among(&project_todos(conn, project_id)?, &only, now)
+
+    /// The ids of the todos of the project someone waits on.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the waits cannot be read.
+    fn waited_todos(&self) -> Result<HashSet<TodoId>, ConfigError> {
+        let ids: Vec<String> = self
+            .conn
+            .prepare(WAITED)
+            .and_then(|mut statement| {
+                statement
+                    .query_map(named_params! { ":project": self.project_id }, |row| {
+                        row.get(0)
+                    })?
+                    .collect::<Result<_, _>>()
+            })
+            .map_err(StoreError::sqlite)?;
+        ids.into_iter()
+            .map(|id| TodoId::try_new(id).map_err(|error| Field(WAITED_TODO).refused(&error)))
+            .collect()
+    }
+
+    /// Has `agent` wait on the todo `id` of the project at `now`, unless it
+    /// is missing, done or claimable already, or the agent waits on as many as
+    /// it may.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the todos or waits cannot be read or
+    /// written.
+    pub(super) fn register(
+        &self,
+        agent: &AgentId,
+        id: &TodoId,
+        now: EpochSeconds,
+    ) -> Result<TodoWait, ConfigError> {
+        let Some(todo) = EntryRows::new(self.conn, self.project_id).find_todo(id)? else {
+            return Ok(TodoWait::Missing);
+        };
+        if *todo.status() == TodoStatus::Done {
+            return Ok(TodoWait::Done(todo));
+        }
+        let only = HashSet::from([id.clone()]);
+        if ready_among(
+            &EntryRows::new(self.conn, self.project_id).project_todos()?,
+            &only,
+            now,
+        )
         .next()
         .is_some()
-    {
-        return Ok(TodoWait::Ready(todo));
+        {
+            return Ok(TodoWait::Ready(todo));
+        }
+        let wait = named_params! {
+            ":project": self.project_id,
+            ":todo": id.as_ref(),
+            ":agent": agent.as_ref(),
+        };
+        let waiting: bool = self
+            .conn
+            .query_row(IS_WAITING, wait, |row| row.get(0))
+            .map_err(StoreError::sqlite)?;
+        if waiting {
+            return Ok(TodoWait::Waiting(todo));
+        }
+        let count: i64 = self
+            .conn
+            .query_row(
+                COUNT_WAITS,
+                named_params! { ":agent": agent.as_ref() },
+                |row| row.get(0),
+            )
+            .map_err(StoreError::sqlite)?;
+        if count >= TODO_WAITS_MAX.bound() {
+            return Ok(TodoWait::Full);
+        }
+        MailRows::new(self.conn).see(agent, Some(self.project_id), now)?;
+        self.conn
+            .execute(ADD_WAIT, named_params! {
+                ":project": self.project_id,
+                ":todo": id.as_ref(),
+                ":agent": agent.as_ref(),
+                ":now": now.bound(),
+            })
+            .map_err(StoreError::sqlite)?;
+        Ok(TodoWait::Waiting(todo))
     }
-    let wait = named_params! {
-        ":project": project_id,
-        ":todo": id.as_ref(),
-        ":agent": agent.as_ref(),
-    };
-    let waiting: bool = conn
-        .query_row(IS_WAITING, wait, |row| row.get(0))
-        .map_err(db_error)?;
-    if waiting {
-        return Ok(TodoWait::Waiting(todo));
-    }
-    let count: i64 = conn
-        .query_row(
-            COUNT_WAITS,
-            named_params! { ":agent": agent.as_ref() },
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    if count >= count_param(TODO_WAITS_MAX) {
-        return Ok(TodoWait::Full);
-    }
-    see(conn, agent, Some(project_id), now)?;
-    conn.execute(ADD_WAIT, named_params! {
-        ":project": project_id,
-        ":todo": id.as_ref(),
-        ":agent": agent.as_ref(),
-        ":now": epoch_param(now),
-    })
-    .map_err(db_error)?;
-    Ok(TodoWait::Waiting(todo))
-}
 
-/// Drops `agent`'s wait on the todo `id` of `project_id`, answering
-/// whether there was one.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the wait cannot be written.
-pub(super) fn cancel(
-    conn: &Connection,
-    project_id: i64,
-    agent: &AgentId,
-    id: &TodoId,
-) -> Result<bool, ConfigError> {
-    conn.execute(DROP_WAIT, named_params! {
-        ":project": project_id,
-        ":todo": id.as_ref(),
-        ":agent": agent.as_ref(),
-    })
-    .map(|dropped| dropped > 0)
-    .map_err(db_error)
+    /// Drops `agent`'s wait on the todo `id` of the project, answering
+    /// whether there was one.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the wait cannot be written.
+    pub(super) fn cancel(&self, agent: &AgentId, id: &TodoId) -> Result<bool, ConfigError> {
+        self.conn
+            .execute(DROP_WAIT, named_params! {
+                ":project": self.project_id,
+                ":todo": id.as_ref(),
+                ":agent": agent.as_ref(),
+            })
+            .map(|dropped| dropped > 0)
+            .map_err(StoreError::sqlite)
+    }
+
+    /// The notices `work` stores, run in a savepoint so a failure undoes them
+    /// alone and leaves their waits standing, answering none: a notice never
+    /// fails the todo write it rides on.
+    pub(super) fn noticed(
+        &self,
+        work: impl FnOnce(&Self) -> Result<Vec<Notice>, ConfigError>,
+    ) -> Vec<Notice> {
+        if self.conn.execute_batch(OPEN_NOTICES).is_err() {
+            return Vec::new();
+        }
+        match work(self).and_then(|notices| {
+            self.conn
+                .execute_batch(KEEP_NOTICES)
+                .map_err(StoreError::sqlite)?;
+            Ok(notices)
+        }) {
+            Ok(notices) => notices,
+            Err(_) => {
+                let _ = self.conn.execute_batch(UNDO_NOTICES);
+                Vec::new()
+            },
+        }
+    }
+
+    /// Tells the waiters of every todo of the scope's project that can now be
+    /// claimed, or is finished, and drops their waits.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the todos or waits cannot be read or a
+    /// notice cannot be written.
+    pub(super) fn notify_waiters(
+        &self,
+        scope: NoticeScope<'_>,
+    ) -> Result<Vec<Notice>, ConfigError> {
+        let waited = self.waited_todos()?;
+        if waited.is_empty() {
+            return Ok(Vec::new());
+        }
+        let todos = EntryRows::new(self.conn, self.project_id).project_todos()?;
+        let finished = todos
+            .iter()
+            .filter(|todo| *todo.status() == TodoStatus::Done && waited.contains(todo.id()))
+            .map(|todo| (todo, NoticeReason::Finished));
+        let ready = ready_among(&todos, &waited, scope.now).map(|todo| (todo, NoticeReason::Ready));
+        let mut notices = Vec::new();
+        for (todo, reason) in ready.chain(finished) {
+            notices.extend(self.notify(scope, todo, reason)?);
+        }
+        Ok(notices)
+    }
+
+    /// Tells the waiters of `todo` why, and drops their waits.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the waits cannot be taken or a notice
+    /// cannot be written.
+    pub(super) fn notify(
+        &self,
+        scope: NoticeScope<'_>,
+        todo: &Todo,
+        reason: NoticeReason,
+    ) -> Result<Vec<Notice>, ConfigError> {
+        let waiters: Vec<String> = self
+            .conn
+            .prepare(TAKE_WAITERS)
+            .and_then(|mut statement| {
+                statement
+                    .query_map(
+                        named_params! { ":project": self.project_id, ":todo": todo.id().as_ref() },
+                        |row| row.get(0),
+                    )?
+                    .collect::<Result<_, _>>()
+            })
+            .map_err(StoreError::sqlite)?;
+        let sender = MailRows::bare_sender(scope.by);
+        let body = reason.body(todo.id().as_ref(), todo.title().as_ref(), sender.label());
+        waiters
+            .iter()
+            .filter_map(|name| AgentId::exactly(name))
+            .map(|recipient| {
+                let sent = MailRows::new(self.conn).store_message(
+                    &MessageRow::builder()
+                        .sender(&sender)
+                        .recipient(&recipient)
+                        .project_id(Some(self.project_id))
+                        .body(&body)
+                        .kind(MessageKind::from(reason))
+                        .audience(Audience::One)
+                        .now(scope.now)
+                        .build(),
+                    Vec::new(),
+                )?;
+                Ok(Notice::builder().recipient(recipient).sent(sent).build())
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

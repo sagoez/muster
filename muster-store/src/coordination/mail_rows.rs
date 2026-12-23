@@ -17,14 +17,13 @@ use strum::EnumProperty;
 use typed_builder::TypedBuilder;
 
 use crate::{
-    coordination::coordination_rows::{author_from, collect},
-    sqlite_store::{
-        SqliteStore, corrupt, count_param, db_error, epoch_from_secs, epoch_param, refused,
-    },
-    state::project_rows::{FOLDER_NOT_ABSOLUTE, find_project},
+    sql::{AUTHOR, BindInteger, Field, FromRow, ReadRows},
+    sqlite_store::SqliteStore,
+    state::project_rows::{FOLDER_NOT_ABSOLUTE, ProjectRows},
+    store_error::StoreError,
 };
 
-/// Selects the message columns [`message_from_row`] reads by name, each
+/// Selects the message columns [`Message`] reads by name, each
 /// with the root of the project it was sent from, of the messages sent at
 /// or after `:kept_since`, so mail past the retention never shows even
 /// when no send has pruned it yet.
@@ -177,256 +176,303 @@ impl MessageRead {
     }
 }
 
-/// The earliest send time still kept at `now`, [`MESSAGE_RETENTION`] before
-/// it, as a seconds column holds it.
-fn kept_since(now: EpochSeconds) -> i64 {
-    epoch_param(now.before(MESSAGE_RETENTION))
+/// The messages and the agents seen, reached inside one transaction.
+#[derive(Clone, Copy)]
+pub(crate) struct MailRows<'a> {
+    /// The transaction every statement runs in.
+    conn: &'a Connection,
 }
 
-/// Where `recipient`'s session runs, as last seen: none when it was never
-/// seen, and within that none outside a pane.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the agent cannot be read.
-fn seen_address(
-    conn: &Connection,
-    recipient: &AgentId,
-) -> Result<Option<Option<PaneAddress>>, ConfigError> {
-    conn.query_row(
-        AGENT_SEEN,
-        named_params! { ":name": recipient.as_ref() },
-        |row| Ok(pane_address(row.get(0)?, row.get(1)?)),
-    )
-    .optional()
-    .map_err(db_error)
-}
-
-/// Claims the wake of `recipient`'s unread mail for the message `claim`
-/// at `now`, unless a claim younger than [`WAKE_CLAIM_LIFETIME`] stands.
-/// Returns whether it did; a recipient never seen has no row to claim.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the claim cannot be written.
-fn claim_wake(
-    conn: &Connection,
-    recipient: &AgentId,
-    claim: i64,
-    now: EpochSeconds,
-) -> Result<bool, ConfigError> {
-    conn.query_row(
-        CLAIM_WAKE,
-        named_params! {
-            ":name": recipient.as_ref(),
-            ":claim": claim,
-            ":now": epoch_param(now),
-            ":lapsed": epoch_param(now.before(WAKE_CLAIM_LIFETIME)),
-        },
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|claimed| claimed.is_some())
-    .map_err(db_error)
-}
-
-/// The position a stored message `id` holds.
-///
-/// # Errors
-/// Returns a refusal for an id no message can hold.
-fn message_id(id: i64) -> Result<EntryPosition, ConfigError> {
-    EntryPosition::try_new(id).map_err(|error| refused(MESSAGE_ID, &error))
-}
-
-/// The row id of the project registered at `root`; none for no project or
-/// one not registered.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the projects cannot be read.
-fn project_id(conn: &Connection, root: Option<&ProjectRoot>) -> Result<Option<i64>, ConfigError> {
-    Ok(root
-        .map(|root| find_project(conn, root))
-        .transpose()?
-        .flatten()
-        .map(|(id, _)| id))
-}
-
-/// The agent id a stored `name` holds, exactly as written.
-///
-/// # Errors
-/// Returns a corruption error for a name that is not an agent id as written.
-fn agent_from(name: &str) -> Result<AgentId, ConfigError> {
-    AgentId::exactly(name).ok_or_else(|| corrupt(AGENT_NAME, NOT_AN_AGENT_ID))
-}
-
-/// The project a stored root names, none for a message or agent with no
-/// project.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the column does not read or holds a root
-/// that is not absolute.
-fn project_from(row: &Row) -> Result<Option<ProjectRoot>, ConfigError> {
-    let root: Option<String> = row.get("project").map_err(db_error)?;
-    root.map(|root| {
-        ProjectRoot::try_new(PathBuf::from(root))
-            .map_err(|_| corrupt(PROJECT_ROOT, FOLDER_NOT_ABSOLUTE))
-    })
-    .transpose()
-}
-
-/// The pane a stored `pane` and `server` name, none unless both read. The
-/// address only steers a wake, so one unreadable never fails the send it
-/// rides on.
-fn pane_address(pane: Option<String>, server: Option<String>) -> Option<PaneAddress> {
-    Some(
-        PaneAddress::builder()
-            .pane(WorkspacePaneId::try_new(pane?).ok()?)
-            .server(PathBuf::from(server?))
-            .build(),
-    )
-}
-
-/// The address stored for `address`: none outside a pane, or for a server
-/// path that is not text and so cannot be stored.
-fn storable(address: Option<&PaneAddress>) -> Option<&PaneAddress> {
-    address.filter(|address| address.server().to_str().is_some())
-}
-
-/// Reads a [`SELECT_MESSAGE`] row.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if a column does not read or holds a value out
-/// of form.
-fn message_from_row(row: &Row) -> Result<Message, ConfigError> {
-    let id: i64 = row.get("id").map_err(db_error)?;
-    let sender: String = row.get("sender").map_err(db_error)?;
-    let recipient: String = row.get("recipient").map_err(db_error)?;
-    let sent_at: i64 = row.get("sent_at").map_err(db_error)?;
-    let body: String = row.get("body").map_err(db_error)?;
-    let kind: String = row.get("kind").map_err(db_error)?;
-    let audience: String = row.get("audience").map_err(db_error)?;
-    Ok(Message::builder()
-        .id(message_id(id)?)
-        .sender(author_from(&sender)?)
-        .recipient(agent_from(&recipient)?)
-        .project(project_from(row)?)
-        .body(MessageBody::try_new(body).map_err(|error| refused(MESSAGE_BODY, &error))?)
-        .kind(
-            kind.parse::<MessageKind>()
-                .map_err(|error| corrupt(MESSAGE_KIND, error))?,
-        )
-        .audience(
-            audience
-                .parse::<Audience>()
-                .map_err(|error| corrupt(MESSAGE_AUDIENCE, error))?,
-        )
-        .sent_at(epoch_from_secs(SEND_TIME, sent_at)?)
-        .build())
-}
-
-/// Reads a [`SEEN_AGENTS`] row.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if a column does not read or holds a value out
-/// of form.
-fn seen_agent_from_row(row: &Row) -> Result<SeenAgent, ConfigError> {
-    let name: String = row.get("name").map_err(db_error)?;
-    let seen_at: i64 = row.get("seen_at").map_err(db_error)?;
-    Ok(SeenAgent::builder()
-        .name(agent_from(&name)?)
-        .project(project_from(row)?)
-        .seen_at(epoch_from_secs(SIGHTING_TIME, seen_at)?)
-        .build())
-}
-
-/// Records `agent` as seen at `now` in the project `project_id`.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the agents cannot be written.
-pub(crate) fn see(
-    conn: &Connection,
-    agent: &AgentId,
-    project_id: Option<i64>,
-    now: EpochSeconds,
-) -> Result<(), ConfigError> {
-    conn.execute(SEE, named_params! {
-        ":name": agent.as_ref(),
-        ":project": project_id,
-        ":now": epoch_param(now),
-    })
-    .map_err(db_error)?;
-    Ok(())
-}
-
-/// Drops every message sent, and every agent last seen, before
-/// [`MESSAGE_RETENTION`] ago, then the oldest messages past what leaves
-/// room for one more under `kept_max`, which a send passes as
-/// [`MESSAGES_KEPT_MAX`]. Answers the agents it dropped, a stored name
-/// that is not an agent id left out, as it holds no flag.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the messages or agents cannot be written.
-fn prune(
-    conn: &Connection,
-    now: EpochSeconds,
-    kept_max: usize,
-) -> Result<Vec<AgentId>, ConfigError> {
-    let cut = named_params! { ":cut": kept_since(now) };
-    conn.execute(DROP_AGED_MESSAGES, cut).map_err(db_error)?;
-    let names: Vec<String> = conn
-        .prepare(DROP_AGED_AGENTS)
-        .and_then(|mut statement| {
-            statement
-                .query_map(cut, |row| row.get(0))?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(db_error)?;
-    conn.execute(
-        KEEP_NEWEST,
-        named_params! { ":keep": count_param(kept_max.saturating_sub(1)) },
-    )
-    .map_err(db_error)?;
-    Ok(names
-        .iter()
-        .filter_map(|name| AgentId::exactly(name))
-        .collect())
-}
-
-/// Refuses mail for `recipient` once [`MAIL_WAITING_MAX`] messages kept at
-/// `now` wait for it undelivered.
-///
-/// # Errors
-/// Returns [`ConfigError::InboxFull`] for a full inbox, or a
-/// [`ConfigError`] if the messages cannot be read.
-fn ensure_room(
-    conn: &Connection,
-    recipient: &AgentId,
-    now: EpochSeconds,
-) -> Result<(), ConfigError> {
-    let waiting: i64 = conn
-        .query_row(
-            COUNT_UNDELIVERED,
-            named_params! {
-                ":recipient": recipient.as_ref(),
-                ":kept_since": kept_since(now),
-                ":cap": count_param(MAIL_WAITING_MAX),
-            },
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    if waiting >= count_param(MAIL_WAITING_MAX) {
-        return Err(ConfigError::InboxFull {
-            recipient: recipient.clone(),
-        });
+impl<'a> MailRows<'a> {
+    /// The rows reached through `conn`.
+    pub(crate) fn new(conn: &'a Connection) -> Self {
+        Self { conn }
     }
-    Ok(())
+
+    /// Where `recipient`'s session runs, as last seen: none when it was never
+    /// seen, and within that none outside a pane.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the agent cannot be read.
+    fn seen_address(
+        &self,
+        recipient: &AgentId,
+    ) -> Result<Option<Option<PaneAddress>>, ConfigError> {
+        self.conn
+            .query_row(
+                AGENT_SEEN,
+                named_params! { ":name": recipient.as_ref() },
+                |row| Ok(Self::pane_address(row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::sqlite)
+    }
+
+    /// Claims the wake of `recipient`'s unread mail for the message `claim`
+    /// at `now`, unless a claim younger than [`WAKE_CLAIM_LIFETIME`] stands.
+    /// Returns whether it did; a recipient never seen has no row to claim.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the claim cannot be written.
+    fn claim_wake(
+        &self,
+        recipient: &AgentId,
+        claim: i64,
+        now: EpochSeconds,
+    ) -> Result<bool, ConfigError> {
+        self.conn
+            .query_row(
+                CLAIM_WAKE,
+                named_params! {
+                    ":name": recipient.as_ref(),
+                    ":claim": claim,
+                    ":now": now.bound(),
+                    ":lapsed": now.before(WAKE_CLAIM_LIFETIME).bound(),
+                },
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|claimed| claimed.is_some())
+            .map_err(StoreError::sqlite)
+    }
+
+    /// The row id of the project registered at `root`; none for no project or
+    /// one not registered.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the projects cannot be read.
+    fn project_row_id(&self, root: Option<&ProjectRoot>) -> Result<Option<i64>, ConfigError> {
+        Ok(root
+            .map(|root| ProjectRows::new(self.conn).find(root))
+            .transpose()?
+            .flatten()
+            .map(|(id, _)| id))
+    }
+
+    /// Records `agent` as seen at `now` in the project `project_id`.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the agents cannot be written.
+    pub(crate) fn see(
+        &self,
+        agent: &AgentId,
+        project_id: Option<i64>,
+        now: EpochSeconds,
+    ) -> Result<(), ConfigError> {
+        self.conn
+            .execute(SEE, named_params! {
+                ":name": agent.as_ref(),
+                ":project": project_id,
+                ":now": now.bound(),
+            })
+            .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
+    /// Drops every message sent, and every agent last seen, before
+    /// [`MESSAGE_RETENTION`] ago, then the oldest messages past what leaves
+    /// room for one more under `kept_max`, which a send passes as
+    /// [`MESSAGES_KEPT_MAX`]. Answers the agents it dropped, a stored name
+    /// that is not an agent id left out, as it holds no flag.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the messages or agents cannot be written.
+    fn prune(&self, now: EpochSeconds, kept_max: usize) -> Result<Vec<AgentId>, ConfigError> {
+        let cut = named_params! { ":cut": Self::kept_since(now) };
+        self.conn
+            .execute(DROP_AGED_MESSAGES, cut)
+            .map_err(StoreError::sqlite)?;
+        let names: Vec<String> = self
+            .conn
+            .prepare(DROP_AGED_AGENTS)
+            .and_then(|mut statement| {
+                statement
+                    .query_map(cut, |row| row.get(0))?
+                    .collect::<Result<_, _>>()
+            })
+            .map_err(StoreError::sqlite)?;
+        self.conn
+            .execute(
+                KEEP_NEWEST,
+                named_params! { ":keep": kept_max.saturating_sub(1).bound() },
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(names
+            .iter()
+            .filter_map(|name| AgentId::exactly(name))
+            .collect())
+    }
+
+    /// Refuses mail for `recipient` once [`MAIL_WAITING_MAX`] messages kept at
+    /// `now` wait for it undelivered.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InboxFull`] for a full inbox, or a
+    /// [`ConfigError`] if the messages cannot be read.
+    fn ensure_room(&self, recipient: &AgentId, now: EpochSeconds) -> Result<(), ConfigError> {
+        let waiting: i64 = self
+            .conn
+            .query_row(
+                COUNT_UNDELIVERED,
+                named_params! {
+                    ":recipient": recipient.as_ref(),
+                    ":kept_since": Self::kept_since(now),
+                    ":cap": MAIL_WAITING_MAX.bound(),
+                },
+                |row| row.get(0),
+            )
+            .map_err(StoreError::sqlite)?;
+        if waiting >= MAIL_WAITING_MAX.bound() {
+            return Err(ConfigError::InboxFull {
+                recipient: recipient.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Stores `row` and claims its recipient's wake, answering what the send
+    /// came to, with `forgotten` the agents its pruning dropped.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the message or the wake claim cannot be
+    /// written.
+    pub(crate) fn store_message(
+        &self,
+        row: &MessageRow<'_>,
+        forgotten: Vec<AgentId>,
+    ) -> Result<Sent, ConfigError> {
+        let id: i64 = self
+            .conn
+            .query_row(
+                INSERT_MESSAGE,
+                named_params! {
+                    ":sender": row.sender.label(),
+                    ":recipient": row.recipient.as_ref(),
+                    ":project": row.project_id,
+                    ":body": row.body,
+                    ":kind": row.kind.to_string(),
+                    ":audience": row.audience.to_string(),
+                    ":now": row.now.bound(),
+                },
+                |row| row.get(0),
+            )
+            .map_err(StoreError::sqlite)?;
+        let seen = self.seen_address(row.recipient)?;
+        Ok(Sent::builder()
+            .id(Self::message_id(id)?)
+            .recipient_seen(seen.is_some())
+            .recipient_address(seen.flatten())
+            .claims_wake(self.claim_wake(row.recipient, id, row.now)?)
+            .forgotten(forgotten)
+            .build())
+    }
+
+    /// The earliest send time still kept at `now`, [`MESSAGE_RETENTION`] before
+    /// it, as a seconds column holds it.
+    fn kept_since(now: EpochSeconds) -> i64 {
+        now.before(MESSAGE_RETENTION).bound()
+    }
+
+    /// The position a stored message `id` holds.
+    ///
+    /// # Errors
+    /// Returns a refusal for an id no message can hold.
+    fn message_id(id: i64) -> Result<EntryPosition, ConfigError> {
+        EntryPosition::try_new(id).map_err(|error| Field(MESSAGE_ID).refused(&error))
+    }
+
+    /// The agent id a stored `name` holds, exactly as written.
+    ///
+    /// # Errors
+    /// Returns a corruption error for a name that is not an agent id as written.
+    fn agent_from(name: &str) -> Result<AgentId, ConfigError> {
+        AgentId::exactly(name).ok_or_else(|| Field(AGENT_NAME).corrupt(NOT_AN_AGENT_ID))
+    }
+
+    /// The project a stored root names, none for a message or agent with no
+    /// project.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the column does not read or holds a root
+    /// that is not absolute.
+    fn project_from(row: &Row) -> Result<Option<ProjectRoot>, ConfigError> {
+        let root: Option<String> = row.get("project").map_err(StoreError::sqlite)?;
+        root.map(|root| {
+            ProjectRoot::try_new(PathBuf::from(root))
+                .map_err(|_| Field(PROJECT_ROOT).corrupt(FOLDER_NOT_ABSOLUTE))
+        })
+        .transpose()
+    }
+
+    /// The pane a stored `pane` and `server` name, none unless both read. The
+    /// address only steers a wake, so one unreadable never fails the send it
+    /// rides on.
+    fn pane_address(pane: Option<String>, server: Option<String>) -> Option<PaneAddress> {
+        Some(
+            PaneAddress::builder()
+                .pane(WorkspacePaneId::try_new(pane?).ok()?)
+                .server(PathBuf::from(server?))
+                .build(),
+        )
+    }
+
+    /// The address stored for `address`: none outside a pane, or for a server
+    /// path that is not text and so cannot be stored.
+    fn storable(address: Option<&PaneAddress>) -> Option<&PaneAddress> {
+        address.filter(|address| address.server().to_str().is_some())
+    }
+
+    /// The author a message from `sender` is stored as: an agent by its bare
+    /// id, without its client name, or the human.
+    pub(crate) fn bare_sender(sender: &Author) -> Author {
+        AgentId::of(sender).map_or_else(|| sender.clone(), |agent| agent.author())
+    }
 }
 
-/// The author a message from `sender` is stored as: an agent by its bare
-/// id, without its client name, or the human.
-pub(crate) fn bare_sender(sender: &Author) -> Author {
-    AgentId::of(sender).map_or_else(|| sender.clone(), |agent| agent.author())
+impl FromRow for Message {
+    /// Reads a [`SELECT_MESSAGE`] row.
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let id: i64 = row.get("id").map_err(StoreError::sqlite)?;
+        let sender: String = row.get("sender").map_err(StoreError::sqlite)?;
+        let recipient: String = row.get("recipient").map_err(StoreError::sqlite)?;
+        let sent_at: i64 = row.get("sent_at").map_err(StoreError::sqlite)?;
+        let body: String = row.get("body").map_err(StoreError::sqlite)?;
+        let kind: String = row.get("kind").map_err(StoreError::sqlite)?;
+        let audience: String = row.get("audience").map_err(StoreError::sqlite)?;
+        Ok(Message::builder()
+            .id(MailRows::message_id(id)?)
+            .sender(Field(AUTHOR).author(&sender)?)
+            .recipient(MailRows::agent_from(&recipient)?)
+            .project(MailRows::project_from(row)?)
+            .body(MessageBody::try_new(body).map_err(|error| Field(MESSAGE_BODY).refused(&error))?)
+            .kind(
+                kind.parse::<MessageKind>()
+                    .map_err(|error| Field(MESSAGE_KIND).corrupt(error))?,
+            )
+            .audience(
+                audience
+                    .parse::<Audience>()
+                    .map_err(|error| Field(MESSAGE_AUDIENCE).corrupt(error))?,
+            )
+            .sent_at(Field(SEND_TIME).epoch(sent_at)?)
+            .build())
+    }
 }
 
-/// One message as [`store_message`] writes it.
+impl FromRow for SeenAgent {
+    /// Reads a [`SEEN_AGENTS`] row.
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let name: String = row.get("name").map_err(StoreError::sqlite)?;
+        let seen_at: i64 = row.get("seen_at").map_err(StoreError::sqlite)?;
+        Ok(SeenAgent::builder()
+            .name(MailRows::agent_from(&name)?)
+            .project(MailRows::project_from(row)?)
+            .seen_at(Field(SIGHTING_TIME).epoch(seen_at)?)
+            .build())
+    }
+}
+
+/// One message as [`MailRows::store_message`] writes it.
 #[derive(TypedBuilder)]
 pub(crate) struct MessageRow<'a> {
     /// Who sends it, as [`bare_sender`] stores it.
@@ -445,58 +491,21 @@ pub(crate) struct MessageRow<'a> {
     now: EpochSeconds,
 }
 
-/// Stores `row` and claims its recipient's wake, answering what the send
-/// came to, with `forgotten` the agents its pruning dropped.
-///
-/// # Errors
-/// Returns a [`ConfigError`] if the message or the wake claim cannot be
-/// written.
-pub(crate) fn store_message(
-    conn: &Connection,
-    row: &MessageRow<'_>,
-    forgotten: Vec<AgentId>,
-) -> Result<Sent, ConfigError> {
-    let id: i64 = conn
-        .query_row(
-            INSERT_MESSAGE,
-            named_params! {
-                ":sender": row.sender.label(),
-                ":recipient": row.recipient.as_ref(),
-                ":project": row.project_id,
-                ":body": row.body,
-                ":kind": row.kind.to_string(),
-                ":audience": row.audience.to_string(),
-                ":now": epoch_param(row.now),
-            },
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    let seen = seen_address(conn, row.recipient)?;
-    Ok(Sent::builder()
-        .id(message_id(id)?)
-        .recipient_seen(seen.is_some())
-        .recipient_address(seen.flatten())
-        .claims_wake(claim_wake(conn, row.recipient, id, row.now)?)
-        .forgotten(forgotten)
-        .build())
-}
-
 impl Mailbox for SqliteStore {
     fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError> {
         let (sender, recipient) = (message.sender(), message.recipient());
         let (project, body) = (message.project().as_ref(), message.body());
         let agent = AgentId::of(sender);
-        let bare = bare_sender(sender);
+        let bare = MailRows::bare_sender(sender);
         self.write(|conn| {
             let now = epoch_now();
-            let forgotten = prune(conn, now, MESSAGES_KEPT_MAX)?;
-            ensure_room(conn, recipient, now)?;
-            let project_id = project_id(conn, project)?;
+            let forgotten = MailRows::new(conn).prune(now, MESSAGES_KEPT_MAX)?;
+            MailRows::new(conn).ensure_room(recipient, now)?;
+            let project_id = MailRows::new(conn).project_row_id(project)?;
             if let Some(agent) = &agent {
-                see(conn, agent, project_id, now)?;
+                MailRows::new(conn).see(agent, project_id, now)?;
             }
-            store_message(
-                conn,
+            MailRows::new(conn).store_message(
                 &MessageRow::builder()
                     .sender(&bare)
                     .recipient(recipient)
@@ -512,7 +521,7 @@ impl Mailbox for SqliteStore {
     }
 
     fn pane_of(&self, agent: &AgentId) -> Result<Option<PaneAddress>, ConfigError> {
-        self.read(|conn| seen_address(conn, agent).map(Option::flatten))
+        self.read(|conn| MailRows::new(conn).seen_address(agent).map(Option::flatten))
     }
 
     fn record_wake(
@@ -534,7 +543,7 @@ impl Mailbox for SqliteStore {
                 ":name": recipient.as_ref(),
                 ":claim": claim.into_inner(),
             })
-            .map_err(db_error)?;
+            .map_err(StoreError::sqlite)?;
             Ok(())
         })
     }
@@ -545,41 +554,40 @@ impl Mailbox for SqliteStore {
         project: Option<&ProjectRoot>,
         address: Option<&PaneAddress>,
     ) -> Result<(), ConfigError> {
-        let address = storable(address);
+        let address = MailRows::storable(address);
         let pane = address.map(|address| address.pane().as_ref());
         let server = address.and_then(|address| address.server().to_str());
         self.write(|conn| {
             let now = epoch_now();
-            let project_id = project_id(conn, project)?;
-            see(conn, agent, project_id, now)?;
+            let project_id = MailRows::new(conn).project_row_id(project)?;
+            MailRows::new(conn).see(agent, project_id, now)?;
             conn.execute(LEAVE_PANE, named_params! {
                 ":name": agent.as_ref(),
                 ":pane": pane,
                 ":server": server,
             })
-            .map_err(db_error)?;
+            .map_err(StoreError::sqlite)?;
             conn.execute(START_SESSION, named_params! {
                 ":name": agent.as_ref(),
-                ":now": epoch_param(now),
+                ":now": now.bound(),
                 ":pane": pane,
                 ":server": server,
             })
-            .map_err(db_error)?;
+            .map_err(StoreError::sqlite)?;
             Ok(())
         })
     }
 
     fn unread_audience(&self, recipient: &AgentId) -> Result<Option<Audience>, ConfigError> {
         self.read(|conn| {
-            let unread = collect(
-                conn,
+            let unread = conn.read_rows(
                 &MessageRead::Undelivered.sql(),
                 named_params! {
-                    ":kept_since": kept_since(epoch_now()),
+                    ":kept_since": MailRows::kept_since(epoch_now()),
                     ":recipient": recipient.as_ref(),
-                    ":limit": count_param(MAIL_WAITING_MAX),
+                    ":limit": MAIL_WAITING_MAX.bound(),
                 },
-                message_from_row,
+                Message::from_row,
             )?;
             Ok(unread.iter().map(|message| *message.audience()).min())
         })
@@ -593,17 +601,16 @@ impl Mailbox for SqliteStore {
     ) -> Result<Delivery, ConfigError> {
         self.write(|conn| {
             let now = epoch_now();
-            let project_id = project_id(conn, project)?;
-            see(conn, recipient, project_id, now)?;
-            let mut messages = collect(
-                conn,
+            let project_id = MailRows::new(conn).project_row_id(project)?;
+            MailRows::new(conn).see(recipient, project_id, now)?;
+            let mut messages = conn.read_rows(
                 &MessageRead::Undelivered.sql(),
                 named_params! {
-                    ":kept_since": kept_since(now),
+                    ":kept_since": MailRows::kept_since(now),
                     ":recipient": recipient.as_ref(),
-                    ":limit": count_param(limit.saturating_add(1)),
+                    ":limit": limit.saturating_add(1).bound(),
                 },
-                message_from_row,
+                Message::from_row,
             )?;
             let more = messages.len() > limit;
             messages.truncate(limit);
@@ -613,13 +620,13 @@ impl Mailbox for SqliteStore {
                     named_params! { ":name": recipient.as_ref() },
                     |row| row.get(0),
                 )
-                .map_err(db_error)?;
+                .map_err(StoreError::sqlite)?;
             Ok(Delivery::builder()
                 .messages(messages)
                 .more(more)
                 .session_started(
                     started
-                        .map(|secs| epoch_from_secs(SESSION_START_TIME, secs))
+                        .map(|secs| Field(SESSION_START_TIME).epoch(secs))
                         .transpose()?,
                 )
                 .build())
@@ -637,17 +644,17 @@ impl Mailbox for SqliteStore {
                     ":through": through.into_inner(),
                     ":recipient": recipient.as_ref(),
                 })
-                .map_err(db_error)?;
+                .map_err(StoreError::sqlite)?;
             }
             conn.query_row(
                 ANY_UNDELIVERED,
                 named_params! {
                     ":recipient": recipient.as_ref(),
-                    ":kept_since": kept_since(epoch_now()),
+                    ":kept_since": MailRows::kept_since(epoch_now()),
                 },
                 |row| row.get(0),
             )
-            .map_err(db_error)
+            .map_err(StoreError::sqlite)
         })
     }
 
@@ -658,16 +665,15 @@ impl Mailbox for SqliteStore {
         limit: usize,
     ) -> Result<EntryPage<Message>, ConfigError> {
         self.read(|conn| {
-            let rows = collect(
-                conn,
+            let rows = conn.read_rows(
                 &MessageRead::Page.sql(),
                 named_params! {
-                    ":kept_since": kept_since(epoch_now()),
+                    ":kept_since": MailRows::kept_since(epoch_now()),
                     ":after": after.map_or(PAGE_START, EntryPosition::into_inner),
                     ":recipient": recipient.map(AsRef::<str>::as_ref),
-                    ":limit": count_param(limit.saturating_add(1)),
+                    ":limit": limit.saturating_add(1).bound(),
                 },
-                |row| message_from_row(row).map(|message| (*message.id(), message)),
+                |row| Message::from_row(row).map(|message| (*message.id(), message)),
             )?;
             Ok(EntryPage::of(rows, limit))
         })
@@ -680,19 +686,18 @@ impl Mailbox for SqliteStore {
         limit: usize,
     ) -> Result<EntryPage<SentMessage>, ConfigError> {
         self.read(|conn| {
-            let rows = collect(
-                conn,
+            let rows = conn.read_rows(
                 &MessageRead::SentBy.sql(),
                 named_params! {
-                    ":kept_since": kept_since(epoch_now()),
+                    ":kept_since": MailRows::kept_since(epoch_now()),
                     ":after": after.map_or(PAGE_START, EntryPosition::into_inner),
-                    ":sender": bare_sender(sender).label(),
+                    ":sender": MailRows::bare_sender(sender).label(),
                     ":kind": MessageKind::Mail.to_string(),
-                    ":limit": count_param(limit.saturating_add(1)),
+                    ":limit": limit.saturating_add(1).bound(),
                 },
                 |row| {
-                    let message = message_from_row(row)?;
-                    let read: bool = row.get("read").map_err(db_error)?;
+                    let message = Message::from_row(row)?;
+                    let read: bool = row.get("read").map_err(StoreError::sqlite)?;
                     Ok((
                         *message.id(),
                         SentMessage::builder().message(message).read(read).build(),
@@ -705,14 +710,13 @@ impl Mailbox for SqliteStore {
 
     fn latest_messages(&self, limit: usize) -> Result<Vec<Message>, ConfigError> {
         self.read(|conn| {
-            collect(
-                conn,
+            conn.read_rows(
                 &MessageRead::Latest.sql(),
                 named_params! {
-                    ":kept_since": kept_since(epoch_now()),
-                    ":limit": count_param(limit),
+                    ":kept_since": MailRows::kept_since(epoch_now()),
+                    ":limit": limit.bound(),
                 },
-                message_from_row,
+                Message::from_row,
             )
         })
     }
@@ -724,15 +728,14 @@ impl Mailbox for SqliteStore {
         limit: usize,
     ) -> Result<Vec<SeenAgent>, ConfigError> {
         self.read(|conn| {
-            collect(
-                conn,
+            conn.read_rows(
                 AGENTS_IN,
                 named_params! {
-                    ":project": project_id(conn, Some(project))?,
-                    ":since": epoch_param(since),
-                    ":limit": count_param(limit),
+                    ":project": MailRows::new(conn).project_row_id(Some(project))?,
+                    ":since": since.bound(),
+                    ":limit": limit.bound(),
                 },
-                seen_agent_from_row,
+                SeenAgent::from_row,
             )
         })
     }
@@ -743,14 +746,13 @@ impl Mailbox for SqliteStore {
         limit: usize,
     ) -> Result<Vec<SeenAgent>, ConfigError> {
         self.read(|conn| {
-            collect(
-                conn,
+            conn.read_rows(
                 SEEN_AGENTS,
                 named_params! {
-                    ":since": epoch_param(since),
-                    ":limit": count_param(limit),
+                    ":since": since.bound(),
+                    ":limit": limit.bound(),
                 },
-                seen_agent_from_row,
+                SeenAgent::from_row,
             )
         })
     }
@@ -775,7 +777,7 @@ mod tests {
     /// A moment a day past the retention, as a seconds column holds it,
     /// for a row aged out.
     fn aged() -> i64 {
-        epoch_param(epoch_now().before(MESSAGE_RETENTION + ONE_DAY))
+        epoch_now().before(MESSAGE_RETENTION + ONE_DAY).bound()
     }
 
     /// The agent id `name`.
@@ -986,7 +988,7 @@ mod tests {
                     me.label(),
                     RECIPIENT,
                     MessageKind::TodoReady.to_string(),
-                    epoch_param(epoch_now())
+                    epoch_now().bound()
                 ],
             )
             .unwrap();
@@ -1101,11 +1103,11 @@ mod tests {
         let (store, _scratch) = fresh_store();
         store.start_session(&agent(RECIPIENT), None, None).unwrap();
         assert!(send(&store, "first").claims_wake());
-        let ahead = epoch_param(epoch_now()) + 3_600;
+        let ahead = epoch_now().bound() + 3_600;
         store
             .write(|conn| {
                 conn.execute("UPDATE agents SET wake_claimed_at = ?1", [ahead])
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -1119,11 +1121,11 @@ mod tests {
         let (store, _scratch) = fresh_store();
         store.start_session(&agent(RECIPIENT), None, None).unwrap();
         assert!(send(&store, "first").claims_wake());
-        let lapsed = epoch_param(epoch_now().before(WAKE_CLAIM_LIFETIME));
+        let lapsed = epoch_now().before(WAKE_CLAIM_LIFETIME).bound();
         store
             .write(|conn| {
                 conn.execute("UPDATE agents SET wake_claimed_at = ?1", [lapsed])
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -1145,7 +1147,7 @@ mod tests {
         store
             .write(|conn| {
                 conn.execute("UPDATE agents SET pane = ''", [])
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -1216,7 +1218,7 @@ mod tests {
         }
 
         let conn = Connection::open(database(&scratch)).unwrap();
-        prune(&conn, epoch_now(), 3).unwrap();
+        MailRows::new(&conn).prune(epoch_now(), 3).unwrap();
 
         assert_eq!(bodies(&store.latest_messages(10).unwrap()), [
             "four", "three"

@@ -8,8 +8,9 @@ use muster_os::clock::epoch_now;
 use rusqlite::{Row, named_params};
 
 use crate::{
-    coordination::coordination_rows::collect,
-    sqlite_store::{SqliteStore, corrupt, count_param, db_error, epoch_from_secs, epoch_param},
+    sql::{BindInteger, Field, FromRow, ReadRows},
+    sqlite_store::SqliteStore,
+    store_error::StoreError,
 };
 
 /// The most wakes kept; older ones go as a new one is written.
@@ -53,15 +54,15 @@ impl SqliteStore {
     ) -> Result<(), ConfigError> {
         self.write(|conn| {
             conn.execute(INSERT_WAKE, named_params! {
-                ":at": epoch_param(epoch_now()),
+                ":at": epoch_now().bound(),
                 ":recipient": recipient.as_ref(),
                 ":outcome": reach.kind().to_string(),
                 ":reason": reach.reason().map(|reason| reason.to_string()),
                 ":attempt": attempt.to_string(),
             })
-            .map_err(db_error)?;
+            .map_err(StoreError::sqlite)?;
             conn.execute(PRUNE_WAKES, named_params! { ":kept": WAKES_KEPT_MAX })
-                .map_err(db_error)?;
+                .map_err(StoreError::sqlite)?;
             Ok(())
         })
     }
@@ -72,40 +73,42 @@ impl SqliteStore {
     /// Returns a [`ConfigError`] if the store cannot be read or parsed.
     pub(super) fn select_wakes(&self, limit: usize) -> Result<Vec<WakeRecord>, ConfigError> {
         self.read(|conn| {
-            collect(
-                conn,
+            conn.read_rows(
                 RECENT_WAKES,
-                named_params! { ":limit": count_param(limit) },
-                Self::wake_from_row,
+                named_params! { ":limit": limit.bound() },
+                WakeRecord::from_row,
             )
         })
     }
+}
 
-    /// The wake one row holds.
-    ///
-    /// # Errors
-    /// Returns [`ConfigError::CorruptRow`] for a value the domain refuses.
-    fn wake_from_row(row: &Row) -> Result<WakeRecord, ConfigError> {
-        let outcome: String = row.get("outcome").map_err(db_error)?;
-        let reason: Option<String> = row.get("reason").map_err(db_error)?;
-        let attempt: String = row.get("attempt").map_err(db_error)?;
-        let recipient: String = row.get("recipient").map_err(db_error)?;
-        let kind = ReachKind::from_str(&outcome).map_err(|error| corrupt(WAKE_OUTCOME, error))?;
+impl FromRow for WakeRecord {
+    /// Reads a [`RECENT_WAKES`] row.
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let outcome: String = row.get("outcome").map_err(StoreError::sqlite)?;
+        let reason: Option<String> = row.get("reason").map_err(StoreError::sqlite)?;
+        let attempt: String = row.get("attempt").map_err(StoreError::sqlite)?;
+        let recipient: String = row.get("recipient").map_err(StoreError::sqlite)?;
+        let kind =
+            ReachKind::from_str(&outcome).map_err(|error| Field(WAKE_OUTCOME).corrupt(error))?;
         let reason = reason
             .map(|reason| NoticeReason::from_str(&reason))
             .transpose()
-            .map_err(|error| corrupt(WAKE_REASON, error))?;
+            .map_err(|error| Field(WAKE_REASON).corrupt(error))?;
         Ok(WakeRecord::builder()
-            .at(epoch_from_secs(
-                WAKE_TIME,
-                row.get("at").map_err(db_error)?,
-            )?)
+            .at(Field(WAKE_TIME).epoch(row.get("at").map_err(StoreError::sqlite)?)?)
             .recipient(
                 AgentId::exactly(&recipient)
-                    .ok_or_else(|| corrupt(WAKE_RECIPIENT, NOT_AN_AGENT_ID))?,
+                    .ok_or_else(|| Field(WAKE_RECIPIENT).corrupt(NOT_AN_AGENT_ID))?,
             )
-            .reach(Reach::from_parts(kind, reason).ok_or_else(|| corrupt(WAKE_REASON, NO_REASON))?)
-            .attempt(WakeAttempt::from_str(&attempt).map_err(|error| corrupt(WAKE_ATTEMPT, error))?)
+            .reach(
+                Reach::from_parts(kind, reason)
+                    .ok_or_else(|| Field(WAKE_REASON).corrupt(NO_REASON))?,
+            )
+            .attempt(
+                WakeAttempt::from_str(&attempt)
+                    .map_err(|error| Field(WAKE_ATTEMPT).corrupt(error))?,
+            )
             .build())
     }
 }

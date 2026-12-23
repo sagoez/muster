@@ -804,9 +804,10 @@ List the messages agents sent each other, or send one
 Usage: muster message [OPTIONS] [COMMAND]
 
 Commands:
-  send    Send an agent a message, which its hooks show it
-  agents  List the agents seen lately, the most recently seen first
-  help    Print this message or the help of the given subcommand(s)
+  send       Send an agent a message, which its hooks show it
+  broadcast  Send every agent seen lately in the project a message
+  agents     List the agents seen lately, the most recently seen first
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
@@ -825,6 +826,20 @@ Usage: muster message send [OPTIONS] <TO> <BODY>
 Arguments:
   <TO>    The agent's name, as `muster message agents` lists it
   <BODY>  What to tell it
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster message broadcast -h
+Send every agent seen lately in the project a message
+
+Usage: muster message broadcast [OPTIONS] <BODY>
+
+Arguments:
+  <BODY>  What to tell them
 
 Options:
   -p, --project <PROJECT>  The project to act on, by name or folder

@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX, MESSAGE_RETENTION,
-        MESSAGES_KEPT_MAX, Message, MessageBody, MessageKind, Outgoing, Reach, SeenAgent, Sent,
-        SentMessage, WAKE_CLAIM_LIFETIME, WakeAttempt, WakeRecord,
+        AgentId, Audience, Author, Delivery, EntryPage, EntryPosition, MAIL_WAITING_MAX,
+        MESSAGE_RETENTION, MESSAGES_KEPT_MAX, Message, MessageBody, MessageKind, Outgoing, Reach,
+        SeenAgent, Sent, SentMessage, WAKE_CLAIM_LIFETIME, WakeAttempt, WakeRecord,
     },
     port::Mailbox,
     terminal_workspace::PaneAddress,
@@ -29,7 +29,7 @@ use crate::{
 /// or after `:kept_since`, so mail past the retention never shows even
 /// when no send has pruned it yet.
 const SELECT_MESSAGE: &str = "\
-SELECT m.id, m.sender, m.recipient, p.root AS project, m.body, m.kind, m.sent_at, \
+SELECT m.id, m.sender, m.recipient, p.root AS project, m.body, m.kind, m.audience, m.sent_at, \
 m.id <= coalesce((SELECT a.delivered_up_to FROM agents a WHERE a.name = m.recipient), 0) AS read \
 FROM messages m LEFT JOIN projects p ON p.id = m.project_id \
 WHERE m.sent_at >= :kept_since";
@@ -37,8 +37,8 @@ WHERE m.sent_at >= :kept_since";
 const CLAUSE: &str = "clause";
 /// Stores a message, answering its id.
 const INSERT_MESSAGE: &str = "\
-INSERT INTO messages (sender, recipient, project_id, body, kind, sent_at) \
-VALUES (:sender, :recipient, :project, :body, :kind, :now) RETURNING id";
+INSERT INTO messages (sender, recipient, project_id, body, kind, audience, sent_at) \
+VALUES (:sender, :recipient, :project, :body, :kind, :audience, :now) RETURNING id";
 /// The pane of the agent named `:name` and its server, no row when it was
 /// never seen.
 const AGENT_SEEN: &str = "SELECT pane, pane_server FROM agents WHERE name = :name";
@@ -109,6 +109,13 @@ const SEEN_AGENTS: &str = "\
 SELECT a.name, p.root AS project, a.seen_at FROM agents a \
 LEFT JOIN projects p ON p.id = a.project_id \
 WHERE a.seen_at >= :since ORDER BY a.seen_at DESC, a.name LIMIT :limit";
+/// The agents last seen in the project with row id `:project`, at or after
+/// `:since`, the most recently seen first, at most `:limit`.
+const AGENTS_IN: &str = "\
+SELECT a.name, p.root AS project, a.seen_at FROM agents a \
+JOIN projects p ON p.id = a.project_id \
+WHERE a.project_id = :project AND a.seen_at >= :since \
+ORDER BY a.seen_at DESC, a.name LIMIT :limit";
 /// The position a listing starts after when none is given: before every
 /// message.
 const PAGE_START: i64 = 0;
@@ -124,6 +131,8 @@ const MESSAGE_ID: &str = "message id";
 const MESSAGE_BODY: &str = "message body";
 /// What a stored message kind is called in a refusal.
 const MESSAGE_KIND: &str = "message kind";
+/// What a stored message audience is called in a refusal.
+const MESSAGE_AUDIENCE: &str = "message audience";
 /// What a stored send time is called in a refusal.
 const SEND_TIME: &str = "send time";
 /// What a stored time an agent was seen is called in a refusal.
@@ -293,6 +302,7 @@ fn message_from_row(row: &Row) -> Result<Message, ConfigError> {
     let sent_at: i64 = row.get("sent_at").map_err(db_error)?;
     let body: String = row.get("body").map_err(db_error)?;
     let kind: String = row.get("kind").map_err(db_error)?;
+    let audience: String = row.get("audience").map_err(db_error)?;
     Ok(Message::builder()
         .id(message_id(id)?)
         .sender(author_from(&sender)?)
@@ -302,6 +312,11 @@ fn message_from_row(row: &Row) -> Result<Message, ConfigError> {
         .kind(
             kind.parse::<MessageKind>()
                 .map_err(|error| corrupt(MESSAGE_KIND, error))?,
+        )
+        .audience(
+            audience
+                .parse::<Audience>()
+                .map_err(|error| corrupt(MESSAGE_AUDIENCE, error))?,
         )
         .sent_at(epoch_from_secs(SEND_TIME, sent_at)?)
         .build())
@@ -424,6 +439,8 @@ pub(crate) struct MessageRow<'a> {
     body: &'a str,
     /// Whether a sender wrote it or muster did.
     kind: MessageKind,
+    /// Whether it is for the recipient alone or a copy of a broadcast.
+    audience: Audience,
     /// When it is sent.
     now: EpochSeconds,
 }
@@ -448,6 +465,7 @@ pub(crate) fn store_message(
                 ":project": row.project_id,
                 ":body": row.body,
                 ":kind": row.kind.to_string(),
+                ":audience": row.audience.to_string(),
                 ":now": epoch_param(row.now),
             },
             |row| row.get(0),
@@ -485,6 +503,7 @@ impl Mailbox for SqliteStore {
                     .project_id(project_id)
                     .body(body.as_ref())
                     .kind(MessageKind::Mail)
+                    .audience(*message.audience())
                     .now(now)
                     .build(),
                 forgotten,
@@ -698,6 +717,26 @@ impl Mailbox for SqliteStore {
         })
     }
 
+    fn agents_in(
+        &self,
+        project: &ProjectRoot,
+        since: EpochSeconds,
+        limit: usize,
+    ) -> Result<Vec<SeenAgent>, ConfigError> {
+        self.read(|conn| {
+            collect(
+                conn,
+                AGENTS_IN,
+                named_params! {
+                    ":project": project_id(conn, Some(project))?,
+                    ":since": epoch_param(since),
+                    ":limit": count_param(limit),
+                },
+                seen_agent_from_row,
+            )
+        })
+    }
+
     fn seen_agents(
         &self,
         since: EpochSeconds,
@@ -763,6 +802,7 @@ mod tests {
             .recipient(agent(to))
             .project(project.cloned())
             .body(body(text))
+            .audience(Audience::One)
             .build()
     }
 
@@ -1300,5 +1340,44 @@ mod tests {
         assert_eq!(seen_names(&store, before_send), [SENDER]);
         let sent = store.messages(None, None, 4).unwrap();
         assert_eq!(sent.entries()[0].sender(), &agent(SENDER).author());
+    }
+
+    /// The names of the agents last seen in `project`.
+    fn names_in(store: &SqliteStore, project: &ProjectRoot) -> Vec<String> {
+        store
+            .agents_in(project, EpochSeconds::new(0), 4)
+            .unwrap()
+            .iter()
+            .map(|seen| seen.name().to_string())
+            .collect()
+    }
+
+    /// A project's agents are those last seen in it, and a broadcast copy
+    /// keeps its audience.
+    #[test]
+    fn a_projects_agents_and_a_messages_audience_are_kept() {
+        let (store, scratch) = fresh_store();
+        let root = ProjectRoot::try_new(scratch.path().canonicalize().unwrap()).unwrap();
+        store.register(&root, &Author::human()).unwrap();
+        store.waiting(&agent("here"), Some(&root), 0).unwrap();
+        store.waiting(&agent("nowhere"), None, 0).unwrap();
+        let unregistered = ProjectRoot::try_new("/unregistered".into()).unwrap();
+
+        assert_eq!(names_in(&store, &root), ["here"]);
+        assert!(names_in(&store, &unregistered).is_empty());
+
+        store
+            .send(
+                &Outgoing::builder()
+                    .sender(Author::human())
+                    .recipient(agent("here"))
+                    .project(Some(root))
+                    .body(body("main is red"))
+                    .audience(Audience::Project)
+                    .build(),
+            )
+            .unwrap();
+        let kept = store.messages(None, None, 4).unwrap();
+        assert_eq!(*kept.entries()[0].audience(), Audience::Project);
     }
 }

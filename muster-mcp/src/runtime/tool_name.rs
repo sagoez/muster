@@ -90,6 +90,9 @@ pub enum ToolName {
     /// Lists the agents a message can reach.
     #[strum(serialize = "message_agents")]
     MessageAgents,
+    /// Sends every agent of a project a message.
+    #[strum(serialize = "message_broadcast")]
+    MessageBroadcast,
     /// Re-reads the messages sent to this agent.
     #[strum(serialize = "message_list")]
     MessageList,

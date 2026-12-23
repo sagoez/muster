@@ -2,11 +2,14 @@ use std::iter;
 
 use getset::CopyGetters;
 use muster_application::MailRoom;
-use muster_client::{AgentEntry, MessagePage, MessageSent, PageSize};
+use muster_client::{
+    AgentEntry, BROADCAST_WAKE_BUDGET, BroadcastReport, BroadcastWaker, MessagePage, MessageSent,
+    PageSize, ProjectTarget,
+};
 use muster_domain::{
     coordination::{
-        AGENT_AROUND_WINDOW, AgentId, Author, Dispatched, MESSAGE_RETENTION, Message, MessageBody,
-        Outgoing, Reach,
+        AGENT_AROUND_WINDOW, AgentId, Audience, Author, BROADCAST_MAX, Broadcast, BroadcastCopy,
+        BroadcastSent, MESSAGE_RETENTION, Message, MessageBody, Outgoing, Reach,
     },
     port::{LocalState, MailFlags, MailWaker},
     value::{ONE_DAY, whole},
@@ -63,9 +66,13 @@ pub struct MessageRun<'a> {
     /// What wakes the agent a send is for.
     #[getset(get_copy = "pub")]
     waker: &'a dyn MailWaker,
-    /// Whether the global --project was given, which mail refuses.
+    /// Whether the global --project was given, which only a broadcast takes.
     #[getset(get_copy = "pub")]
     project_named: bool,
+    /// The project the command acts on, or why none resolves, which only a
+    /// broadcast minds.
+    #[getset(skip)]
+    target: Result<ProjectTarget, CliError>,
 }
 
 impl MessageRun<'_> {
@@ -73,12 +80,13 @@ impl MessageRun<'_> {
     /// messages, for [`Self::to`] alone when given, after [`Self::cursor`].
     ///
     /// # Errors
-    /// Returns [`CliError::Usage`] for --project, or a listing's option
-    /// given with a subcommand, and [`CliError`] for a recipient or body out
+    /// Returns [`CliError::Usage`] for --project without a broadcast, or a
+    /// listing's option given with a subcommand, and [`CliError`] for a recipient or body out
     /// of form, a cursor no page printed, or a store that cannot be read or
     /// written.
     pub fn run(self) -> Result<Answer, CliError> {
-        if self.project_named {
+        let broadcasts = matches!(self.command, Some(MessageCommand::Broadcast { .. }));
+        if self.project_named && !broadcasts {
             return Err(CliError::Usage(MessageWords::MachineWide.to_string()));
         }
         let narrowed = self.to.is_some() || self.cursor.is_some() || self.limit.is_some();
@@ -88,6 +96,10 @@ impl MessageRun<'_> {
         match &self.command {
             None => self.list(),
             Some(MessageCommand::Send { to, body }) => self.send(to, body),
+            Some(MessageCommand::Broadcast { body }) => {
+                let body = MessageBody::try_new(body).map_err(CliError::InvalidMessage)?;
+                self.broadcast(body)
+            },
             Some(MessageCommand::Agents { limit }) => self.agents(*limit),
         }
     }
@@ -154,6 +166,7 @@ impl MessageRun<'_> {
             .recipient(recipient.clone())
             .project(None)
             .body(MessageBody::try_new(body).map_err(CliError::InvalidMessage)?)
+            .audience(Audience::One)
             .build();
         let dispatched = MailRoom::builder()
             .mailbox(self.state())
@@ -164,7 +177,10 @@ impl MessageRun<'_> {
             RowKind::Ok,
             format!("{} {recipient}", MessageWords::SentTo),
         )];
-        rows.push(Self::reach_row(&dispatched));
+        rows.push(Row::unlabeled(
+            reach_kind(dispatched.reach()),
+            reach_text(dispatched.reach()),
+        ));
         if !dispatched.sent().recipient_seen() {
             rows.push(Row::unlabeled(
                 RowKind::Hint,
@@ -174,24 +190,36 @@ impl MessageRun<'_> {
         Answer::of(rows, &MessageSent::of(&recipient, &dispatched))
     }
 
-    /// The row saying how far `dispatched` got, and why the user was
-    /// told instead of the agent when that is so.
-    fn reach_row(dispatched: &Dispatched) -> Row {
-        let reach = dispatched.reach();
-        let text = match reach.reason() {
-            Some(reason) => format!(
-                "{} {reach} {} {}",
-                MessageWords::Reached,
-                MessageWords::Because,
-                reason.text()
-            ),
-            None => format!("{} {reach}", MessageWords::Reached),
-        };
-        let kind = match reach {
-            Reach::NotifiedUser(_) | Reach::Unreachable => RowKind::Hint,
-            Reach::Queued | Reach::Prompted | Reach::MidTurn => RowKind::Ok,
-        };
-        Row::unlabeled(kind, text)
+    /// Sends `body` from the CLI to every agent seen lately in the
+    /// project, ending with a failed action's code when one has no copy.
+    ///
+    /// # Errors
+    /// Returns the [`CliError`] of a project that does not resolve or is not
+    /// registered, or a store read failure.
+    fn broadcast(self, body: MessageBody) -> Result<Answer, CliError> {
+        let project = self.target?.within(self.state)?;
+        let broadcast = Broadcast::builder()
+            .sender(Author::human())
+            .origin(None)
+            .target(project.root().clone())
+            .body(body)
+            .build();
+        let sent = MailRoom::builder()
+            .mailbox(self.state)
+            .flags(self.flags)
+            .build()
+            .broadcast(
+                &broadcast,
+                epoch_now().before(AGENT_AROUND_WINDOW),
+                &BroadcastWaker::new(self.waker, BROADCAST_WAKE_BUDGET),
+            )?;
+        let report = BroadcastReport::from(&sent);
+        let answer = Answer::of(broadcast_rows(&sent), &report)?;
+        Ok(if report.missed_any() {
+            answer.failing()
+        } else {
+            answer
+        })
     }
 
     /// Lists at most `limit` agents seen within [`AGENT_AROUND_WINDOW`], the
@@ -237,14 +265,86 @@ fn recipient(raw: &str) -> Result<AgentId, CliError> {
     AgentId::exactly(raw).ok_or_else(|| CliError::InvalidRecipient(raw.to_string()))
 }
 
-/// A message as rows: who sent it to whom and when, then each line of its
+/// How far a send got, and why the user was told instead of the agent when
+/// that is so.
+fn reach_text(reach: Reach) -> String {
+    match reach.reason() {
+        Some(reason) => format!(
+            "{} {reach} {} {}",
+            MessageWords::Reached,
+            MessageWords::Because,
+            reason.text()
+        ),
+        None => format!("{} {reach}", MessageWords::Reached),
+    }
+}
+
+/// The kind of row that says a send got as far as `reach`.
+fn reach_kind(reach: Reach) -> RowKind {
+    match reach {
+        Reach::NotifiedUser(_) | Reach::Unreachable => RowKind::Hint,
+        Reach::Queued | Reach::Prompted | Reach::MidTurn => RowKind::Ok,
+    }
+}
+
+/// A broadcast as rows: each agent's copy, the agents not tried, and whether
+/// some were left out or none was there.
+fn broadcast_rows(sent: &BroadcastSent) -> Vec<Row> {
+    let mut rows: Vec<Row> = sent
+        .copies()
+        .iter()
+        .map(copy_row)
+        .chain(sent.not_tried().iter().map(not_sent_row))
+        .collect();
+    if rows.is_empty() {
+        rows.push(Row::unlabeled(
+            RowKind::Hint,
+            MessageWords::NoAgentsHere.to_string(),
+        ));
+    }
+    if sent.more() {
+        rows.push(Row::unlabeled(
+            RowKind::Hint,
+            format!("{} {BROADCAST_MAX}", MessageWords::LeftOut),
+        ));
+    }
+    rows
+}
+
+/// The row of one agent's copy: how far it got, or why it was refused.
+fn copy_row(copy: &BroadcastCopy) -> Row {
+    match copy.outcome() {
+        Ok(dispatched) => Row::labeled(
+            reach_kind(dispatched.reach()),
+            format!("{} {}", MessageWords::SentTo, copy.recipient()),
+            reach_text(dispatched.reach()),
+        ),
+        Err(error) => not_sent_row(copy.recipient()).with_note(error.to_string()),
+    }
+}
+
+/// The row of an agent that has no copy of a broadcast.
+fn not_sent_row(recipient: &AgentId) -> Row {
+    Row::labeled(
+        RowKind::Fail,
+        recipient.to_string(),
+        MessageWords::NotSent.to_string(),
+    )
+}
+
+/// A message as rows: who sent it to whom and when, marked when it is a copy
+/// of a broadcast, then each line of its
 /// body.
 fn message_rows(message: &Message) -> Vec<Row> {
     let from = sender(message.sender());
+    let sent_at = message.sent_at().to_wire();
     let head = Row::labeled(
         RowKind::Plain,
         format!("{from} {} {}", MessageWords::To, message.recipient()),
-        message.sent_at().to_wire(),
+        match message.audience() {
+            Audience::One => sent_at,
+            Audience::Project => format!("{sent_at} {}", MessageWords::Broadcast),
+        },
     );
     iter::once(head)
         .chain(
@@ -272,9 +372,9 @@ mod tests {
             MailArrival,
             testing::{FakeMailFlags, RecordingWaker},
         },
-        port::Mailbox,
+        port::{Mailbox, StackStore},
         terminal_workspace::PaneAddress,
-        value::WorkspacePaneId,
+        value::{ProjectRoot, WorkspacePaneId},
     };
     use muster_store::{SqliteStore, test_support::fresh_store};
     use serde_json::Value;
@@ -283,6 +383,13 @@ mod tests {
 
     /// The agent the tests send to.
     const BOB: &str = "bob";
+
+    /// A folder in no project.
+    fn elsewhere() -> Result<ProjectTarget, CliError> {
+        Ok(ProjectTarget::Unregistered(
+            ProjectRoot::try_new("/elsewhere".into()).unwrap(),
+        ))
+    }
 
     /// The run of `command` over `store` and `flags`, listing a page of
     /// `limit` for `to` when given.
@@ -303,6 +410,7 @@ mod tests {
             .flags(flags)
             .waker(waker)
             .project_named(false)
+            .target(elsewhere())
             .build()
     }
 
@@ -385,6 +493,53 @@ mod tests {
         );
     }
 
+    /// A broadcast from the CLI reaches the agents seen in its project, a
+    /// named project included, and is refused outside every project.
+    #[test]
+    fn a_broadcast_reaches_the_projects_agents() {
+        let (store, scratch) = fresh_store();
+        let root = ProjectRoot::try_new(scratch.path().canonicalize().unwrap()).unwrap();
+        store.register(&root, &Author::human()).unwrap();
+        store
+            .waiting(&AgentId::parse(BOB).unwrap(), Some(&root), 0)
+            .unwrap();
+        store
+            .waiting(&AgentId::parse("alice").unwrap(), None, 0)
+            .unwrap();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        let command = MessageCommand::Broadcast {
+            body: "main is red".to_string(),
+        };
+
+        let answer = MessageRun::builder()
+            .command(Some(command))
+            .to(None)
+            .limit(None)
+            .cursor(None)
+            .state(&store)
+            .flags(&flags)
+            .waker(&waker)
+            .project_named(true)
+            .target(Ok(ProjectTarget::Unregistered(root)))
+            .build()
+            .run()
+            .unwrap();
+
+        assert_eq!(answer.json()["sent"].as_array().unwrap().len(), 1);
+        assert_eq!(answer.json()["sent"][0]["sent_to"], BOB);
+        assert!(!answer.failed());
+        let listed = run_of(None, None, None, &store, &flags, &waker)
+            .run()
+            .unwrap();
+        let marker = MessageWords::Broadcast.to_string();
+        assert!(listed.shown().contains(&marker), "{}", listed.shown());
+        let command = MessageCommand::Broadcast {
+            body: "main is red".to_string(),
+        };
+        let outside = run(Some(command), None, &store, &flags, &waker);
+        assert!(outside.is_err(), "{outside:?}");
+    }
+
     /// `muster message agents` with a default page.
     fn agents() -> MessageCommand {
         MessageCommand::Agents {
@@ -431,6 +586,7 @@ mod tests {
             .flags(&flags)
             .waker(&waker)
             .project_named(true)
+            .target(elsewhere())
             .build()
             .run();
 
@@ -490,7 +646,7 @@ mod tests {
         let help = message_long_help();
 
         assert!(help.contains("kept for 7 days."), "{help}");
-        assert!(help.contains("takes no --project"), "{help}");
+        assert!(help.contains("only `broadcast` takes --project"), "{help}");
     }
 
     /// What stands for a time a run stamped, which changes every run.

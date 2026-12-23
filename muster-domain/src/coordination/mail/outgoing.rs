@@ -2,7 +2,7 @@ use getset::Getters;
 use typed_builder::TypedBuilder;
 
 use crate::{
-    coordination::{AgentId, Author, MessageBody},
+    coordination::{AgentId, Audience, Author, MessageBody},
     value::ProjectRoot,
 };
 
@@ -19,4 +19,6 @@ pub struct Outgoing {
     project: Option<ProjectRoot>,
     /// What it says.
     body: MessageBody,
+    /// Whether it is for the recipient alone or a copy of a broadcast.
+    audience: Audience,
 }

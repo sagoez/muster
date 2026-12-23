@@ -1,6 +1,7 @@
 //! Coordination and mail listings as `--json` and MCP show them.
 
 mod agent_entry;
+mod broadcast;
 mod ledger_entry_view;
 mod ledger_page;
 mod listed_value;
@@ -18,6 +19,7 @@ mod wake_log;
 mod worktree_list;
 
 pub use agent_entry::*;
+pub use broadcast::*;
 pub use ledger_entry_view::*;
 pub use ledger_page::*;
 pub use listed_value::*;

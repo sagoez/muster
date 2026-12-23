@@ -192,7 +192,7 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Author, MessageBody, Outgoing, Reach, WakeAttempt,
+            AgentId, Audience, Author, MessageBody, Outgoing, Reach, WakeAttempt,
             testing::{FakeMailbox, RecordingWaker},
         },
         port::Mailbox,
@@ -231,6 +231,7 @@ mod tests {
                         .recipient(AgentId::exactly(AGENT).unwrap())
                         .project(None)
                         .body(MessageBody::try_new("hello").unwrap())
+                        .audience(Audience::One)
                         .build(),
                 )
                 .unwrap();

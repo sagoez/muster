@@ -11,7 +11,9 @@ use crate::cli::{
         hook_agent::HookAgent,
         hook_event::HookEvent,
         inbox::{
-            inbox_input::InboxInput, inbox_reply::InboxReply, mail_letter::MailLetter,
+            inbox_input::InboxInput,
+            inbox_reply::InboxReply,
+            mail_letter::{HOOK_TEXT_MAX_CHARS, MailLetter},
             unread_sent::UnreadSent,
         },
     },
@@ -114,13 +116,16 @@ impl InboxAnswer<'_> {
     }
 
     /// The mail letter and the note of unread mail, whichever there are,
-    /// one after the other.
+    /// one after the other; the note is left to a later session when both
+    /// would not fit a hook's text, so it never has mail cut.
     fn joined(mail: Option<String>, unread: Option<String>) -> String {
-        [mail, unread]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(PARAGRAPH_BREAK)
+        let Some(mail) = mail else {
+            return unread.unwrap_or_default();
+        };
+        unread
+            .map(|unread| format!("{mail}{PARAGRAPH_BREAK}{unread}"))
+            .filter(|both| both.chars().count() <= HOOK_TEXT_MAX_CHARS)
+            .unwrap_or(mail)
     }
 }
 
@@ -129,7 +134,9 @@ mod tests {
     use std::process;
 
     use muster_domain::{
-        coordination::{AgentId, Author, HERDR_PANE_ENV, MailArrival, MessageBody, Outgoing},
+        coordination::{
+            AgentId, Audience, Author, HERDR_PANE_ENV, MailArrival, MessageBody, Outgoing,
+        },
         terminal_workspace::{HERDR_SOCKET_ENV, PaneAddress},
     };
     use muster_store::test_support::fresh_store;
@@ -172,6 +179,7 @@ mod tests {
                     .recipient(agent())
                     .project(None)
                     .body(MessageBody::try_new(body).unwrap())
+                    .audience(Audience::One)
                     .build(),
                 ports.waker(),
             )
@@ -214,6 +222,7 @@ mod tests {
                     .recipient(AgentId::exactly("claude-2").unwrap())
                     .project(None)
                     .body(MessageBody::try_new("the api is up").unwrap())
+                    .audience(Audience::One)
                     .build(),
                 ports.waker(),
             )
@@ -327,5 +336,20 @@ mod tests {
         assert_eq!(answer(&ports, &sub), None);
         assert!(ports.mail_flags().is_raised(&agent()));
         assert!(answer(&ports, &json!({"hook_event_name": "PostToolUse"})).is_some());
+    }
+
+    /// The unread note follows the mail, stands alone without any, and is
+    /// dropped rather than have a full letter cut.
+    #[test]
+    fn the_unread_note_never_has_mail_cut() {
+        let note = Some("unread".to_string());
+        let full = "m".repeat(HOOK_TEXT_MAX_CHARS);
+
+        assert_eq!(InboxAnswer::joined(None, note.clone()), "unread");
+        assert_eq!(
+            InboxAnswer::joined(Some("mail".to_string()), note.clone()),
+            format!("mail{PARAGRAPH_BREAK}unread")
+        );
+        assert_eq!(InboxAnswer::joined(Some(full.clone()), note), full);
     }
 }

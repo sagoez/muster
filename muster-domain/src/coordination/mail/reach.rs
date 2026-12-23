@@ -7,8 +7,8 @@ use crate::coordination::{NoticeReason, ReachKind, Woken};
 #[strum(serialize_all = "kebab-case")]
 pub enum Reach {
     /// No wake was tried: the mail waits for the agent's hooks, as a wake
-    /// for the batch of unread mail was already made or the agent was never
-    /// seen.
+    /// for the batch of unread mail was already made, the agent was never
+    /// seen, or a broadcast left it unwoken.
     Queued,
     /// The agent was prompted to read it.
     Prompted,
@@ -27,7 +27,7 @@ impl Reach {
     /// The reach of a wake that answered `woken`, or of no wake at all.
     pub fn of(woken: Option<Woken>) -> Self {
         match woken {
-            None => Self::Queued,
+            None | Some(Woken::Untried) => Self::Queued,
             Some(Woken::Agent) => Self::Prompted,
             Some(Woken::User(reason)) => Self::NotifiedUser(reason),
             Some(Woken::Busy) => Self::MidTurn,
@@ -83,6 +83,7 @@ mod tests {
             (Some(Woken::User(NoticeReason::Focused)), notified),
             (Some(Woken::Busy), Reach::MidTurn),
             (Some(Woken::Nobody), Reach::Unreachable),
+            (Some(Woken::Untried), Reach::Queued),
         ];
         for (woken, reach) in cases {
             assert_eq!(Reach::of(woken), reach, "{woken:?}");

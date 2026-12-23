@@ -42,9 +42,6 @@ const NOTE_MAX_BYTES: usize = 800;
 const TODO_MAX_BYTES: usize = 400;
 /// The most bytes one open thread's entry takes.
 const THREAD_MAX_BYTES: usize = 300;
-/// The most seen agents read to find those of one project, from every
-/// project: far more than a day's agents on one machine.
-const AGENTS_SCAN: usize = 1_000;
 /// The most bytes an agent's name takes as shown.
 const AGENT_NAME_MAX_BYTES: usize = 80;
 /// The most bytes a lock's name takes as shown: past the longest name.
@@ -249,10 +246,12 @@ fn project_agents(
     now: EpochSeconds,
 ) -> Result<Vec<Result<SeenAgent, ConfigError>>, ConfigError> {
     Ok(store
-        .seen_agents(now.before(AGENT_AROUND_WINDOW), AGENTS_SCAN)?
+        .agents_in(
+            project.root(),
+            now.before(AGENT_AROUND_WINDOW),
+            Listing::Agents.limit() + PAST_LIMIT,
+        )?
         .into_iter()
-        .filter(|agent| agent.project().as_ref() == Some(project.root()))
-        .take(Listing::Agents.limit() + PAST_LIMIT)
         .map(Ok)
         .collect())
 }

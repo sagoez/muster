@@ -1,8 +1,8 @@
 use strum::{EnumIter, EnumProperty};
 
 use crate::cli::mcp::context::bounds::{
-    CONTEXT_MAX_BYTES, LOCKS_MAX_BYTES, MIN_ENTRY_BYTES, MIN_NOTE_BYTES, PROJECTS_MAX_BYTES,
-    THREADS_MAX_BYTES, TODOS_MAX_BYTES,
+    AGENTS_MAX_BYTES, CONTEXT_MAX_BYTES, LOCKS_MAX_BYTES, MIN_ENTRY_BYTES, MIN_NOTE_BYTES,
+    PROJECTS_MAX_BYTES, THREADS_MAX_BYTES, TODOS_MAX_BYTES,
 };
 
 /// The property holding the line that heads a listing.
@@ -42,6 +42,15 @@ pub enum Listing {
         many = "locks"
     ))]
     Locks,
+    /// The agents seen in this project within the last day, by the name
+    /// `message_send` addresses.
+    #[strum(props(
+        heading = "Agents seen in this project in the last day, by the name message_send takes:",
+        more = "left out for room; message_agents lists them]",
+        one = "agent",
+        many = "agents"
+    ))]
+    Agents,
     /// Every registered project, this one first, which a note, todo or
     /// lock reaches by passing `project`.
     #[strum(props(
@@ -75,6 +84,7 @@ impl Listing {
             Self::Todos => TODOS_MAX_BYTES,
             Self::Threads => THREADS_MAX_BYTES,
             Self::Locks => LOCKS_MAX_BYTES,
+            Self::Agents => AGENTS_MAX_BYTES,
             Self::Projects => PROJECTS_MAX_BYTES,
             Self::Notes => CONTEXT_MAX_BYTES,
         }
@@ -84,7 +94,9 @@ impl Listing {
     fn min_entry_bytes(self) -> usize {
         match self {
             Self::Notes => MIN_NOTE_BYTES,
-            Self::Todos | Self::Threads | Self::Locks | Self::Projects => MIN_ENTRY_BYTES,
+            Self::Todos | Self::Threads | Self::Locks | Self::Agents | Self::Projects => {
+                MIN_ENTRY_BYTES
+            },
         }
     }
 

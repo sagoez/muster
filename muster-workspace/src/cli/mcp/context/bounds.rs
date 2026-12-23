@@ -13,7 +13,9 @@ pub const TODOS_MAX_BYTES: usize = 1_400;
 pub const THREADS_MAX_BYTES: usize = 700;
 /// The most bytes the held locks take, after the threads.
 pub const LOCKS_MAX_BYTES: usize = 600;
-/// The most bytes the registered projects take, after the locks.
+/// The most bytes the agents seen in the project take, after the locks.
+pub const AGENTS_MAX_BYTES: usize = 300;
+/// The most bytes the registered projects take, after the agents.
 pub const PROJECTS_MAX_BYTES: usize = 700;
 /// Fewer bytes than any entry takes as shown: once less room than this is
 /// left, no further entry can fit.

@@ -291,13 +291,14 @@ settings.
 |---|---|
 | 0 | Success |
 | 1 | A process did not end up as asked, the action failed, or the current state refused it (a taken name, an import conflict, a folder holding a project, a folder `projects add` finds inside a project, a todo another agent holds) |
-| 2 | The command line could not be parsed, set named nothing to change, a confirmation is missing, or a question was cancelled |
+| 2 | The command line could not be parsed, an option was given to a command that does not take it, set named nothing to change, a confirmation is missing, or a question was cancelled |
 | 3 | The muster service is unavailable or runs a newer version |
 | 4 | An invalid value: not a project, an unknown project or process, a refused argument, or an unusable file |
 | 130 | Interrupted with Ctrl-C while it waited at a terminal |
 
 Every invalid value exits 4, whether the argument parser or the command
-refuses it. Exit 2 is only for a command line that does not parse. A valid
+refuses it. Exit 2 is for how the command line is put together, never for
+a value on it. A valid
 request the current state refuses exits 1 with the kind `conflict`.
 
 ## At a terminal
@@ -1091,7 +1092,8 @@ hooks resolve (see [Agent names](#agent-names)), as `message_agents` and
 `muster message agents` list it; a recipient that does not read as such
 an id, exactly as typed, is refused. One never seen is accepted, and the
 send says so with `seen: false`. A body is not blank and holds at most
-2000 bytes. The sender is the agent's id, or the muster CLI for
+2000 bytes; the control characters in it, but for line breaks and tabs, are shown
+escaped by the listings. The sender is the agent's id, or the muster CLI for
 `muster message send` and `broadcast`, which anyone on the machine can run, so no sender
 is verified. Messages and the agents seen are kept for 7 days, and at most
 10,000 messages on the machine, the oldest dropped past that, pruned on
@@ -1199,7 +1201,8 @@ it sent them over an hour ago, by name and nothing of the bodies.
 
 `muster wakes` lists the newest 500 wakes: each send's wake and the retry that
 ended a wait, with how far it got. Retries that still find the agent working
-are not logged.
+are not logged. The log is the machine's, so `muster wakes` refuses
+`--project`.
 
 A reply wakes its recipient like any other message, so two agents can keep
 each other going. muster does not cap that: the letter tells each agent to

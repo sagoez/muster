@@ -41,7 +41,7 @@ impl LedgerRun<'_> {
     /// over its detail; its JSON is `ledger_read`'s.
     ///
     /// # Errors
-    /// Returns [`CliError::Usage`] for an agent, todo or kind out of form,
+    /// Returns [`CliError::InvalidArgument`] for an agent, todo or kind out of form,
     /// [`CliError::InvalidCursor`] for a cursor no page printed, and
     /// [`CliError`] for a store that cannot be read.
     pub fn run(self) -> Result<Answer, CliError> {
@@ -74,28 +74,29 @@ impl LedgerRun<'_> {
     /// The thread typed as `raw`.
     ///
     /// # Errors
-    /// Returns [`CliError::Usage`] for a blank or overlong id.
+    /// Returns [`CliError::InvalidArgument`] for a blank or overlong id.
     fn parse_todo(raw: &str) -> Result<TodoId, CliError> {
-        TodoId::try_new(raw.to_string()).map_err(|error| CliError::Usage(error.to_string()))
+        TodoId::try_new(raw.to_string())
+            .map_err(|error| CliError::InvalidArgument(error.to_string()))
     }
 
     /// The agent typed as `raw`, exactly as typed.
     ///
     /// # Errors
-    /// Returns [`CliError::Usage`] for a name no agent could have.
+    /// Returns [`CliError::InvalidArgument`] for a name no agent could have.
     fn parse_agent(raw: &str) -> Result<AgentId, CliError> {
         AgentId::exactly(raw)
-            .ok_or_else(|| CliError::Usage(format!("{} {raw}", LedgerWords::NotAnAgent)))
+            .ok_or_else(|| CliError::InvalidArgument(format!("{} {raw}", LedgerWords::NotAnAgent)))
     }
 
     /// The kind typed as `raw`.
     ///
     /// # Errors
-    /// Returns [`CliError::Usage`] for a kind no entry has, naming the kinds.
+    /// Returns [`CliError::InvalidArgument`] for a kind no entry has, naming the kinds.
     fn parse_kind(raw: &str) -> Result<LedgerKind, CliError> {
         raw.trim().parse().map_err(|_| {
             let kinds: Vec<String> = LedgerKind::iter().map(|kind| kind.to_string()).collect();
-            CliError::Usage(format!(
+            CliError::InvalidArgument(format!(
                 "{} {raw} ({})",
                 LedgerWords::NotAKind,
                 kinds.join("|")
@@ -255,8 +256,8 @@ mod tests {
             .build()
             .run();
 
-        assert!(matches!(bad_kind, Err(CliError::Usage(_))));
-        assert!(matches!(bad_agent, Err(CliError::Usage(_))));
+        assert!(matches!(bad_kind, Err(CliError::InvalidArgument(_))));
+        assert!(matches!(bad_agent, Err(CliError::InvalidArgument(_))));
         assert!(matches!(bad_cursor, Err(CliError::InvalidCursor(_))));
     }
 }

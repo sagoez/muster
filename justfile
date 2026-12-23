@@ -110,7 +110,7 @@ vendor-web:
         cp "$work/simple-icons/icons/$slug.svg" "$assets/icons/brands/$slug.svg"
     done
     cp "$work/simple-icons/LICENSE.md" "$assets/icons/brands/LICENSE.txt"
-    for icon in folder-open sticky-note check refresh-cw triangle-alert circle-x loader-circle circle-check circle-pause x square-terminal bot user pause eye-off; do
+    for icon in folder-open sticky-note check refresh-cw triangle-alert circle-x loader-circle circle-check circle-pause x square-terminal bot user pause eye-off message-square scroll-text megaphone arrow-left; do
         cp "$work/lucide-static/icons/$icon.svg" "$assets/icons/lucide/$icon.svg"
     done
     cp "$work/lucide-static/icons/square-terminal.svg" "$assets/icons/brands/terminal.svg"

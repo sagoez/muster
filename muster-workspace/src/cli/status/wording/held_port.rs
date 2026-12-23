@@ -4,7 +4,7 @@ use muster_domain::value::ProjectName;
 use muster_protocol::service::PortBlock;
 
 use super::supervised_holder::SupervisedHolder;
-use crate::cli::rows::report::HINT_SEPARATOR;
+use crate::cli::rows::problem::HINT_SEPARATOR;
 
 /// Opens the words naming a held port, before the port.
 const BLOCKED_PORT: &str = "port";

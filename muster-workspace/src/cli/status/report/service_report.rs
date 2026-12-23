@@ -77,7 +77,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::cli::rows::report::plain;
 
     /// `service status` says whether this muster would replace the service
     /// or is refused by it.
@@ -95,8 +94,20 @@ mod tests {
                 .build()
         };
 
-        assert!(plain(&Report::from(&status("0.9.0"))).contains(SERVICE_REPLACED_HINT));
-        assert!(plain(&Report::from(&status("0.10.0"))).contains(SERVICE_NEWER_HINT));
-        assert!(!plain(&Report::from(&status("0.9.1"))).contains("this muster"));
+        assert!(
+            Report::from(&status("0.9.0"))
+                .plain()
+                .contains(SERVICE_REPLACED_HINT)
+        );
+        assert!(
+            Report::from(&status("0.10.0"))
+                .plain()
+                .contains(SERVICE_NEWER_HINT)
+        );
+        assert!(
+            !Report::from(&status("0.9.1"))
+                .plain()
+                .contains("this muster")
+        );
     }
 }

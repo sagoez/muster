@@ -25,13 +25,7 @@ use crate::{
             hooked_shell::{HOOK_SEARCH_DEPTH, ancestors_up_to},
             shell_init::shell_init,
         },
-        present::{
-            emit::{
-                emit_bytes, emit_line, fail_command, fail_framed, finish_result, print_result,
-                written,
-            },
-            presenter::Presenter,
-        },
+        present::{answer_form::AnswerForm, or_end::OrEnd, output::Output, presenter::Presenter},
         rows::{report::Report, row::Row, row_kind::RowKind},
         service::{service_command::ServiceCommand, service_stopped::ServiceStopped},
         status::{ServiceStop, Title},
@@ -52,27 +46,26 @@ impl Dispatcher<'_> {
         MachineWide::Settings.refuse_project(self.invocation, json);
         match command {
             None | Some(ConfigCommand::List) => match settings(self.invocation) {
-                Ok(settings) => print_result(json, &SettingsView::from(&settings), |_| {
-                    emit_line(&settings_table(&settings));
+                Ok(settings) => AnswerForm::of(json).print(&SettingsView::from(&settings), |_| {
+                    Output::Line(&settings_table(&settings)).emit();
                 }),
-                Err(error) => fail_command(json, &error),
+                Err(error) => AnswerForm::of(json).fail(&error),
             },
             Some(ConfigCommand::Get { key }) => match settings(self.invocation) {
                 Ok(settings) => {
                     let view = SettingView::of(&settings, key);
-                    print_result(json, &view, |view| emit_line(view.value()));
+                    AnswerForm::of(json).print(&view, |view| Output::Line(view.value()).emit());
                 },
-                Err(error) => fail_command(json, &error),
+                Err(error) => AnswerForm::of(json).fail(&error),
             },
             Some(ConfigCommand::Set { key, value }) => {
                 let presenter = Presenter::detect(json);
                 match set_setting(self.invocation, key, &value) {
                     Ok(view) => {
-                        print_result(json, &view, |view| {
-                            written(presenter.show(&setting_rows(view)))
-                        });
+                        AnswerForm::of(json)
+                            .print(&view, |view| presenter.show(&setting_rows(view)).or_end());
                     },
-                    Err(error) => fail_command(json, &error),
+                    Err(error) => AnswerForm::of(json).fail(&error),
                 }
             },
         }
@@ -85,25 +78,28 @@ impl Dispatcher<'_> {
                 MachineWide::Service.refuse_project(self.invocation, json);
                 match self.invocation.service().status() {
                     Ok(status) => {
-                        print_result(json, &status, |status| Self::show(&Report::from(status)));
+                        AnswerForm::of(json)
+                            .print(&status, |status| Self::show(&Report::from(status)));
                     },
-                    Err(error) => fail_command(json, &error.into()),
+                    Err(error) => AnswerForm::of(json).fail(&error.into()),
                 }
             },
             ServiceCommand::Stop { json } => {
                 MachineWide::Service.refuse_project(self.invocation, json);
                 let presenter = Presenter::detect(json);
-                written(presenter.open(Title::without_project(CommandName::Service)));
+                presenter
+                    .open(Title::without_project(CommandName::Service))
+                    .or_end();
                 match self.invocation.service().stop() {
                     Ok(was_running) => {
                         let stopped = ServiceStopped::builder().stopped(was_running).build();
-                        print_result(json, &stopped, |_| {
-                            written(
-                                presenter.finish(&Report::from(ServiceStop::from(was_running))),
-                            );
+                        AnswerForm::of(json).print(&stopped, |_| {
+                            presenter
+                                .finish(&Report::from(ServiceStop::from(was_running)))
+                                .or_end();
                         });
                     },
-                    Err(error) => fail_framed(presenter, json, &error.into()),
+                    Err(error) => AnswerForm::of(json).fail_in(presenter, &error.into()),
                 }
             },
         }
@@ -151,16 +147,16 @@ impl Dispatcher<'_> {
             detach.as_ref(),
         ));
         let view = DoctorView::of(&probes);
-        finish_result(json, view.failed(), &view, |view| {
-            written(Presenter::detect(false).show(&Report::from(view)));
+        AnswerForm::of(json).finish(view.failed(), &view, |view| {
+            Presenter::detect(false).show(&Report::from(view)).or_end();
         });
     }
 
     /// Prints the prompt hook for `shell`, running this binary.
     pub(super) fn print_hook(ports: &dyn CliPorts, shell: HookShell) {
         match shell_init(ports, shell, &this_binary()) {
-            Ok(script) => emit_bytes(script.as_bytes()),
-            Err(error) => fail_command(false, &error),
+            Ok(script) => Output::Raw(script.as_bytes()).emit(),
+            Err(error) => AnswerForm::Lines.fail(&error),
         }
     }
 

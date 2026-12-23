@@ -9,8 +9,8 @@ use super::dispatcher::Dispatcher;
 use crate::cli::{
     command_line::cli_exit::CliExit,
     failure::error::CliError,
-    present::emit::{emit_line, fail_command},
-    rows::report::print_note,
+    present::{answer_form::AnswerForm, output::Output},
+    rows::row::Row,
     view::{view_launch::ViewLaunch, view_started::ViewStarted},
 };
 
@@ -29,10 +29,10 @@ impl Dispatcher<'_> {
         let cwd = self
             .invocation
             .cwd()
-            .unwrap_or_else(|error| fail_command(false, &error));
+            .unwrap_or_else(|error| AnswerForm::Lines.fail(&error));
         let floor = self
             .view_floor()
-            .unwrap_or_else(|error| fail_command(false, &error));
+            .unwrap_or_else(|error| AnswerForm::Lines.fail(&error));
         let launch = ViewLaunch::builder()
             .port(port)
             .open(!no_open)
@@ -81,10 +81,10 @@ impl Dispatcher<'_> {
     /// Prints the view's address and how to stop it, and warns on stderr why
     /// the browser did not open when it did not.
     fn announce_view(started: &ViewStarted) {
-        emit_line(started.url());
-        emit_line(VIEW_STOP_HINT);
+        Output::Line(started.url()).emit();
+        Output::Line(VIEW_STOP_HINT).emit();
         if let Some(note) = started.browser_note() {
-            print_note(&note);
+            Row::warning(&note).print_on_stderr();
         }
     }
 }

@@ -1,16 +1,7 @@
-use std::{
-    io,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::sync::{OnceLock, atomic::Ordering};
 
-use muster_os::{
-    locked::Locked,
-    signal_hold::{SignalHold, catch_ending_signals},
-};
-use signal_hook::{consts::SIGINT, flag::register};
+use muster_os::{locked::Locked, signal_hold::SignalHold};
+use signal_hook::consts::SIGINT;
 
 use super::interrupt_flags::Flags;
 
@@ -32,7 +23,7 @@ pub struct InterruptGuard {
 impl InterruptGuard {
     /// Arms `SIGINT` as a flag until the guard drops.
     pub fn arm() -> Self {
-        let flags = FLAGS.get_or_init(|| register_flags().ok()).as_ref();
+        let flags = FLAGS.get_or_init(|| Flags::register().ok()).as_ref();
         let hold = flags.and_then(|flags| {
             let mut armed = flags.armed.locked();
             if *armed == 0 {
@@ -62,27 +53,13 @@ impl Drop for InterruptGuard {
     }
 }
 
-/// Catches the ending signals and registers the flag `SIGINT` sets.
-///
-/// # Errors
-/// Returns the [`io::Error`] of a handler that could not be registered.
-fn register_flags() -> io::Result<Flags> {
-    catch_ending_signals()?;
-    let flags = Flags {
-        interrupted: Arc::new(AtomicBool::new(false)),
-        armed: Mutex::new(0),
-    };
-    register(SIGINT, Arc::clone(&flags.interrupted))?;
-    Ok(flags)
-}
-
 #[cfg(test)]
 mod tests {
     use muster_os::child_group;
     use signal_hook::low_level::raise;
 
     use super::*;
-    use crate::cli::{failure::error::CliError, present::presenter::asked};
+    use crate::cli::{failure::error::CliError, present::presenter::Presenter};
 
     /// A `SIGINT` while armed only sets the flag, a new guard starts clear,
     /// a nested guard leaves the outer one armed and interrupted, and a
@@ -107,7 +84,8 @@ mod tests {
         drop(inner);
         raise(SIGINT).unwrap();
         assert!(outer.interrupted());
-        let put: Result<(), CliError> = asked(|| unreachable!("the question is never put"));
+        let put: Result<(), CliError> =
+            Presenter::asked(|| unreachable!("the question is never put"));
         assert!(matches!(put, Err(CliError::Cancelled)));
     }
 }

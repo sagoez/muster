@@ -138,10 +138,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        cli::{
-            rows::report::plain,
-            stack::init::{InitOffer, testing::candidate},
-        },
+        cli::stack::init::{InitOffer, testing::candidate},
         detect::DetectSource,
     };
 
@@ -168,7 +165,7 @@ mod tests {
         ];
 
         assert_eq!(
-            plain(&scan(found.clone(), false).offer()),
+            scan(found.clone(), false).offer().plain(),
             format!(
                 "scanned /p/shop\n[x] dev   npm run dev   package-json\n[ ] lint  npm run lint  package-json\n{YES_HINT}"
             )
@@ -187,12 +184,12 @@ mod tests {
     /// its own.
     #[test]
     fn nothing_found_says_how_to_add_one() {
-        let rendered = plain(&scan(Vec::new(), false).offer());
+        let rendered = scan(Vec::new(), false).offer().plain();
         assert!(rendered.starts_with("scanned /p/shop\n"), "{rendered}");
         assert!(rendered.contains("muster add"), "{rendered}");
         assert!(!rendered.contains(HERE_HINT), "{rendered}");
 
-        let rendered = plain(&scan(Vec::new(), true).nothing_found());
+        let rendered = scan(Vec::new(), true).nothing_found().plain();
         assert!(rendered.contains("`muster init --project .`"), "{rendered}");
     }
 
@@ -211,10 +208,10 @@ mod tests {
         };
 
         assert_eq!(
-            plain(&view(Some(shop)).additions()),
+            view(Some(shop)).additions().plain(),
             "scanned /p/shop\n◇ registered project shop  /p/shop\n+ web"
         );
-        assert_eq!(plain(&view(None).additions()), "scanned /p/shop\n+ web");
+        assert_eq!(view(None).additions().plain(), "scanned /p/shop\n+ web");
     }
 
     /// The JSON names the folder scanned, lists each candidate with its

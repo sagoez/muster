@@ -8,11 +8,7 @@ use typed_builder::TypedBuilder;
 use super::{notice_line::NoticeLine, outcome_line::OutcomeLine};
 use crate::cli::{
     present::next_step::NextSteps,
-    rows::{
-        report::{Report, tally},
-        row::Row,
-        row_kind::RowKind,
-    },
+    rows::{report::Report, row::Row, row_kind::RowKind},
     status::{FailureReason, Title},
 };
 
@@ -60,7 +56,7 @@ impl ActionRows<'_> {
             .iter()
             .map(|process| OutcomeLine::of(self.done, process).row(self.reasons))
             .collect();
-        let summary = tally(&acted);
+        let summary = Report::tally(&acted);
         let mut rows = vec![Row::unlabeled(
             RowKind::Dim,
             home_relative(self.done.project().root(), self.home),
@@ -172,7 +168,6 @@ mod tests {
     use super::*;
     use crate::cli::{
         present::json_text::JsonText,
-        rows::report::plain,
         status::{ServiceStop, testing::*},
     };
 
@@ -242,7 +237,7 @@ mod tests {
         assert_eq!(rows.title(), "muster up · shop");
         assert_eq!(rows.summary().as_deref(), Some("2 failed · 1 ok"));
         assert!(rows.failed(), "the frame closes as a failure");
-        insta::assert_snapshot!("up_report_plain", plain(&rows));
+        insta::assert_snapshot!("up_report_plain", rows.plain());
         insta::assert_snapshot!("up_report_json", JsonText::of(&report).unwrap().to_string());
     }
 
@@ -286,7 +281,7 @@ mod tests {
         assert!(report.failed());
         insta::assert_snapshot!(
             "up_report_blocked_plain",
-            plain(&ActionRows::builder().done(&report).build().report())
+            ActionRows::builder().done(&report).build().report().plain()
         );
         insta::assert_snapshot!(
             "up_report_blocked_json",
@@ -339,7 +334,7 @@ mod tests {
             "muster rm · shop",
             "muster service",
         ]);
-        let printed: Vec<String> = reports.iter().map(plain).collect();
+        let printed: Vec<String> = reports.iter().map(Report::plain).collect();
         insta::assert_snapshot!("framed_plain", printed.join("\n\n"));
     }
 
@@ -366,7 +361,7 @@ mod tests {
             .claiming_notices_about(&[name("api")]);
 
         assert!(report.other_notices().is_empty());
-        let rendered = plain(&ActionRows::builder().done(&report).build().report());
+        let rendered = ActionRows::builder().done(&report).build().report().plain();
         assert_eq!(
             rendered,
             "/home/me/shop\n■ api  cannot start\n  the pid 4242 may still run unsupervised"
@@ -391,7 +386,7 @@ mod tests {
             .build();
 
         assert!(!report.failed());
-        let rendered = plain(&ActionRows::builder().done(&report).build().report());
+        let rendered = ActionRows::builder().done(&report).build().report().plain();
         assert!(rendered.contains("other notices"), "{rendered}");
     }
 
@@ -407,7 +402,7 @@ mod tests {
         assert!(!report.failed());
         insta::assert_snapshot!(
             "up_nothing",
-            plain(&ActionRows::builder().done(&report).build().report())
+            ActionRows::builder().done(&report).build().report().plain()
         );
     }
 
@@ -427,7 +422,7 @@ mod tests {
             .other_notices(vec![])
             .build();
 
-        let rendered = plain(&ActionRows::builder().done(&report).build().report());
+        let rendered = ActionRows::builder().done(&report).build().report().plain();
 
         assert!(!rendered.contains("web"), "{rendered}");
         let row = |named: &str| {
@@ -454,7 +449,7 @@ mod tests {
             .build()
             .with_none_autostart(true);
 
-        let rendered = plain(&ActionRows::builder().done(&report).build().report());
+        let rendered = ActionRows::builder().done(&report).build().report().plain();
         assert!(
             rendered.contains("no process starts on up; `muster set <name> --autostart` adds one"),
             "{rendered}"
@@ -479,7 +474,7 @@ mod tests {
             .build();
 
         assert_eq!(
-            plain(&ActionRows::builder().done(&report).build().report()),
+            ActionRows::builder().done(&report).build().report().plain(),
             "/home/me/shop\n■ api  not paused: it is not running"
         );
     }
@@ -507,7 +502,7 @@ mod tests {
         assert!(report.failed());
         insta::assert_snapshot!(
             "stop_still_stopping",
-            plain(&ActionRows::builder().done(&report).build().report())
+            ActionRows::builder().done(&report).build().report().plain()
         );
     }
 
@@ -553,7 +548,7 @@ mod tests {
             .build()
             .report();
         assert_eq!(rows.summary().as_deref(), Some("1 failed"));
-        let rendered = plain(&rows);
+        let rendered = rows.plain();
         assert!(!rendered.contains("crashed"), "{rendered}");
         assert!(
             rendered.contains("\n▲ cron   failed  signal SIGKILL\n"),
@@ -561,37 +556,34 @@ mod tests {
         );
         insta::assert_snapshot!("action_failure", rendered);
         let shop = shop_project();
-        let named = plain(
-            &ActionRows::builder()
-                .done(&report)
-                .project(Some(&shop))
-                .build()
-                .report(),
-        );
+        let named = ActionRows::builder()
+            .done(&report)
+            .project(Some(&shop))
+            .build()
+            .report()
+            .plain();
         assert!(
             named.ends_with("\nRun muster logs -p shop infra to see why it failed."),
             "run with -p or outside the project, the step names it: {named}"
         );
         let github = project_at(".github", "/home/me/code/.github");
-        let folder = plain(
-            &ActionRows::builder()
-                .done(&report)
-                .project(Some(&github))
-                .home(Some(Path::new("/home/me")))
-                .build()
-                .report(),
-        );
+        let folder = ActionRows::builder()
+            .done(&report)
+            .project(Some(&github))
+            .home(Some(Path::new("/home/me")))
+            .build()
+            .report()
+            .plain();
         assert!(
             folder.ends_with("\nRun muster logs -p '~/code/.github' infra to see why it failed."),
             "a name that reads as a folder is named by its folder: {folder}"
         );
-        let homed = plain(
-            &ActionRows::builder()
-                .done(&report)
-                .home(Some(Path::new("/home/me")))
-                .build()
-                .report(),
-        );
+        let homed = ActionRows::builder()
+            .done(&report)
+            .home(Some(Path::new("/home/me")))
+            .build()
+            .report()
+            .plain();
         assert!(
             homed.starts_with("~/shop\n"),
             "the folder reads from `~` as `muster ps` writes it: {homed}"
@@ -628,13 +620,12 @@ mod tests {
             .whole(error.to_string())
             .never_launched(true)
             .build();
-        let rendered = plain(
-            &ActionRows::builder()
-                .done(&report)
-                .reasons(&[reason])
-                .build()
-                .report(),
-        );
+        let rendered = ActionRows::builder()
+            .done(&report)
+            .reasons(&[reason])
+            .build()
+            .report()
+            .plain();
         assert_eq!(rendered.matches("could not start").count(), 1, "{rendered}");
         assert!(
             rendered.ends_with("\nRun muster notices to see why it did not start."),

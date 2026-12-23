@@ -22,8 +22,8 @@ use crate::cli::{
         plugin_change::PluginChange,
         plugin_commands::{MARKETPLACE, MARKETPLACE_NAME, PLUGIN, PluginCommands},
     },
-    present::emit::emit_line,
-    rows::report::print_note,
+    present::output::Output,
+    rows::row::Row,
 };
 
 /// The exit code a shell gives a command a signal ended, plus the signal.
@@ -88,7 +88,7 @@ impl McpRegister {
             && self.change == PluginChange::Add
             && let Some(note) = cli.after_add()
         {
-            print_note(note);
+            Row::warning(note).print_on_stderr();
         }
         Ok(failed)
     }
@@ -113,15 +113,16 @@ impl McpRegister {
             if status.success() {
                 continue;
             }
-            print_note(&format!(
+            Row::warning(format!(
                 "{FAILED_COMMAND} {}",
                 commands.typed(slice::from_ref(words))
-            ));
+            ))
+            .print_on_stderr();
             if self.change == PluginChange::Add && index == 0 {
-                print_note(&format!(
+                Row::warning(format!(
                     "{CONFLICT_LEAD} {program} {PLUGIN} {MARKETPLACE} {MARKETPLACE_REMOVE} {MARKETPLACE_NAME}{CONFLICT_THEN} {APP_NAME} {MCP_SUBCOMMAND} {ADD_SUBCOMMAND} {agent}",
                     agent = self.agent
-                ));
+                )).print_on_stderr();
             }
             return Ok(Some(Self::exit_code(status)));
         }
@@ -151,7 +152,7 @@ impl McpRegister {
     /// since it started and nothing runnable is left at its path.
     fn zed(self) -> Result<(), CliError> {
         if self.change == PluginChange::Remove {
-            print_note(ZED_REMOVE_NOTE);
+            Row::warning(ZED_REMOVE_NOTE).print_on_stderr();
             return Ok(());
         }
         let binary = this_binary();
@@ -161,8 +162,8 @@ impl McpRegister {
             "args": [MCP_SUBCOMMAND],
         });
         let entry = serde_json::to_string_pretty(&entry).unwrap_or_default();
-        emit_line(&format!("\"{MCP_CONNECTION_KEY}\": {entry}"));
-        print_note(ZED_ADD_NOTE);
+        Output::Line(&format!("\"{MCP_CONNECTION_KEY}\": {entry}")).emit();
+        Row::warning(ZED_ADD_NOTE).print_on_stderr();
         Ok(())
     }
 

@@ -11,10 +11,10 @@ use muster_protocol::service::ProjectStatus;
 use super::dispatcher::Dispatcher;
 use crate::cli::{
     failure::{error::CliError, error_chain::ErrorChain},
-    present::emit::{emit_line, fail_command, print_result},
+    present::{answer_form::AnswerForm, output::Output},
     rows::{
         health::Health,
-        report::{NOTE_INDENT, print_note},
+        row::{NOTE_INDENT, Row},
     },
     status::{
         FailureReason, LineFit, NoticeList, PsContext, PsLines, PsShape, PsTable, ReasonReader,
@@ -48,7 +48,7 @@ impl Dispatcher<'_> {
         match inside {
             Ok(ProjectTarget::Registered(_)) => self.ps(Self::line_layout(false), false),
             Ok(ProjectTarget::Unregistered(_)) => self.ps(Self::line_layout(true), false),
-            Err(error) => fail_command(false, &error),
+            Err(error) => AnswerForm::Lines.fail(&error),
         }
     }
 
@@ -76,9 +76,9 @@ impl Dispatcher<'_> {
                 name_project,
             }) => {
                 let views: Vec<ProjectView> = statuses.iter().map(ProjectView::from).collect();
-                print_result(json, &views, |_| {
+                AnswerForm::of(json).print(&views, |_| {
                     if shape.wide() {
-                        emit_line(
+                        Output::Line(
                             &PsTable::builder()
                                 .statuses(&statuses)
                                 .shape(shape)
@@ -86,7 +86,8 @@ impl Dispatcher<'_> {
                                 .unread(&unread)
                                 .build()
                                 .render(),
-                        );
+                        )
+                        .emit();
                         return;
                     }
                     let context = PsContext::builder()
@@ -98,10 +99,10 @@ impl Dispatcher<'_> {
                         .home(BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
                         .now(SystemTime::now())
                         .build();
-                    emit_line(&PsLines::new(&statuses, &context).render());
+                    Output::Line(&PsLines::new(&statuses, &context).render()).emit();
                 });
             },
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         }
     }
 
@@ -208,7 +209,7 @@ impl Dispatcher<'_> {
                     .iter()
                     .map(|notice| NoticeView::for_project(notice, &project))
                     .collect();
-                print_result(json, &views, |_| {
+                AnswerForm::of(json).print(&views, |_| {
                     Self::show(
                         &NoticeList::builder()
                             .project(&project)
@@ -219,10 +220,10 @@ impl Dispatcher<'_> {
                     );
                 });
                 if !log.service_running() {
-                    print_note(NO_SERVICE_NOTICES);
+                    Row::warning(NO_SERVICE_NOTICES).print_on_stderr();
                 }
             },
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         }
     }
 }

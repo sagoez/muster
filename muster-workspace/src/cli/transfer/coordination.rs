@@ -12,7 +12,7 @@ use typed_builder::TypedBuilder;
 use crate::{
     cli::{
         failure::error::CliError,
-        rows::{answer::Answer, report::plural, row::Row, row_kind::RowKind},
+        rows::{answer::Answer, noun::Noun, row::Row, row_kind::RowKind},
         transfer::{coordination_command::CoordinationCommand, text_file::TextFile},
     },
     exchange::{CoordinationSnapshot, SNAPSHOT_VERSION},
@@ -34,18 +34,6 @@ const VALUES: &str = "values";
 const EXPORTED: &str = "exported";
 /// Opens the line saying what an import restored.
 const IMPORTED: &str = "imported";
-/// One note, counted; notes are what `muster note` calls the scratchpads.
-const NOTE: &str = "note";
-/// Several notes, counted.
-const NOTES: &str = "notes";
-/// One todo, counted.
-const TODO: &str = "todo";
-/// Several todos, counted.
-const TODOS_COUNTED: &str = "todos";
-/// One value, counted.
-const VALUE: &str = "value";
-/// Several values, counted.
-const VALUES_COUNTED: &str = "values";
 
 /// A project's coordination state, as `muster coordination` moves it to and
 /// from a file.
@@ -163,15 +151,11 @@ impl CoordinationState<'_> {
     /// How many notes, todos and values `snapshot` holds, each counted with its
     /// singular or plural noun, as `muster export` counts processes.
     fn counted(snapshot: &CoordinationSnapshot) -> String {
-        ValueList::of_values(
-            [
-                (snapshot.scratchpads().len(), NOTE, NOTES),
-                (snapshot.todos().len(), TODO, TODOS_COUNTED),
-                (snapshot.values().len(), VALUE, VALUES_COUNTED),
-            ]
-            .into_iter()
-            .map(|(count, one, many)| format!("{count} {}", plural(count, one, many))),
-        )
+        ValueList::of_values([
+            Noun::Note.counted(snapshot.scratchpads().len()),
+            Noun::Todo.counted(snapshot.todos().len()),
+            Noun::Value.counted(snapshot.values().len()),
+        ])
         .written(ListForm::Commas)
     }
 }

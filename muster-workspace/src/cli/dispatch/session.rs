@@ -15,10 +15,7 @@ use crate::cli::{
     control::process::running_named_or_chosen,
     failure::error::CliError,
     pane::{open::open_here, open_args::OpenArgs, opened_line::OpenedLine},
-    present::{
-        emit::{fail_command, fail_framed, print_result, set_exit_code, written},
-        presenter::Presenter,
-    },
+    present::{answer_form::AnswerForm, or_end::OrEnd, presenter::Presenter},
     session::{
         attach::attach_named,
         host::host_terminal::HostTerminal,
@@ -59,9 +56,11 @@ impl Dispatcher<'_> {
         });
         let (terminal, project, detach) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         };
-        written(presenter.open(Title::of_command(CommandName::Attach, project.name())));
+        presenter
+            .open(Title::of_command(CommandName::Attach, project.name()))
+            .or_end();
         let result = self.invocation.connect().and_then(|client| {
             let name = running_named_or_chosen(&client, &project, name, presenter)?;
             attach_named(
@@ -77,7 +76,7 @@ impl Dispatcher<'_> {
         });
         match result {
             Ok((name, end)) => Self::finish_attach(presenter, &project, &name, read_only, &end),
-            Err(error) => fail_framed(presenter, json, &error),
+            Err(error) => AnswerForm::of(json).fail_in(presenter, &error),
         }
     }
 
@@ -98,10 +97,10 @@ impl Dispatcher<'_> {
             AttachEnd::Detached => false,
         };
         if failed {
-            set_exit_code(CliExit::ActionFailed);
+            CliExit::ActionFailed.set();
         }
         if let Some(line) = end.closing_line(project.root(), name, read_only) {
-            written(presenter.conclude(&line));
+            presenter.conclude(&line).or_end();
         }
         match end {
             AttachEnd::Signalled(signal) => {
@@ -136,9 +135,11 @@ impl Dispatcher<'_> {
         });
         let project = match project {
             Ok(project) => project,
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         };
-        written(presenter.open(Title::of_command(CommandName::Open, project.name())));
+        presenter
+            .open(Title::of_command(CommandName::Open, project.name()))
+            .or_end();
         let result = self.invocation.connect().and_then(|client| {
             open_here(
                 &client,
@@ -150,10 +151,10 @@ impl Dispatcher<'_> {
             )
         });
         match result {
-            Ok(view) => print_result(json, &view, |view| {
-                written(presenter.conclude(&OpenedLine(view).to_string()));
+            Ok(view) => AnswerForm::of(json).print(&view, |view| {
+                presenter.conclude(&OpenedLine(view).to_string()).or_end();
             }),
-            Err(error) => fail_framed(presenter, json, &error),
+            Err(error) => AnswerForm::of(json).fail_in(presenter, &error),
         }
     }
 
@@ -176,10 +177,12 @@ impl Dispatcher<'_> {
         });
         let (store, plan, attach) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         };
         if let Some(name) = plan.project_name() {
-            written(presenter.open(Title::of_action(Action::Run, &name)));
+            presenter
+                .open(Title::of_action(Action::Run, &name))
+                .or_end();
         }
         let name = plan.draft().name().clone();
         let mut spinners = presenter.spinners();
@@ -194,7 +197,7 @@ impl Dispatcher<'_> {
         drop(spinners);
         let (client, project, report) = match started {
             Ok(started) => started,
-            Err(error) => fail_framed(presenter, json, &error),
+            Err(error) => AnswerForm::of(json).fail_in(presenter, &error),
         };
         let reasons = if json {
             Vec::new()
@@ -212,7 +215,7 @@ impl Dispatcher<'_> {
             .home(home_dir().as_deref())
             .build()
             .report();
-        written(presenter.body(&rows));
+        presenter.body(&rows).or_end();
         match attach_named(
             client,
             &project,
@@ -223,8 +226,8 @@ impl Dispatcher<'_> {
             Self::announcer(presenter),
         ) {
             Ok(end) => Self::finish_attach(presenter, &project, &name, false, &end),
-            Err(CliError::Client(ClientError::NotRunning(_))) => written(presenter.close(&rows)),
-            Err(error) => fail_framed(presenter, json, &error),
+            Err(CliError::Client(ClientError::NotRunning(_))) => presenter.close(&rows).or_end(),
+            Err(error) => AnswerForm::of(json).fail_in(presenter, &error),
         }
     }
 }

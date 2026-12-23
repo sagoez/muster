@@ -7,10 +7,7 @@ use super::{dispatcher::Dispatcher, ending::YES_FLAG};
 use crate::cli::{
     command_line::CommandName,
     failure::error::CliError,
-    present::{
-        emit::{fail_command, fail_framed, finish_result, print_result, written},
-        presenter::Presenter,
-    },
+    present::{answer_form::AnswerForm, or_end::OrEnd, presenter::Presenter},
     project::registration::Registration,
     rows::report::Report,
     stack::{
@@ -32,10 +29,9 @@ impl Dispatcher<'_> {
         let json = args.json();
         let presenter = Presenter::detect(json);
         match args.apply_to(self.invocation) {
-            Ok(view) => print_result(json, &view, |view| {
-                written(presenter.show(&Report::from(view)))
-            }),
-            Err(error) => fail_command(json, &error),
+            Ok(view) => AnswerForm::of(json)
+                .print(&view, |view| presenter.show(&Report::from(view)).or_end()),
+            Err(error) => AnswerForm::of(json).fail(&error),
         }
     }
 
@@ -50,9 +46,11 @@ impl Dispatcher<'_> {
         });
         let (store, plan) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         };
-        written(presenter.open(Title::of_action(Action::Remove, plan.project().name())));
+        presenter
+            .open(Title::of_action(Action::Remove, plan.project().name()))
+            .or_end();
         let mut spinners = presenter.spinners();
         let result = self.invocation.connect().and_then(|client| {
             plan.carry_out(
@@ -64,11 +62,11 @@ impl Dispatcher<'_> {
         drop(spinners);
         match result {
             Ok(view) => {
-                finish_result(json, view.failed(), &view, |view| {
-                    written(presenter.finish(&Report::from(view)))
+                AnswerForm::of(json).finish(view.failed(), &view, |view| {
+                    presenter.finish(&Report::from(view)).or_end()
                 });
             },
-            Err(error) => fail_framed(presenter, json, &error),
+            Err(error) => AnswerForm::of(json).fail_in(presenter, &error),
         }
     }
 
@@ -88,7 +86,7 @@ impl Dispatcher<'_> {
         });
         let (store, offer) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         };
         if json || yes || !presenter.is_interactive() || offer.candidates().is_empty() {
             let added = if yes {
@@ -99,7 +97,7 @@ impl Dispatcher<'_> {
                     .autostart(None)
                     .build()
                     .add(&offer.suggested())
-                    .unwrap_or_else(|error| fail_command(json, &error))
+                    .unwrap_or_else(|error| AnswerForm::of(json).fail(&error))
             } else {
                 InitAdded::default()
             };
@@ -110,21 +108,21 @@ impl Dispatcher<'_> {
                 .registered(added.registered().clone())
                 .offered_here(offer.offered_here())
                 .build();
-            print_result(json, &view, |view| {
+            AnswerForm::of(json).print(&view, |view| {
                 let report = match (view.candidates().is_empty(), yes) {
                     (true, _) => view.nothing_found(),
                     (false, true) => view.additions(),
                     (false, false) => view.offer(),
                 };
-                written(presenter.show(&report));
+                presenter.show(&report).or_end();
             });
             return;
         }
-        written(presenter.open(CommandName::Init.invocation()));
+        presenter.open(CommandName::Init.invocation()).or_end();
         match self.choose_and_add(presenter, store.as_ref(), &offer) {
-            Ok(None) => written(presenter.conclude(NOTHING_ADDED)),
-            Ok(Some(outro)) => written(presenter.conclude(&outro)),
-            Err(error) => fail_framed(presenter, false, &error),
+            Ok(None) => presenter.conclude(NOTHING_ADDED).or_end(),
+            Ok(Some(outro)) => presenter.conclude(&outro).or_end(),
+            Err(error) => AnswerForm::Lines.fail_in(presenter, &error),
         }
     }
 
@@ -183,10 +181,9 @@ impl Dispatcher<'_> {
         let json = args.json();
         let presenter = Presenter::detect(json);
         match args.add_to(self.invocation) {
-            Ok(view) => print_result(json, &view, |view| {
-                written(presenter.show(&Report::from(view)))
-            }),
-            Err(error) => fail_command(json, &error),
+            Ok(view) => AnswerForm::of(json)
+                .print(&view, |view| presenter.show(&Report::from(view)).or_end()),
+            Err(error) => AnswerForm::of(json).fail(&error),
         }
     }
 }

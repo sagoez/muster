@@ -14,7 +14,6 @@ use cliclack::{
 };
 use console::{Term, style};
 use muster_domain::value::{ProcessName, ProjectName, printable};
-use muster_os::sanitize::printable_lines;
 use muster_protocol::service::ProcessStatus;
 
 use crate::{
@@ -27,12 +26,10 @@ use crate::{
         rows::{
             columns::Columns,
             health::Health,
-            report::{
-                NOTE_INDENT, Report, SUMMARY_SEPARATOR, labeled_text, print_error, problem_lines,
-                write_plain,
-            },
-            row::Row,
-            row_kind::{RowKind, frame_dimmed},
+            problem::Problem,
+            report::{Report, SUMMARY_SEPARATOR},
+            row::{NOTE_INDENT, Row},
+            row_kind::RowKind,
         },
         status::LineFit,
     },
@@ -133,18 +130,13 @@ impl Presenter {
                 report
                     .rows()
                     .iter()
-                    .try_for_each(|row| framed_row(row, columns))?;
+                    .try_for_each(|row| Self::framed_row(row, columns))?;
                 match report.next_step() {
                     Some(step) => log::info(step),
                     None => Ok(()),
                 }
             },
-            Self::Plain => write_plain(
-                report,
-                &mut anstream::stdout(),
-                &mut anstream::stderr(),
-                true,
-            ),
+            Self::Plain => report.write_split(&mut anstream::stdout(), &mut anstream::stderr()),
         }
     }
 
@@ -171,15 +163,18 @@ impl Presenter {
         match self {
             Self::Interactive => {
                 Term::stderr().show_cursor()?;
-                let (head, hints) = problem_lines(&printable_lines(&error.to_string()));
-                let text = hints
+                let problem = Problem::of(error);
+                let text = problem
+                    .hints()
                     .iter()
-                    .fold(head, |text, hint| format!("{text}\n{}", frame_dimmed(hint)));
+                    .fold(problem.head().clone(), |text, hint| {
+                        format!("{text}\n{}", RowKind::frame_dimmed(hint))
+                    });
                 log::error(text)?;
                 outro_cancel("")
             },
             Self::Plain => {
-                print_error(error);
+                Problem::of(error).print();
                 Ok(())
             },
         }
@@ -203,7 +198,7 @@ impl Presenter {
         let line = printable(line);
         match self {
             Self::Interactive => log::step(line),
-            Self::Plain => print_line(&line),
+            Self::Plain => Self::print_line(&line),
         }
     }
 
@@ -215,7 +210,7 @@ impl Presenter {
         let line = printable(line);
         match self {
             Self::Interactive => outro(line),
-            Self::Plain => print_line(&line),
+            Self::Plain => Self::print_line(&line),
         }
     }
 
@@ -267,7 +262,7 @@ impl Presenter {
                 )
             })
             .collect();
-        asked(|| select(CHOOSE_PROCESS).items(&items).interact())
+        Self::asked(|| select(CHOOSE_PROCESS).items(&items).interact())
     }
 
     /// Asks which of `candidates` `muster init` adds, the suggested ones
@@ -297,7 +292,7 @@ impl Presenter {
             .filter(|candidate| candidate.suggested())
             .cloned()
             .collect();
-        asked(|| {
+        Self::asked(|| {
             multiselect(CHOOSE_CANDIDATES)
                 .items(&items)
                 .initial_values(suggested)
@@ -320,7 +315,7 @@ impl Presenter {
         argument: &'static str,
     ) -> Result<bool, CliError> {
         self.can_confirm(asked_for, argument)?;
-        asked(|| confirm(question).initial_value(initial).interact())
+        Self::asked(|| confirm(question).initial_value(initial).interact())
     }
 
     /// Checks that a yes-or-no question about `asked_for`, which `argument`
@@ -341,83 +336,83 @@ impl Presenter {
             }),
         }
     }
-}
 
-/// The answer to the question `ask` asks, with Ctrl-C held as a flag while
-/// it is on screen, so one pressed before the prompt reads keys raw cancels
-/// it rather than killing the command mid-frame. One already pressed under
-/// an enclosing guard cancels before the question is put.
-///
-/// # Errors
-/// Returns [`CliError::Cancelled`] when the person cancelled, or a
-/// [`CliError::Terminal`] when the terminal failed.
-pub(super) fn asked<T>(ask: impl FnOnce() -> io::Result<T>) -> Result<T, CliError> {
-    let guard = InterruptGuard::arm();
-    if guard.interrupted() {
-        return Err(CliError::Cancelled);
+    /// The answer to the question `ask` asks, with Ctrl-C held as a flag while
+    /// it is on screen, so one pressed before the prompt reads keys raw cancels
+    /// it rather than killing the command mid-frame. One already pressed under
+    /// an enclosing guard cancels before the question is put.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Cancelled`] when the person cancelled, or a
+    /// [`CliError::Terminal`] when the terminal failed.
+    pub(super) fn asked<T>(ask: impl FnOnce() -> io::Result<T>) -> Result<T, CliError> {
+        let guard = InterruptGuard::arm();
+        if guard.interrupted() {
+            return Err(CliError::Cancelled);
+        }
+        let answer = ask().map_err(Self::prompt_failure);
+        if guard.interrupted() {
+            return Err(CliError::Cancelled);
+        }
+        answer
     }
-    let answer = ask().map_err(prompt_failure);
-    if guard.interrupted() {
-        return Err(CliError::Cancelled);
+
+    /// A spinner line drawn on the terminal, showing `message`.
+    pub(super) fn start_spinner(message: String) -> ProgressBar {
+        let line = spinner();
+        line.start(message);
+        line
     }
-    answer
-}
 
-/// A spinner line drawn on the terminal, showing `message`.
-pub(super) fn start_spinner(message: String) -> ProgressBar {
-    let line = spinner();
-    line.start(message);
-    line
-}
-
-/// The failure of a prompt: cancelled when the person pressed Esc or
-/// Ctrl-C, a terminal failure otherwise.
-fn prompt_failure(error: io::Error) -> CliError {
-    match error.kind() {
-        io::ErrorKind::Interrupted => CliError::Cancelled,
-        _ => CliError::Terminal(error),
+    /// The failure of a prompt: cancelled when the person pressed Esc or
+    /// Ctrl-C, a terminal failure otherwise.
+    fn prompt_failure(error: io::Error) -> CliError {
+        match error.kind() {
+            io::ErrorKind::Interrupted => CliError::Cancelled,
+            _ => CliError::Terminal(error),
+        }
     }
-}
 
-/// Writes `text` and a line break to stdout.
-///
-/// # Errors
-/// Returns the [`io::Error`] of a failed write.
-fn print_line(text: &str) -> io::Result<()> {
-    let mut stdout = anstream::stdout();
-    stdout.write_all(format!("{text}\n").as_bytes())?;
-    stdout.flush()
-}
-
-/// `row` as a framed line of its kind, its label padded to `width` and its
-/// notes dimmed under it.
-///
-/// # Errors
-/// Returns the [`io::Error`] of a failed write.
-fn framed_row(row: &Row, columns: Columns) -> io::Result<()> {
-    let text = framed_text(row, columns);
-    match row.kind() {
-        RowKind::Ok => log::success(text),
-        RowKind::Hint => log::warning(text),
-        RowKind::Fail => log::error(text),
-        RowKind::Idle => {
-            let mark = row.kind().frame_mark();
-            Term::stderr().write_str(&MusterTheme.format_log(&text, &mark))
-        },
-        RowKind::Plain => log::info(text),
-        RowKind::Dim => log::remark(style(text).dim()),
+    /// Writes `text` and a line break to stdout.
+    ///
+    /// # Errors
+    /// Returns the [`io::Error`] of a failed write.
+    fn print_line(text: &str) -> io::Result<()> {
+        let mut stdout = anstream::stdout();
+        stdout.write_all(format!("{text}\n").as_bytes())?;
+        stdout.flush()
     }
-}
 
-/// The text of `row` in a frame: its label padded to `width`, then its
-/// detail, then each note dimmed on a line of its own.
-fn framed_text(row: &Row, columns: Columns) -> String {
-    let mut text = labeled_text(row, columns);
-    for note in row.notes() {
-        text.push('\n');
-        text.push_str(&frame_dimmed(note));
+    /// `row` as a framed line of its kind, its label padded to `width` and its
+    /// notes dimmed under it.
+    ///
+    /// # Errors
+    /// Returns the [`io::Error`] of a failed write.
+    fn framed_row(row: &Row, columns: Columns) -> io::Result<()> {
+        let text = Self::framed_text(row, columns);
+        match row.kind() {
+            RowKind::Ok => log::success(text),
+            RowKind::Hint => log::warning(text),
+            RowKind::Fail => log::error(text),
+            RowKind::Idle => {
+                let mark = row.kind().frame_mark();
+                Term::stderr().write_str(&MusterTheme.format_log(&text, &mark))
+            },
+            RowKind::Plain => log::info(text),
+            RowKind::Dim => log::remark(style(text).dim()),
+        }
     }
-    text
+
+    /// The text of `row` in a frame: its label padded to `width`, then its
+    /// detail, then each note dimmed on a line of its own.
+    fn framed_text(row: &Row, columns: Columns) -> String {
+        let mut text = row.labeled_text(columns);
+        for note in row.notes() {
+            text.push('\n');
+            text.push_str(&RowKind::frame_dimmed(note));
+        }
+        text
+    }
 }
 
 #[cfg(test)]
@@ -438,12 +433,15 @@ mod tests {
         ];
         let columns = Columns::of(&rows);
 
-        assert_eq!(framed_text(&rows[0], columns), "api         running");
         assert_eq!(
-            anstream::adapter::strip_str(&framed_text(&rows[1], columns)).to_string(),
+            Presenter::framed_text(&rows[0], columns),
+            "api         running"
+        );
+        assert_eq!(
+            anstream::adapter::strip_str(&Presenter::framed_text(&rows[1], columns)).to_string(),
             "dev server  failed\nboom"
         );
-        assert_eq!(framed_text(&rows[2], columns), "/p/muster.yml");
+        assert_eq!(Presenter::framed_text(&rows[2], columns), "/p/muster.yml");
     }
 
     /// The plain layout never asks: each question fails naming the argument
@@ -502,11 +500,11 @@ mod tests {
     /// as a usage error; anything else is the terminal failing.
     #[test]
     fn a_cancelled_prompt_is_a_usage_cancellation() {
-        let cancelled = prompt_failure(io::ErrorKind::Interrupted.into());
+        let cancelled = Presenter::prompt_failure(io::ErrorKind::Interrupted.into());
         assert!(matches!(cancelled, CliError::Cancelled));
         assert_eq!(CliExit::from(cancelled.kind()), CliExit::Usage);
         assert!(matches!(
-            prompt_failure(io::ErrorKind::BrokenPipe.into()),
+            Presenter::prompt_failure(io::ErrorKind::BrokenPipe.into()),
             CliError::Terminal(_)
         ));
     }

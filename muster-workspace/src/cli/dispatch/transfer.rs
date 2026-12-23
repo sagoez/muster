@@ -13,10 +13,7 @@ use super::dispatcher::Dispatcher;
 use crate::cli::{
     command_line::CommandName,
     failure::error::CliError,
-    present::{
-        emit::{emit_bytes, fail_command, finish_result, print_result, written},
-        presenter::Presenter,
-    },
+    present::{answer_form::AnswerForm, or_end::OrEnd, output::Output, presenter::Presenter},
     rows::report::Report,
     transfer::{
         coordination::CoordinationState,
@@ -38,16 +35,14 @@ impl Dispatcher<'_> {
         });
         let (store, stack, planned) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         };
         if dry_run {
             let view = match stack.dry_run(store.as_ref(), self.invocation.service(), &planned) {
                 Ok(view) => view,
-                Err(error) => fail_command(json, &error),
+                Err(error) => AnswerForm::of(json).fail(&error),
             };
-            print_result(json, &view, |view| {
-                written(presenter.show(&Report::from(view)))
-            });
+            AnswerForm::of(json).print(&view, |view| presenter.show(&Report::from(view)).or_end());
             return;
         }
         let mut spinners = presenter.spinners();
@@ -70,11 +65,11 @@ impl Dispatcher<'_> {
         drop(spinners);
         match result {
             Ok(view) => {
-                finish_result(json, view.failed(), &view, |view| {
-                    written(presenter.show(&Report::from(view)))
+                AnswerForm::of(json).finish(view.failed(), &view, |view| {
+                    presenter.show(&Report::from(view)).or_end()
                 });
             },
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         }
     }
 
@@ -102,7 +97,7 @@ impl Dispatcher<'_> {
     fn in_cwd_or_fail(&self, path: &Path, json: bool) -> PathBuf {
         self.invocation
             .in_cwd(path)
-            .unwrap_or_else(|error| fail_command(json, &error))
+            .unwrap_or_else(|error| AnswerForm::of(json).fail(&error))
     }
 
     /// Prints what `muster export` came to: the file's text on stdout, escaped
@@ -110,16 +105,15 @@ impl Dispatcher<'_> {
     pub(super) fn print_export(json: bool, exported: Result<Exported, CliError>) {
         match exported {
             Ok(Exported::Text(text)) if io::stdout().is_terminal() => {
-                emit_bytes(printable_lines(&text).as_bytes());
+                Output::Raw(printable_lines(&text).as_bytes()).emit();
             },
-            Ok(Exported::Text(text)) => emit_bytes(text.as_bytes()),
+            Ok(Exported::Text(text)) => Output::Raw(text.as_bytes()).emit(),
             Ok(Exported::Written(view)) => {
                 let presenter = Presenter::detect(json);
-                print_result(json, &view, |view| {
-                    written(presenter.show(&Report::from(view)))
-                });
+                AnswerForm::of(json)
+                    .print(&view, |view| presenter.show(&Report::from(view)).or_end());
             },
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         }
     }
 }

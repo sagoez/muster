@@ -222,10 +222,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
-    use crate::cli::{
-        project::testing::{idle, shop_store},
-        rows::report::plain,
-    };
+    use crate::cli::project::testing::{idle, shop_store};
 
     /// A listing of `name` at `root` with `processes`, `current` or not,
     /// following a 30 minute idle-stop setting.
@@ -253,10 +250,8 @@ mod tests {
             .build();
 
         assert_eq!(
-            plain(&ProjectListing::report(&[
-                listing("shop", "/home/me/shop", 3, true),
-                broken.clone()
-            ])),
+            ProjectListing::report(&[listing("shop", "/home/me/shop", 3, true), broken.clone()])
+                .plain(),
             "* shop  /home/me/shop  3 processes\n  ?     /srv/odd       unreadable: its name is \
              refused"
         );
@@ -278,10 +273,8 @@ mod tests {
             .build();
 
         assert_eq!(
-            plain(&ProjectListing::report(&[
-                listing("shop", "/home/me/shop", 3, true),
-                broken.clone()
-            ])),
+            ProjectListing::report(&[listing("shop", "/home/me/shop", 3, true), broken.clone()])
+                .plain(),
             "* shop  /home/me/shop  3 processes\n  blog  /srv/blog      unreadable: stored stop \
              grace is invalid"
         );
@@ -301,10 +294,10 @@ mod tests {
         ]);
 
         assert_eq!(
-            plain(&report),
+            report.plain(),
             "* shop    /home/me/shop  3 processes\n  blog-2  /srv/blog      1 process"
         );
-        assert!(plain(&ProjectListing::report(&[])).contains("muster add"));
+        assert!(ProjectListing::report(&[]).plain().contains("muster add"));
     }
 
     /// The JSON names, roots, counts and marks each project, with the idle
@@ -356,7 +349,7 @@ mod tests {
             ),
             (Some(idle("10m")), Some(IdleStopSource::Project))
         ]);
-        let rows = plain(&ProjectListing::report(&listings));
+        let rows = ProjectListing::report(&listings).plain();
         assert!(rows.ends_with("1 process  idle-stop 10m"), "{rows}");
         assert!(
             !rows.lines().next().unwrap().contains("idle-stop"),
@@ -402,7 +395,7 @@ mod tests {
             (shop.idle_stop(), shop.source(), shop.idle_stop_invalid()),
             (None, Some(IdleStopSource::Setting), &Some(reason.clone()))
         );
-        let rows = plain(&ProjectListing::report(&listings));
+        let rows = ProjectListing::report(&listings).plain();
         assert!(
             rows.contains(&format!("idle-stop unreadable: {reason}")),
             "{rows}"

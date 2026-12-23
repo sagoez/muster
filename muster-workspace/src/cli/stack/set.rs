@@ -378,7 +378,7 @@ mod tests {
     use super::{super::add_args::AddArgs, *};
     use crate::cli::{
         command_line::{args::Args, cli_exit::CliExit, command::Command, fake_ports::FakePorts},
-        rows::report::plain,
+        rows::report::Report,
     };
 
     /// `muster` run with `words`, parsed.
@@ -646,14 +646,14 @@ mod tests {
             .ports(Some(ports(&[5173, 3000])))
             .build();
         assert_eq!(
-            plain(&Report::from(&running_view(&replaced))),
+            Report::from(&running_view(&replaced)).plain(),
             "◇ updated api  ports 3000, 5173"
         );
         let cleared = ProcessChange::builder()
             .ports(Some(DeclaredPorts::default()))
             .build();
         assert_eq!(
-            plain(&Report::from(&running_view(&cleared))),
+            Report::from(&running_view(&cleared)).plain(),
             "◇ updated api  ports cleared"
         );
     }
@@ -705,7 +705,7 @@ mod tests {
             .build();
 
         assert_eq!(
-            plain(&Report::from(&view)),
+            Report::from(&view).plain(),
             format!("◇ api  {NOTHING_CHANGED}")
         );
         assert_eq!(serde_json::to_value(&view).unwrap()["changed"], false);
@@ -720,7 +720,7 @@ mod tests {
             .autostart(Some(false))
             .build();
         assert_eq!(
-            plain(&Report::from(&running_view(&quiet))),
+            Report::from(&running_view(&quiet)).plain(),
             "◇ updated api  description cleared, autostart off"
         );
 
@@ -728,9 +728,11 @@ mod tests {
             .command(Some(CommandLine::try_new("bin/api --v2").unwrap()))
             .build();
         assert!(
-            plain(&Report::from(&running_view(&command))).contains("`muster restart 'api'`"),
+            Report::from(&running_view(&command))
+                .plain()
+                .contains("`muster restart 'api'`"),
             "{}",
-            plain(&Report::from(&running_view(&command)))
+            Report::from(&running_view(&command)).plain()
         );
     }
 
@@ -744,7 +746,7 @@ mod tests {
 
         assert_eq!(SetView::change_words(&set), vec!["icon"]);
         assert_eq!(
-            plain(&Report::from(&running_view(&cleared))),
+            Report::from(&running_view(&cleared)).plain(),
             "◇ updated api  icon cleared"
         );
     }

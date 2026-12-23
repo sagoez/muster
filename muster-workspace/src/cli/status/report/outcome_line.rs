@@ -4,9 +4,7 @@ use strum::EnumMessage;
 
 use crate::cli::{
     rows::{
-        health::Health,
-        report::{HINT_SEPARATOR, SUMMARY_SEPARATOR},
-        row::Row,
+        health::Health, problem::HINT_SEPARATOR, report::SUMMARY_SEPARATOR, row::Row,
         row_kind::RowKind,
     },
     status::{FailureReason, SupervisedHolder},

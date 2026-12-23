@@ -12,11 +12,7 @@ use typed_builder::TypedBuilder;
 
 use super::ps_context::PsContext;
 use crate::cli::{
-    rows::{
-        health::Health,
-        report::{SUMMARY_SEPARATOR, plural},
-        row::Row,
-    },
+    rows::{health::Health, noun::Noun, report::SUMMARY_SEPARATOR, row::Row},
     status::{HeldPort, ShortDuration},
 };
 
@@ -32,10 +28,6 @@ const UP_WORD: &str = "up";
 const PERCENT: &str = "%";
 /// Digits after the point of that share.
 const CPU_PRECISION: usize = 1;
-/// Follows the count of a process's restarts: one.
-const RESTART: &str = "restart";
-/// Follows the count of a process's restarts: any other number.
-const RESTARTS: &str = "restarts";
 /// Says a client is attached; follows the count when there are several.
 const ATTACHED: &str = "attached";
 /// Opens the pid of a child that may still run unsupervised.
@@ -141,10 +133,7 @@ impl ProcessLine<'_> {
         }
         let restarts = *process.restarts();
         if restarts > 0 {
-            facts.push(format!(
-                "{restarts} {}",
-                plural(restarts as usize, RESTART, RESTARTS)
-            ));
+            facts.push(Noun::Restart.counted(restarts as usize));
         }
         match *process.attached() {
             0 => {},

@@ -16,7 +16,7 @@ use muster_os::path::home_dir;
 
 use crate::cli::{
     command_line::cli_ports::CliPorts, failure::error::CliError,
-    hook::shell_registration::name_in_hooked_shell, rows::report::print_note,
+    hook::shell_registration::name_in_hooked_shell, rows::row::Row,
 };
 
 /// Between the project acted on and the one the current folder is in.
@@ -206,7 +206,7 @@ impl<'a> Invocation<'a> {
         target: &ProjectTarget,
     ) -> Result<(), CliError> {
         if let Some(here) = self.overridden(store, target)? {
-            print_note(&override_note(target, &here));
+            Row::warning(override_note(target, &here)).print_on_stderr();
         }
         Ok(())
     }

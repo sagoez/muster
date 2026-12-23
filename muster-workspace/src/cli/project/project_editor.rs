@@ -162,7 +162,7 @@ mod tests {
             project_addition::ALREADY_REGISTERED,
             testing::{idle, shop_store},
         },
-        rows::report::{Report, plain},
+        rows::report::Report,
     };
 
     /// `projects add` registers a folder with no process once, says so
@@ -189,7 +189,7 @@ mod tests {
         let first = projects.add(&notes, None).unwrap();
         let again = projects.add(&notes, None).unwrap();
 
-        let shown = |addition: &ProjectAddition| plain(&Report::from(addition));
+        let shown = |addition: &ProjectAddition| Report::from(addition).plain();
         assert_eq!(
             shown(&first),
             format!("◇ registered project notes  {}", notes.display())
@@ -353,9 +353,9 @@ mod tests {
             (*store.load().unwrap().idle_stop(), IdleStopSource::Setting)
         );
         assert_eq!(notifier.stacks().lock().unwrap().len(), 3);
-        assert_eq!(plain(&Report::from(&ten)), "◇ shop idle-stop 10m");
+        assert_eq!(Report::from(&ten).plain(), "◇ shop idle-stop 10m");
         assert_eq!(
-            plain(&Report::from(&inherited)),
+            Report::from(&inherited).plain(),
             "◇ shop idle-stop follows the setting (30m)"
         );
     }

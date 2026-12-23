@@ -22,10 +22,7 @@ use crate::cli::{
         omitted_lines::OmittedLines, project_log_slice::ProjectLogSlice, rendered_log::RenderedLog,
         terminal_safe::TerminalSafe,
     },
-    present::{
-        emit::{emit_bytes, emit_line, fail_command, fail_framed, print_result, written},
-        presenter::Presenter,
-    },
+    present::{answer_form::AnswerForm, or_end::OrEnd, output::Output, presenter::Presenter},
     status::Title,
 };
 
@@ -49,13 +46,15 @@ impl Dispatcher<'_> {
         );
         let project = self.project_or_fail(json);
         if asking {
-            written(presenter.open(Title::of_command(CommandName::Logs, project.name())));
+            presenter
+                .open(Title::of_command(CommandName::Logs, project.name()))
+                .or_end();
         }
         let frame_open = Cell::new(asking);
         let pick = |status: &ProjectStatus| {
             let chosen = named_or_chosen(&project, name.as_ref(), presenter)(status)?;
             if frame_open.replace(false) {
-                written(presenter.conclude(chosen.as_ref()));
+                presenter.conclude(chosen.as_ref()).or_end();
             }
             Ok::<_, CliError>(chosen)
         };
@@ -76,18 +75,18 @@ impl Dispatcher<'_> {
         match result {
             Ok(read) if json => {
                 let text = read.text_in(&project);
-                print_result(json, &text, |_| {});
+                AnswerForm::of(json).print(&text, |_| {});
                 warn_unrendered(read.name(), text.unrendered_lines().unwrap_or_default());
             },
             Ok(read) if read.log().is_some() => match Self::print_log(&read, coloring) {
                 Ok(dropped) => {
                     warn_unrendered(read.name(), dropped);
                 },
-                Err(error) => written(Err(error)),
+                Err(error) => Err(error).or_end(),
             },
-            Ok(read) if on_terminal => written(Self::print_safely(read.bytes())),
-            Ok(read) => emit_bytes(read.bytes()),
-            Err(error) => fail_framed(framing, json, &error),
+            Ok(read) if on_terminal => Self::print_safely(read.bytes()).or_end(),
+            Ok(read) => Output::Raw(read.bytes()).emit(),
+            Err(error) => AnswerForm::of(json).fail_in(framing, &error),
         }
     }
 
@@ -149,7 +148,7 @@ impl Dispatcher<'_> {
         );
         let query = filter
             .query()
-            .unwrap_or_else(|error| fail_command(json, &error));
+            .unwrap_or_else(|error| AnswerForm::of(json).fail(&error));
         let project = self.project_or_fail(json);
         let result = self.invocation.connect().and_then(|client| {
             client
@@ -162,19 +161,19 @@ impl Dispatcher<'_> {
                     .project(ProjectIdentityView::from(&project))
                     .slice(view)
                     .build();
-                print_result(json, &report, |report| {
+                AnswerForm::of(json).print(&report, |report| {
                     let view = report.slice();
                     if view.omitted_lines() > 0 {
-                        emit_line(&OmittedLines(view.omitted_lines()).to_string());
+                        Output::Line(&OmittedLines(view.omitted_lines()).to_string()).emit();
                     }
                     if !view.text().is_empty() {
-                        emit_line(&printable_lines(view.text()));
+                        Output::Line(&printable_lines(view.text())).emit();
                     }
                 });
                 let view = report.slice();
                 warn_unrendered(view.process(), view.unrendered_lines());
             },
-            Err(error) => fail_command(json, &error),
+            Err(error) => AnswerForm::of(json).fail(&error),
         }
     }
 }

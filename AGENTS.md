@@ -318,7 +318,7 @@ muster-workspace/
     main.rs            # composition root: CliPorts, the MCP server, the view, service and holder entry points
     lib.rs             # the library the binary and integration tests link
     error.rs           # MusterError (transparent aggregate of every crate's errors)
-    cli/               # driving: dispatch/ parses the command line (parsing.rs) and routes each command (route.rs), through one file per concern, to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; session_start/, the input it reads; inbox/, the mail hook's answer; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, the call judged against the database, Claude Code's memory files and the refusals at the top; quoted.rs, the quoting both share; hook_agent.rs, who a hook works for; hook_run.rs, the stdin, watchdog and output the guard and the inbox share; hook_event.rs, the events they answer; hook_session.rs, the session id every hook is handed), view/, ...)
+    cli/               # driving: dispatch/ parses the command line (parsing.rs), and its Dispatcher routes each command (route.rs), through its methods in one file per concern, to its folder (stack/, control/, status/, logs/, session/ for attach, coordination/, project/, hook/, mcp/ (registration/, the plugin passthrough; context/, the session hook's output; session_start/, the input it reads; inbox/, the mail hook's answer; guard/, the tool hook's answer: the call as the agent sent it and what it writes in hook/, the shell commands it reads in shell/, the call judged against the database, Claude Code's memory files and the refusals at the top; quoted.rs, the quoting both share; hook_agent.rs, who a hook works for; hook_run.rs, the stdin, watchdog and output the guard and the inbox share; hook_event.rs, the events they answer; hook_session.rs, the session id every hook is handed), view/, ...)
     exchange/          # the `muster export` / `muster import` file
     shell/             # the hook scripts `muster shell-init` prints, the shell records and notes
     agents/            # AgentMarkers via one marker file per running agent, naming it; MailFlags via one flag file per agent with mail; MailImages via one copy per image sent
@@ -619,10 +619,14 @@ custom `Debug` that prints `[REDACTED]` (never `#[derive(Debug)]`).
   The only tolerated panics are in tests and a top-level panic hook that gives
   an attached terminal back before reporting.
 
-### Prefer methods, but free functions are fine when they fit
-Default to methods on a struct. But leave a free function free when it reads
-better: pure helpers with no natural owner, small stateless utilities,
-conversion/parse helpers. Do not invent a struct just to host one function.
+### Methods, not free functions
+A function belongs to a type: a method on the value it reads, an associated
+constructor (`Args::from_command_line`), a `From`/`TryFrom` for a conversion,
+or a method on the struct that runs the work (`Dispatcher`). A run of
+functions passing the same first argument is a type waiting to be written. A
+free function needs a concrete reason, such as a signature a framework fixes
+(serde's `with` modules, a clap value parser), `main`, or a macro. Never
+wrap functions in a struct that holds nothing just to say they are methods.
 
 ### Name functions for what they do
 A function's name says what it does or returns, never who calls it or where

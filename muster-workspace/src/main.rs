@@ -2,7 +2,7 @@ use std::{env, ffi::c_int, panic, path::Path, process, sync::Arc};
 
 use muster::{
     agents::{AgentMarkerFiles, MailFlagFiles, MailImageFiles},
-    cli::{self, CliPorts, EndingSignal, McpLaunch, ViewLaunch, ViewStarted},
+    cli::{self, Args, CliPorts, Dispatcher, EndingSignal, McpLaunch, ViewLaunch, ViewStarted},
     error::MusterError,
     listening::OsListeningPorts,
     mail_notice::DesktopMailNotice,
@@ -65,8 +65,8 @@ static PORTS: LocalPorts = LocalPorts;
 /// adapters wired here.
 fn main() {
     restore_terminals_on_panic();
-    let args = cli::parse_args(&PORTS);
-    cli::run(args, &PORTS);
+    let args = Args::from_command_line(&PORTS);
+    Dispatcher::run(args, &PORTS);
 }
 
 /// Installs the top-level panic hook: a terminal `muster attach` holds in

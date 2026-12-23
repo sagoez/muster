@@ -69,7 +69,6 @@ mod tests {
     use super::*;
     use crate::cli::{
         command_line::{args::Args, cli_exit::CliExit, command::Command},
-        dispatch::parsing::parse_failure,
         status::output,
     };
 
@@ -441,7 +440,7 @@ mod tests {
             panic!("an unknown direction parses");
         };
 
-        let failure = parse_failure(&error);
+        let failure = CliError::from(&error);
         assert_eq!(failure.kind(), FailureKind::InvalidInput);
         for direction in ["right", "down"] {
             assert!(failure.to_string().contains(direction), "{failure}");

@@ -332,7 +332,6 @@ mod tests {
     };
     use crate::cli::{
         command_line::{args::Args, cli_exit::CliExit, command::Command, fake_ports::FakePorts},
-        dispatch::parsing::parse_failure,
         rows::report::plain,
     };
 
@@ -577,7 +576,7 @@ mod tests {
         ] {
             let error = parse(words).err().expect("the port is refused");
             assert_eq!(error.kind(), ErrorKind::ValueValidation, "{words:?}");
-            let exit = CliExit::from(parse_failure(&error).kind());
+            let exit = CliExit::from(CliError::from(&error).kind());
             assert_eq!(exit, CliExit::InvalidInput, "{words:?}");
             assert_eq!(exit.code(), 4, "{words:?}");
             assert!(error.to_string().contains(PORT_FORM), "{error}");

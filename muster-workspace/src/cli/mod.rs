@@ -23,7 +23,7 @@ pub use command_line::*;
 pub use config::*;
 pub use control::*;
 pub use coordination::*;
-pub use dispatch::{parse_args, run};
+pub use dispatch::Dispatcher;
 pub use failure::*;
 pub use hook::*;
 pub use logs::*;

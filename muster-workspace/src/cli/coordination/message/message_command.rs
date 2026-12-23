@@ -2,15 +2,12 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use muster_client::PageSize;
-use muster_domain::coordination::{ImageFormat, MAIL_IMAGE_MAX_MIB};
+use muster_domain::{
+    coordination::{ImageFormat, MAIL_IMAGE_MAX_MIB, MESSAGE_RETENTION},
+    value::{ONE_DAY, whole},
+};
 
-/// The help of `--image`: what an image may be.
-fn image_help() -> String {
-    format!(
-        "An image to go with it: a {} file of at most {MAIL_IMAGE_MAX_MIB} MiB, copied",
-        ImageFormat::names()
-    )
-}
+use super::message_words::MessageWords;
 
 /// Message actions under `muster message`. Absent, the messages kept are
 /// listed.
@@ -26,7 +23,7 @@ pub enum MessageCommand {
         /// What to tell it.
         body: String,
         /// An image to go with it, which muster copies.
-        #[arg(long, value_name = "FILE", help = image_help())]
+        #[arg(long, value_name = "FILE", help = Self::image_help())]
         image: Option<PathBuf>,
     },
     /// Send every agent seen lately in the project a message.
@@ -38,7 +35,7 @@ pub enum MessageCommand {
         /// What to tell them.
         body: String,
         /// An image to go with it, which muster copies.
-        #[arg(long, value_name = "FILE", help = image_help())]
+        #[arg(long, value_name = "FILE", help = Self::image_help())]
         image: Option<PathBuf>,
     },
     /// List the agents seen lately, the most recently seen first.
@@ -47,4 +44,25 @@ pub enum MessageCommand {
         #[arg(long, default_value_t)]
         limit: PageSize,
     },
+}
+
+impl MessageCommand {
+    /// The long help of `muster message`: its summary, then how far messages
+    /// reach and how long they are kept, from [`MESSAGE_RETENTION`].
+    pub fn long_help() -> String {
+        format!(
+            "List the messages agents sent each other, or send one.\n\n{} {} {}",
+            MessageWords::Reach,
+            whole(MESSAGE_RETENTION, ONE_DAY),
+            MessageWords::Days
+        )
+    }
+
+    /// The help of `--image`: what an image may be.
+    fn image_help() -> String {
+        format!(
+            "An image to go with it: a {} file of at most {MAIL_IMAGE_MAX_MIB} MiB, copied",
+            ImageFormat::names()
+        )
+    }
 }

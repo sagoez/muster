@@ -19,8 +19,8 @@ use crate::{
         config::config_subcommand::ConfigCommand,
         control::{process_args::ProcessArgs, start_args::StartArgs, wait_args::WaitArgs},
         coordination::{
-            kv_command::KvCommand, lock_command::LockCommand, message::message_long_help,
-            message_command::MessageCommand, note_command::NoteCommand, todo_command::TodoCommand,
+            kv_command::KvCommand, lock_command::LockCommand, message::MessageCommand,
+            note_command::NoteCommand, todo_command::TodoCommand,
         },
         hook::shell_init::SHELL_INIT_SUBCOMMAND,
         logs::log_filter_args::LogFilterArgs,
@@ -323,7 +323,7 @@ pub enum Command {
         json: bool,
     },
     /// List the messages agents sent each other, or send one.
-    #[command(long_about = message_long_help())]
+    #[command(long_about = MessageCommand::long_help())]
     Message {
         #[command(subcommand)]
         command: Option<MessageCommand>,

@@ -1174,7 +1174,9 @@ your draft. Mail sent while herdr reports the agent working or blocked is
 shown by its hooks on its next step, and the running service also tries the
 wake again every 5 seconds for 10 minutes, nudging the agent once it idles
 while mail still waits; with no service running, the mail waits for the
-agent's next prompt or the next send to it.
+agent's next prompt or the next send to it. A service that starts resumes the
+retries of the wakes the log last shows as mid-turn, inside the 10 minutes, for
+agents with mail still unread.
 
 `muster wakes` lists the newest 500 wakes: each send's wake and the retry that
 ended a wait, with how far it got. Retries that still find the agent working

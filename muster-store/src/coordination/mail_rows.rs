@@ -492,6 +492,10 @@ impl Mailbox for SqliteStore {
         })
     }
 
+    fn pane_of(&self, agent: &AgentId) -> Result<Option<PaneAddress>, ConfigError> {
+        self.read(|conn| seen_address(conn, agent).map(Option::flatten))
+    }
+
     fn record_wake(
         &self,
         recipient: &AgentId,

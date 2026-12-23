@@ -5,20 +5,25 @@ use std::{
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use muster_domain::{
-    coordination::{MailArrival, Reach, WakeAttempt, Woken},
+    coordination::{AgentId, MailArrival, Reach, WakeAttempt, WakeRecord, Woken},
     port::Mailbox,
+    value::EpochSeconds,
 };
+use muster_os::clock::epoch_now;
 
 use crate::wake::{RetrySchedule, WakeDeps};
 
 /// The most agents retried at once; a request past it is dropped, leaving
 /// that agent's mail to its hooks.
 const PENDING_MAX: usize = 64;
+/// The most logged wakes a starting service reads to find the retries its
+/// predecessor left unfinished.
+const RECOVERY_SCAN: usize = 100;
 
 /// Tries a wake again for each agent that was mid-turn when its mail
 /// arrived, on its own thread, until the agent is reached, has read its mail
-/// or the window ends. What is pending lives in memory only, so a service
-/// that exits leaves its mail to the agents' hooks. The thread ends once the
+/// or the window ends. What is pending lives in memory only; a service that
+/// starts finds the retries its predecessor left from the wake log. The thread ends once the
 /// retrier is dropped.
 pub struct WakeRetrier {
     /// Where the loop sends the arrivals to retry.
@@ -37,8 +42,40 @@ impl WakeRetrier {
     /// Starts retrying through `deps`, paced by `schedule`.
     pub fn spawn(deps: WakeDeps, schedule: RetrySchedule) -> Self {
         let (requests, received) = unbounded();
+        for arrival in Self::recover(&deps, epoch_now(), schedule.window()) {
+            let _ = requests.send(arrival);
+        }
         thread::spawn(move || Self::serve(&deps, schedule, &received));
         Self { requests }
+    }
+
+    /// The wakes a service that ended left unfinished: for each agent whose
+    /// newest logged wake, at most `window` before `now`, found it mid-turn
+    /// and who still has mail unread, its arrival at the pane it was last
+    /// seen in. A log or mailbox that cannot be read recovers none.
+    fn recover(deps: &WakeDeps, now: EpochSeconds, window: Duration) -> Vec<MailArrival> {
+        let recent = deps.mailbox.recent_wakes(RECOVERY_SCAN).unwrap_or_default();
+        let mut newest: Vec<&WakeRecord> = Vec::new();
+        for wake in &recent {
+            if !newest
+                .iter()
+                .any(|seen| seen.recipient() == wake.recipient())
+            {
+                newest.push(wake);
+            }
+        }
+        newest
+            .into_iter()
+            .filter(|wake| wake.reach() == Reach::MidTurn)
+            .filter(|wake| wake.at().after(window) >= now)
+            .filter(|wake| Self::mail_waits_for(deps.mailbox.as_ref(), wake.recipient()))
+            .map(|wake| {
+                MailArrival::builder()
+                    .recipient(wake.recipient().clone())
+                    .address(deps.mailbox.pane_of(wake.recipient()).ok().flatten())
+                    .build()
+            })
+            .collect()
     }
 
     /// Retries `arrival` until its agent is reached; a second arrival for
@@ -139,7 +176,13 @@ impl WakeRetrier {
     /// that cannot be read counts as none, so a failing store ends the
     /// retry.
     fn mail_waits(mailbox: &dyn Mailbox, arrival: &MailArrival) -> bool {
-        mailbox.has_unread(arrival.recipient()).unwrap_or(false)
+        Self::mail_waits_for(mailbox, arrival.recipient())
+    }
+
+    /// Whether `agent` has mail it has not read; a mailbox that cannot be
+    /// read counts as none.
+    fn mail_waits_for(mailbox: &dyn Mailbox, agent: &AgentId) -> bool {
+        mailbox.has_unread(agent).unwrap_or(false)
     }
 }
 
@@ -154,7 +197,7 @@ mod tests {
         },
         port::Mailbox,
         terminal_workspace::PaneAddress,
-        value::WorkspacePaneId,
+        value::{EpochSeconds, WorkspacePaneId},
     };
     use muster_os::test_wait::wait_until;
 
@@ -282,6 +325,62 @@ mod tests {
 
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].arrival.address().as_ref(), Some(&address));
+    }
+
+    /// A service that starts finds the agent its predecessor left mid-turn
+    /// with mail unread, at the pane it was seen in, and only that one: not
+    /// one reached since, one that read its mail, or one whose window ended.
+    #[test]
+    fn a_new_service_resumes_the_retries_the_old_one_left() {
+        let pane = PaneAddress::builder()
+            .pane(WorkspacePaneId::try_new("w3:p1").unwrap())
+            .server("/run/herdr.sock".into())
+            .build();
+        let mailbox = mailbox(true);
+        let agent = AgentId::exactly(AGENT).unwrap();
+        mailbox.start_session(&agent, None, Some(&pane)).unwrap();
+        mailbox
+            .record_wake(&agent, Reach::MidTurn, WakeAttempt::Send)
+            .unwrap();
+        let deps = WakeDeps::builder()
+            .waker(Arc::new(RecordingWaker::default()))
+            .mailbox(mailbox.clone())
+            .build();
+        let now = EpochSeconds::new(0);
+
+        let recovered = WakeRetrier::recover(&deps, now, AMPLE);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].address().as_ref(), Some(&pane));
+
+        mailbox
+            .record_wake(&agent, Reach::Prompted, WakeAttempt::Retry)
+            .unwrap();
+        assert!(WakeRetrier::recover(&deps, now, AMPLE).is_empty());
+    }
+
+    /// A mid-turn wake older than the window is not resumed, and neither is
+    /// one whose agent has read its mail.
+    #[test]
+    fn a_stale_or_answered_wake_is_not_resumed() {
+        let agent = AgentId::exactly(AGENT).unwrap();
+        let stale = mailbox(true);
+        stale
+            .record_wake(&agent, Reach::MidTurn, WakeAttempt::Send)
+            .unwrap();
+        let read = mailbox(false);
+        read.record_wake(&agent, Reach::MidTurn, WakeAttempt::Send)
+            .unwrap();
+
+        for (mailbox, now) in [
+            (stale, EpochSeconds::new(10_000)),
+            (read, EpochSeconds::new(0)),
+        ] {
+            let deps = WakeDeps::builder()
+                .waker(Arc::new(RecordingWaker::default()))
+                .mailbox(mailbox)
+                .build();
+            assert!(WakeRetrier::recover(&deps, now, AMPLE).is_empty());
+        }
     }
 
     /// An agent that read its mail while busy is never woken for nothing.

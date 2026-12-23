@@ -139,6 +139,11 @@ impl Mailbox for FakeMailbox {
             .build())
     }
 
+    fn pane_of(&self, agent: &AgentId) -> Result<Option<PaneAddress>, ConfigError> {
+        self.refusal()?;
+        Ok(lock(&self.panes).get(agent).cloned())
+    }
+
     fn record_wake(
         &self,
         recipient: &AgentId,

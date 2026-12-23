@@ -7,7 +7,7 @@ use muster_client::{ClientError, OpenRequest, OpenView, ServiceClient, open::ope
 use muster_domain::{port::TerminalWorkspace, project::Project, terminal_workspace::PaneFocus};
 
 use crate::cli::{
-    control::process::running_named_or_chosen, failure::error::CliError, pane::open_args::OpenArgs,
+    control::process_choice::ProcessChoice, failure::error::CliError, pane::open_args::OpenArgs,
     present::presenter::Presenter,
 };
 
@@ -28,7 +28,12 @@ pub fn open_here(
     binary: &Path,
     presenter: Presenter,
 ) -> Result<OpenView, CliError> {
-    let name = running_named_or_chosen(client, project, args.name().as_ref(), presenter)?;
+    let name = ProcessChoice::builder()
+        .project(project)
+        .name(args.name().as_ref())
+        .presenter(presenter)
+        .build()
+        .running(client)?;
     let request = OpenRequest::builder()
         .binary(binary.to_path_buf())
         .read_only(args.read_only())

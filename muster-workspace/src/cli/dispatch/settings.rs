@@ -16,10 +16,7 @@ use crate::{
             cli_ports::CliPorts,
             completions::{CompletionShell, registration},
         },
-        config::{
-            config_command::{set_rows as setting_rows, set_setting, settings, settings_table},
-            config_subcommand::ConfigCommand,
-        },
+        config::{config_command::SettingsTable, config_subcommand::ConfigCommand},
         diagnose::{doctor_view::DoctorView, probe::Probe, probes::LegacyFiles},
         hook::{
             hooked_shell::{HOOK_SEARCH_DEPTH, ancestors_up_to},
@@ -45,13 +42,13 @@ impl Dispatcher<'_> {
     pub(super) fn config(&self, command: Option<ConfigCommand>, json: bool) {
         MachineWide::Settings.refuse_project(self.invocation, json);
         match command {
-            None | Some(ConfigCommand::List) => match settings(self.invocation) {
+            None | Some(ConfigCommand::List) => match self.invocation.settings() {
                 Ok(settings) => AnswerForm::of(json).print(&SettingsView::from(&settings), |_| {
-                    Output::Line(&settings_table(&settings)).emit();
+                    Output::Line(&SettingsTable(&settings).to_string()).emit();
                 }),
                 Err(error) => AnswerForm::of(json).fail(&error),
             },
-            Some(ConfigCommand::Get { key }) => match settings(self.invocation) {
+            Some(ConfigCommand::Get { key }) => match self.invocation.settings() {
                 Ok(settings) => {
                     let view = SettingView::of(&settings, key);
                     AnswerForm::of(json).print(&view, |view| Output::Line(view.value()).emit());
@@ -60,10 +57,10 @@ impl Dispatcher<'_> {
             },
             Some(ConfigCommand::Set { key, value }) => {
                 let presenter = Presenter::detect(json);
-                match set_setting(self.invocation, key, &value) {
+                match self.invocation.set_setting(key, &value) {
                     Ok(view) => {
                         AnswerForm::of(json)
-                            .print(&view, |view| presenter.show(&setting_rows(view)).or_end());
+                            .print(&view, |view| presenter.show(&Report::from(view)).or_end());
                     },
                     Err(error) => AnswerForm::of(json).fail(&error),
                 }

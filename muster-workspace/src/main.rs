@@ -77,10 +77,10 @@ fn main() {
 fn restore_terminals_on_panic() {
     let print = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        if cli::hold_helper_panic(info.to_string()) {
+        if cli::SessionAlarm::hold_helper_panic(info.to_string()) {
             return;
         }
-        cli::restore_terminals();
+        cli::RawModeGuard::restore_all();
         print(info);
     }));
 }

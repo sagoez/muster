@@ -10,9 +10,9 @@ use muster_client::{
 };
 use muster_domain::{
     config::ConfigError,
-    coordination::testing::{FakeMailFlags, FakePaneOccupant, RecordingWaker},
+    coordination::testing::{FakeMailFlags, FakeMailImages, FakePaneOccupant, RecordingWaker},
     port::{
-        AgentMarkers, LocalState, MailFlags, MailWaker, PaneOccupant, SettingsReader,
+        AgentMarkers, LocalState, MailFlags, MailImages, MailWaker, PaneOccupant, SettingsReader,
         ShellRegistry, StateChangeNotifier, TerminalWorkspace, Worktrees,
     },
     value::{Pid, ProjectRoot},
@@ -192,6 +192,10 @@ impl CliPorts for FakePorts {
 
     fn mail_flags(&self) -> Arc<dyn MailFlags> {
         self.mail_flags.clone()
+    }
+
+    fn mail_images(&self) -> Result<Arc<dyn MailImages>, NoStateDir> {
+        Ok(Arc::new(FakeMailImages::new()))
     }
 
     fn mail_waker(&self, _settings: Arc<dyn SettingsReader + Send + Sync>) -> Arc<dyn MailWaker> {

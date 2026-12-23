@@ -8,6 +8,7 @@ mod editor_fakes;
 mod editor_fixtures;
 #[cfg(test)]
 mod editor_step;
+mod enclosure;
 mod exit_decision;
 mod mail_check;
 mod mail_room;
@@ -16,6 +17,7 @@ mod stack_editor;
 mod stack_sync;
 mod workspace;
 
+pub use enclosure::*;
 pub use exit_decision::*;
 pub use mail_check::*;
 pub use mail_room::*;

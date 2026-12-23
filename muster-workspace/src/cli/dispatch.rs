@@ -414,6 +414,10 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
             CommandName::Message,
             invocation.store().and_then(|store| {
                 let waker = invocation.ports().mail_waker(store.clone());
+                let images = invocation
+                    .ports()
+                    .mail_images()
+                    .map_err(ClientError::from)?;
                 MessageRun::builder()
                     .command(command)
                     .to(to.as_deref())
@@ -421,6 +425,7 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
                     .cursor(cursor.as_deref())
                     .state(store.as_ref())
                     .flags(invocation.ports().mail_flags().as_ref())
+                    .images(images.as_ref())
                     .waker(waker.as_ref())
                     .project_named(invocation.project_flag().is_some())
                     .target(invocation.target(store.as_ref()))

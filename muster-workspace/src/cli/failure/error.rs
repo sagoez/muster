@@ -9,7 +9,7 @@ use muster_client::{
 };
 use muster_domain::{
     config::ConfigError,
-    coordination::{Author, MessageBodyError, lock_name_form},
+    coordination::{Author, MailImageError, MessageBodyError, lock_name_form},
     value::{
         COMMAND_MAX_CHARS, CommandLineError, DESCRIPTION_MAX_CHARS, DescriptionError, NameProblem,
         ProcessName, ProcessNameError, ProjectName, ProjectRoot, printable, refused_name,
@@ -181,6 +181,9 @@ pub enum CliError {
     /// A message is blank or longer than one may be.
     #[error(transparent)]
     InvalidMessage(MessageBodyError),
+    /// A message cannot carry the image it was given.
+    #[error(transparent)]
+    Image(#[from] MailImageError),
     /// The derived or given process name, escaped, was empty or held a
     /// control character.
     #[error("'{name}' is not a valid process name: it {problem}")]
@@ -473,7 +476,8 @@ impl CliError {
             | Self::AttachLost { .. }
             | Self::ReadFile { .. }
             | Self::WriteFile { .. }
-            | Self::CurrentDir(_) => FailureKind::Io,
+            | Self::CurrentDir(_)
+            | Self::Image(MailImageError::NotKept(_)) => FailureKind::Io,
             Self::Usage(_) | Self::Cancelled | Self::NothingToChange | Self::NeedsYes(_) => {
                 FailureKind::Usage
             },
@@ -493,6 +497,7 @@ impl CliError {
             | Self::InvalidKvKey(_)
             | Self::InvalidRecipient(_)
             | Self::InvalidMessage(_)
+            | Self::Image(_)
             | Self::InvalidName { .. }
             | Self::EmptyCommand
             | Self::InvalidCommand
@@ -551,6 +556,7 @@ impl CliError {
             | Self::InvalidKvKey(_)
             | Self::InvalidRecipient(_)
             | Self::InvalidMessage(_)
+            | Self::Image(_)
             | Self::InvalidName { .. }
             | Self::EmptyCommand
             | Self::InvalidCommand

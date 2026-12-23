@@ -14,6 +14,9 @@ pub(crate) enum MailForm {
     /// The form a body is written in, before its most bytes.
     #[strum(serialize = "a non-blank message of at most")]
     Body,
+    /// The form an image is named in.
+    #[strum(serialize = "an absolute path")]
+    AbsolutePath,
     /// The unit a body's size is counted in.
     #[strum(serialize = "bytes")]
     Bytes,

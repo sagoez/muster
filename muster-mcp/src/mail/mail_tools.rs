@@ -1,6 +1,9 @@
 //! The mail tools: a message to another agent, which its hooks deliver, a
 //! re-read of what this agent was sent, and the agents a message can reach.
 
+use std::path::Path;
+
+use muster_application::Enclosure;
 use muster_client::{
     AgentEntry, BROADCAST_WAKE_BUDGET, BroadcastReport, BroadcastWaker, MessagePage, MessageSent,
     SentMessagePage,
@@ -71,7 +74,8 @@ impl MusterMcp {
             next tool call, prompt or stop; it is not interrupted mid-call, and an agent without \
             those hooks only reads it with message_list. An agent idle at an empty prompt in a \
             herdr pane is prompted to read it; one that cannot be prompted may get the user a \
-            desktop notice instead. Takes to, the agent's name as message_agents lists it, and body, at most <message-body-max-bytes> bytes. Messages \
+            desktop notice instead. Takes to, the agent's name as message_agents lists it, and body, at most <message-body-max-bytes> bytes, and \
+            image, the absolute path of a picture to show it. Messages \
             reach agents of any project on this machine and are kept for \
             <message-retention-days> days. A send to an agent with <mail-waiting-max> messages \
             it has not read is refused until it reads some. Returns {sent_to, seen, reached, reason}, with you (the label your \
@@ -92,16 +96,18 @@ impl MusterMcp {
         let me = self.identity.author();
         let sent = self
             .blocking(move |deps| {
+                let enclosure = enclosed(deps, body, arg.image().as_deref())?;
                 let message = Outgoing::builder()
                     .sender(me)
                     .recipient(to)
                     .project(home(deps))
-                    .body(body)
+                    .body(enclosure.body().clone())
                     .audience(Audience::One)
                     .build();
                 let sent = deps
                     .mail_room()
                     .send(&message, deps.mail_waker().as_ref())?;
+                enclosure.stored();
                 Ok(MessageSent::of(message.recipient(), &sent))
             })
             .await?;
@@ -113,10 +119,10 @@ impl MusterMcp {
             <agent-around-hours> hours a copy of one message, at most <broadcast-max> agents, the \
             most recently seen first. For what they all must know now, such as a broken main \
             branch or a freed port; tell one agent with message_send, and keep what should last \
-            in a note. Takes body, at most <message-body-max-bytes> bytes, and project, this one \
-            by default. Each copy arrives as message_send's does, though \
-            only an agent in a herdr pane is woken, marked as a broadcast that \
-            needs a reply only from an agent it concerns. Returns {sent: [{sent_to, seen, \
+            in a note. Takes body, at most <message-body-max-bytes> bytes, image, the absolute \
+            path of a picture to show them, and project, this one by default. Each copy \
+            arrives as message_send's does, though only an agent in a herdr pane is woken, \
+            marked as a broadcast that needs a reply only from an agent it concerns. Returns {sent: [{sent_to, seen, \
             reached, reason}], refused: [{to, error}], not_tried, more}: refused names the \
             agents whose copy was not stored and why, as for a full inbox, not_tried those left \
             when the store failed, and more is true when agents past the most were left out.")]
@@ -129,11 +135,13 @@ impl MusterMcp {
         let since = epoch_now().before(AGENT_AROUND_WINDOW);
         let report = self
             .blocking(move |deps| {
+                let target = deps.project(arg.project().as_deref())?.root().clone();
+                let enclosure = enclosed(deps, body, arg.image().as_deref())?;
                 let broadcast = Broadcast::builder()
                     .sender(me)
                     .origin(home(deps))
-                    .target(deps.project(arg.project().as_deref())?.root().clone())
-                    .body(body)
+                    .target(target)
+                    .body(enclosure.body().clone())
                     .build();
                 let waker = deps.mail_waker();
                 let sent = deps.mail_room().broadcast(
@@ -141,6 +149,9 @@ impl MusterMcp {
                     since,
                     &BroadcastWaker::new(waker.as_ref(), BROADCAST_WAKE_BUDGET),
                 )?;
+                if sent.stored_any() {
+                    enclosure.stored();
+                }
                 Ok(BroadcastReport::from(&sent))
             })
             .await?;
@@ -220,6 +231,28 @@ impl MusterMcp {
     }
 }
 
+/// `body` carrying the image at `image`, when one is given, until its
+/// message is stored.
+///
+/// # Errors
+/// Returns the caller's mistake for a relative path, which would be read
+/// from this server's folder and not the agent's, a file that is no readable
+/// image or a body that leaves no room to name it, or a copy that failed.
+fn enclosed<'a>(
+    deps: &'a McpDeps,
+    body: MessageBody,
+    image: Option<&Path>,
+) -> Result<Enclosure<'a>, ToolError> {
+    if let Some(relative) = image.filter(|image| !image.is_absolute()) {
+        return Err(invalid(
+            ArgField::Image,
+            &MailForm::AbsolutePath.to_string(),
+            &relative.display().to_string(),
+        ));
+    }
+    Ok(Enclosure::of(deps.mail_images().as_ref(), body, image)?)
+}
+
 #[cfg(test)]
 mod tests {
     use muster_domain::{
@@ -247,6 +280,19 @@ mod tests {
                 MessageSendArg::builder()
                     .to(to.to_string())
                     .body(body.to_string())
+                    .build(),
+            )),
+        )
+    }
+
+    /// A `message_send` from `server` to the recipient carrying `image`.
+    fn send_image(server: &MusterMcp, image: &str) -> Result<CallToolResult, ToolFailure> {
+        runtime().block_on(
+            server.message_send(Parameters(
+                MessageSendArg::builder()
+                    .to(RECIPIENT.to_string())
+                    .body("look".to_string())
+                    .image(Some(image.into()))
                     .build(),
             )),
         )
@@ -376,6 +422,44 @@ mod tests {
         assert_eq!(there.len(), 1);
         let here = fixture.store().agents_in(fixture.root(), epoch, 4).unwrap();
         assert_eq!(here.len(), 1);
+    }
+
+    /// An image goes with a message and with a broadcast, named on the last
+    /// line; a relative path and a file that is no image store nothing.
+    #[test]
+    fn a_message_carries_its_image() {
+        let fixture = fixture();
+        register(&fixture);
+        let alice = server_as(&fixture, SENDER);
+        let bob = server_as(&fixture, RECIPIENT);
+        content(send(&bob, "carol", "seen here"));
+
+        assert!(refusal(send_image(&alice, "a.png")).contains(&MailForm::AbsolutePath.to_string()));
+        assert!(refusal(send_image(&alice, "/shots/.env")).contains("is not a PNG"));
+        content(send_image(&alice, "/shots/a.png"));
+        content(
+            runtime().block_on(
+                alice.message_broadcast(Parameters(
+                    MessageBroadcastArg::builder()
+                        .body("look".to_string())
+                        .image(Some("/shots/b.png".into()))
+                        .build(),
+                )),
+            ),
+        );
+
+        let listed =
+            content(runtime().block_on(bob.message_list(Parameters(MessageListArg::default()))));
+        let bodies: Vec<&str> = listed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["body"].as_str().unwrap())
+            .collect();
+        assert_eq!(bodies, [
+            "look\n\n[image: /kept/a.png]",
+            "look\n\n[image: /kept/b.png]"
+        ]);
     }
 
     /// A recipient the id rules would rewrite, a blank body and one past the

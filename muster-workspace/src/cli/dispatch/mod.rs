@@ -7,6 +7,7 @@ mod agent;
 mod control;
 mod ending;
 mod logs;
+mod machine_wide;
 pub(super) mod parsing;
 mod projects;
 mod route;

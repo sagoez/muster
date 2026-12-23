@@ -5,7 +5,10 @@ use std::path::Path;
 use muster_client::resolve_project;
 use muster_os::path::{expand_home, home_dir};
 
-use super::ending::{YES_FLAG, show};
+use super::{
+    ending::{YES_FLAG, show},
+    machine_wide::MachineWide,
+};
 use crate::cli::{
     command_line::invocation::Invocation,
     failure::error::CliError,
@@ -44,6 +47,7 @@ const PROJECT_NAMED_TWICE: &str =
 pub(super) fn projects(invocation: &Invocation<'_>, command: Option<ProjectsCommand>, json: bool) {
     match command {
         None => {
+            MachineWide::Projects.refuse_project(invocation, json);
             let listed = invocation
                 .store()
                 .and_then(|store| list(store.as_ref(), &invocation.cwd()?));

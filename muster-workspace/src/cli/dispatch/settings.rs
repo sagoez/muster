@@ -8,7 +8,7 @@ use muster_client::{ServiceClient, SettingView, SettingsView, this_binary};
 use muster_domain::constants::{APP_NAME, MUSTER_SHELL_ENV};
 use muster_os::private_dir::state_dir;
 
-use super::ending::show;
+use super::{ending::show, machine_wide::MachineWide};
 use crate::{
     cli::{
         command_line::{
@@ -56,6 +56,7 @@ const XDG_CONFIG_HOME_DEFAULT: &str = ".config";
 
 /// `muster config`: the list, one value, or a change.
 pub(super) fn config(invocation: &Invocation<'_>, command: Option<ConfigCommand>, json: bool) {
+    MachineWide::Settings.refuse_project(invocation, json);
     match command {
         None | Some(ConfigCommand::List) => match settings(invocation) {
             Ok(settings) => print_result(json, &SettingsView::from(&settings), |_| {
@@ -87,13 +88,17 @@ pub(super) fn config(invocation: &Invocation<'_>, command: Option<ConfigCommand>
 /// Shows or stops the service, never starting it.
 pub(super) fn service(invocation: &Invocation<'_>, command: ServiceCommand) {
     match command {
-        ServiceCommand::Status { json } => match invocation.service().status() {
-            Ok(status) => {
-                print_result(json, &status, |status| show(&output::service_rows(status)));
-            },
-            Err(error) => fail_command(json, &error.into()),
+        ServiceCommand::Status { json } => {
+            MachineWide::Service.refuse_project(invocation, json);
+            match invocation.service().status() {
+                Ok(status) => {
+                    print_result(json, &status, |status| show(&output::service_rows(status)));
+                },
+                Err(error) => fail_command(json, &error.into()),
+            }
         },
         ServiceCommand::Stop { json } => {
+            MachineWide::Service.refuse_project(invocation, json);
             let presenter = Presenter::detect(json);
             written(presenter.open(&output::service_title()));
             match invocation.service().stop() {

@@ -5,6 +5,7 @@ pub(crate) mod always_load;
 pub(crate) mod arg_field;
 pub(crate) mod bounds;
 mod described;
+mod ending_signals;
 pub(crate) mod mcp_deps;
 mod mcp_error;
 mod placeholder;

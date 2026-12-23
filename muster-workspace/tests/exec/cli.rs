@@ -2974,6 +2974,27 @@ fn mcp_tools_work_with_the_service_autostarted() {
     });
 }
 
+/// A server ended by a signal its client sends, rather than by its input
+/// closing, still releases the lock it holds.
+#[test]
+fn an_mcp_server_ended_by_a_signal_releases_its_locks() {
+    let mut scratch = Scratch::new();
+    let project = scratch.project("shop", &stack(&[entry("api", "sleep 600", false)]));
+
+    for signal in [Signal::TERM, Signal::INT, Signal::HUP] {
+        let mut mcp = McpSession::start(&mut scratch, &project);
+        let taken = mcp.result("lock_acquire", serde_json::json!({ "name": "migrations" }));
+        assert_eq!(
+            taken["structuredContent"]["acquired"], true,
+            "the server before left it held: {taken}"
+        );
+        mcp.end_by(signal);
+    }
+    let mut next = McpSession::start(&mut scratch, &project);
+    let taken = next.result("lock_acquire", serde_json::json!({ "name": "migrations" }));
+    assert_eq!(taken["structuredContent"]["acquired"], true, "{taken}");
+}
+
 /// The agent's loop against a real service: a stored readiness check gates
 /// a start with wait=true, a restart's wait sees only the new run, the log
 /// reads the current run from `run_start` and nothing after its own cursor,

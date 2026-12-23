@@ -979,8 +979,9 @@ included, can name an unnamed agent or edit its marker, as they can
 write the database: the guard is a check on agents that announce their
 work, not a lock against you.
 
-A lock belongs to the connection that took it, and a clean exit releases
-it.
+A lock belongs to the connection that took it, and is released when the
+client disconnects or SIGTERM, SIGINT or SIGHUP ends the server. A crash or
+SIGKILL leaves it to lapse by its time to live.
 
 ### The work guard
 
@@ -1087,8 +1088,7 @@ the same way; the gits it runs to find roots share 2 seconds, after which
 the one running is killed.
 
 To go past it, a person runs the command themselves, which no hook sees,
-or frees a stale lock with `muster lock release <name>`. An agent's locks
-go when its session ends cleanly.
+or frees a stale lock with `muster lock release <name>`.
 
 ### Mail
 

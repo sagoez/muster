@@ -1277,6 +1277,8 @@ sends nothing for a todo that is not linked.
 - **One team.** A todo links only to issues of the team you named. An issue
   that moves to another team later takes no more entries; connect that team
   and link the issue's new key, and what it was sent before is not sent again.
+  A key that names an issue in another Linear workspace too counts as the same
+  issue, so what the first one was sent does not go to the second.
 - **Delivery** is the service's, in the background, and waits in the database
   while the service is stopped. An entry Linear does not answer for is tried
   again after 30 seconds, then at growing intervals up to an hour, holding

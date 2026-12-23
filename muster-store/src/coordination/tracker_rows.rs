@@ -14,7 +14,7 @@ use muster_domain::{
     value::{EpochSeconds, ProjectRoot, printable},
 };
 use muster_os::clock::epoch_now;
-use rusqlite::{Connection, OptionalExtension, Row, named_params, types::Value};
+use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 use crate::{
     coordination::ledger_rows::ENTRY_KIND,
@@ -104,13 +104,13 @@ UPDATE ledger_deliveries SET due_at = :now WHERE state = :state \
 /// queued.
 const SELECT_DUE: &str = "\
 WITH live AS (\
-    SELECT d.entry_id, d.issue, d.comment, d.tries, d.due_at, k.issue_id, k.url \
+    SELECT d.rowid AS delivery, d.entry_id, d.issue, d.comment, d.tries, d.due_at, k.issue_id, k.url \
     FROM ledger_deliveries d JOIN ledger e ON e.id = d.entry_id \
     JOIN issue_links k ON k.project_id = e.project_id AND k.todo_id = e.todo_id \
         AND k.issue = d.issue \
     WHERE d.state = :state AND e.project_id = :project) \
 SELECT l.id, l.agent, p.root AS project, l.todo_id, l.kind, l.detail, l.at, \
-    live.issue, live.comment, live.tries, live.issue_id, live.url \
+    live.delivery, live.issue, live.comment, live.tries, live.issue_id, live.url \
 FROM live JOIN ledger l ON l.id = live.entry_id JOIN projects p ON p.id = l.project_id \
 WHERE (live.tries = 0 OR live.due_at <= :now) AND NOT EXISTS (\
     SELECT 1 FROM live older WHERE older.issue = live.issue AND older.entry_id < live.entry_id) \
@@ -137,6 +137,10 @@ const SETTLE: &str = "\
 UPDATE ledger_deliveries \
 SET state = :state, issue_id = :id, failure = :failure, due_at = coalesce(:due, due_at) \
 WHERE comment = :comment";
+/// Refuses the delivery in the row `:delivery`, whose entry does not read, for
+/// `:failure`.
+const REFUSE_ROW: &str = "\
+UPDATE ledger_deliveries SET state = :state, failure = :failure WHERE rowid = :delivery";
 /// Selects each link of `:project` with how many of its thread's entries
 /// stand in each state, and why the newest that failed did.
 const SELECT_THREADS: &str = "\
@@ -180,8 +184,8 @@ enum DueRow {
     Reads(Box<DueDelivery>),
     /// One that does not read, so it can never be sent.
     Unreadable {
-        /// Its comment id as it is stored.
-        comment: Value,
+        /// The delivery's row id, as its own values may not read.
+        delivery: i64,
         /// Why it does not read.
         why: String,
     },
@@ -354,7 +358,7 @@ impl<'a> TrackerRows<'a> {
                 |row| match Self::delivery(row, &connection) {
                     Ok(delivery) => Ok(DueRow::Reads(Box::new(delivery))),
                     Err(error) => Ok(DueRow::Unreadable {
-                        comment: row.get("comment").map_err(StoreError::sqlite)?,
+                        delivery: row.get("delivery").map_err(StoreError::sqlite)?,
                         why: printable(&error.to_string()),
                     }),
                 },
@@ -418,7 +422,9 @@ impl<'a> TrackerRows<'a> {
 }
 
 impl FromRow for TrackerConnection {
-    /// Reads a [`SELECT_TRACKER`] row.
+    /// Reads a [`SELECT_TRACKER`] row. A team or command that is not stored
+    /// just as muster writes it is refused, since statements compare the
+    /// stored text.
     fn from_row(row: &Row) -> Result<Self, ConfigError> {
         let kind: String = row.get("kind").map_err(StoreError::sqlite)?;
         let team: String = row.get("team").map_err(StoreError::sqlite)?;
@@ -429,10 +435,17 @@ impl FromRow for TrackerConnection {
                 kind.parse::<TrackerKind>()
                     .map_err(|error| Field(TRACKER_KIND).corrupt(error))?,
             )
-            .team(TeamKey::try_new(team).map_err(|_| Field(TEAM_KEY).corrupt(OUT_OF_FORM))?)
+            .team(
+                TeamKey::try_new(team.as_str())
+                    .ok()
+                    .filter(|read| read.as_ref() == team)
+                    .ok_or_else(|| Field(TEAM_KEY).corrupt(OUT_OF_FORM))?,
+            )
             .token_command(
-                TokenCommand::try_new(command)
-                    .map_err(|_| Field(TOKEN_COMMAND).corrupt(OUT_OF_FORM))?,
+                TokenCommand::try_new(command.as_str())
+                    .ok()
+                    .filter(|read| read.as_ref() == command)
+                    .ok_or_else(|| Field(TOKEN_COMMAND).corrupt(OUT_OF_FORM))?,
             )
             .paused(
                 paused
@@ -660,13 +673,11 @@ impl DeliveryQueue for SqliteStore {
             match self.read(|conn| TrackerRows::of(conn, root)?.due(now))? {
                 None => return Ok(None),
                 Some(DueRow::Reads(delivery)) => return Ok(Some(*delivery)),
-                Some(DueRow::Unreadable { comment, why }) => self.write(|conn| {
-                    conn.execute(SETTLE, named_params! {
-                        ":comment": comment,
+                Some(DueRow::Unreadable { delivery, why }) => self.write(|conn| {
+                    conn.execute(REFUSE_ROW, named_params! {
+                        ":delivery": delivery,
                         ":state": DeliveryState::Refused.to_string(),
-                        ":id": None::<String>,
                         ":failure": why,
-                        ":due": None::<i64>,
                     })
                     .map_err(StoreError::sqlite)?;
                     Ok(())
@@ -710,20 +721,24 @@ impl DeliveryQueue for SqliteStore {
         })
     }
 
+    /// An id that does not read names no comment to look for, so it is left
+    /// out.
     fn doubted_comments(&self, delivery: &DueDelivery) -> Result<Vec<CommentId>, ConfigError> {
-        self.read(|conn| {
+        let ids = self.read(|conn| {
             conn.read_rows(
                 SELECT_DOUBTED,
                 named_params! {
                     ":comment": delivery.comment().as_ref(),
                     ":sent": DeliveryState::Sent.to_string(),
                 },
-                |row| {
-                    CommentId::try_new(row.get::<_, String>(0).map_err(StoreError::sqlite)?)
-                        .map_err(|_| Field(COMMENT_ID).corrupt(OUT_OF_FORM))
-                },
+                |row| Ok(row.get::<_, String>(0).ok()),
             )
-        })
+        })?;
+        Ok(ids
+            .into_iter()
+            .flatten()
+            .filter_map(|id| CommentId::try_new(id).ok())
+            .collect())
     }
 
     fn settle(&self, delivery: &DueDelivery, outcome: &DeliveryOutcome) -> Result<(), ConfigError> {
@@ -1226,26 +1241,77 @@ mod tests {
         assert!(shop.store.doubted_comments(&moved).unwrap().is_empty());
     }
 
-    /// An entry that does not read is refused with why, and the ones after it
-    /// are still sent.
+    /// A doubted comment id that does not read is passed over.
     #[test]
-    fn an_unreadable_entry_holds_nothing_back() {
+    fn an_unreadable_doubted_id_is_passed_over() {
         let shop = Shop::connected();
         let id = shop.todo();
         shop.store
             .link_issue(&shop.root, &id, &issue("ENG-1"))
             .unwrap();
-        shop.record(&id, LedgerKind::Intent, "broken");
-        shop.record(&id, LedgerKind::Decision, "whole");
+        shop.record(&id, LedgerKind::Intent, "one");
+        assert!(shop.store.count_try(&shop.due().unwrap()).unwrap());
         Connection::open(database(&shop.scratch))
             .unwrap()
-            .execute("UPDATE ledger SET agent = '' WHERE detail = 'broken'", [])
+            .execute("UPDATE ledger_deliveries SET comment = 'odd'", [])
+            .unwrap();
+        shop.store.unlink_issue(&shop.root, &id).unwrap();
+        shop.store
+            .link_issue(&shop.root, &id, &issue("ENG-2"))
             .unwrap();
 
-        assert_eq!(shop.send_all(), ["whole"]);
-        let threads = shop.store.linked_threads(&shop.root).unwrap();
-        assert_eq!((threads[0].sent(), threads[0].refused()), (1, 1));
-        assert!(threads[0].failure().is_some());
+        let next = shop.due().unwrap();
+        assert!(shop.store.doubted_comments(&next).unwrap().is_empty());
+    }
+
+    /// An entry or comment id that does not read is refused with why, and the
+    /// ones after it are still sent.
+    #[test]
+    fn an_unreadable_entry_holds_nothing_back() {
+        for damage in [
+            "UPDATE ledger SET agent = '' WHERE detail = 'broken'",
+            "UPDATE ledger_deliveries SET comment = CAST(x'ff' AS TEXT) \
+             WHERE entry_id = (SELECT id FROM ledger WHERE detail = 'broken')",
+        ] {
+            let shop = Shop::connected();
+            let id = shop.todo();
+            shop.store
+                .link_issue(&shop.root, &id, &issue("ENG-1"))
+                .unwrap();
+            shop.record(&id, LedgerKind::Intent, "broken");
+            shop.record(&id, LedgerKind::Decision, "whole");
+            Connection::open(database(&shop.scratch))
+                .unwrap()
+                .execute(damage, [])
+                .unwrap();
+
+            assert_eq!(shop.send_all(), ["whole"]);
+            let threads = shop.store.linked_threads(&shop.root).unwrap();
+            assert_eq!((threads[0].sent(), threads[0].refused()), (1, 1));
+            assert!(threads[0].failure().is_some());
+        }
+    }
+
+    /// A connection stored in another form than muster writes does not read,
+    /// so no entry is offered that would never count as wanted.
+    #[test]
+    fn a_connection_out_of_form_offers_nothing() {
+        for damage in [
+            "UPDATE trackers SET team = 'eng'",
+            "UPDATE trackers SET token_command = 'print-token '",
+        ] {
+            let shop = Shop::connected();
+            let id = shop.todo();
+            shop.store
+                .link_issue(&shop.root, &id, &issue("ENG-1"))
+                .unwrap();
+            shop.record(&id, LedgerKind::Intent, "one");
+            Connection::open(database(&shop.scratch))
+                .unwrap()
+                .execute(damage, [])
+                .unwrap();
+            assert!(shop.store.due_delivery(&shop.root, epoch_now()).is_err());
+        }
     }
 
     /// An issue that came under another key is known by the tracker's id for

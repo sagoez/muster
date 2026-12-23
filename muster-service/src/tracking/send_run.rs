@@ -341,6 +341,7 @@ impl SendRun {
 mod tests {
     use std::{
         sync::{Arc, Mutex},
+        thread,
         time::Duration,
     };
 
@@ -352,6 +353,9 @@ mod tests {
         notice::Notices,
         tracking::testing::{FakeQueue, FakeTokens, FakeTracker, RecordingPauses, TEAM, issue_id},
     };
+
+    /// How long after its token command the service hears of a logout.
+    const SIGNAL_LAG: Duration = Duration::from_millis(100);
 
     /// When every test runs.
     fn now() -> EpochSeconds {
@@ -696,6 +700,23 @@ mod tests {
         let running = fixture.running.clone();
         fixture.tokens.during_run(Box::new(move || {
             running.locked().take();
+        }));
+        fixture.look();
+        assert_eq!(fixture.tokens.asked(), 1);
+        assert!(fixture.pauses.told().is_empty());
+    }
+
+    /// A command that died just before the service heard its own signal pauses
+    /// nothing either.
+    #[test]
+    fn a_command_ended_just_before_the_service_pauses_nothing() {
+        let mut fixture = Fixture::new(&[("ENG-1", "one")], &[]);
+        let running = fixture.running.clone();
+        fixture.tokens.during_run(Box::new(move || {
+            thread::spawn(move || {
+                thread::sleep(SIGNAL_LAG);
+                running.locked().take();
+            });
         }));
         fixture.look();
         assert_eq!(fixture.tokens.asked(), 1);

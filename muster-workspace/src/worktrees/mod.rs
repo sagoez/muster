@@ -3,5 +3,6 @@
 mod git_call;
 mod git_worktrees;
 mod listed_worktree;
+mod process_folders;
 
 pub use git_worktrees::*;

@@ -14,7 +14,7 @@ pub struct WorktreeEntry {
     /// The branch it has checked out, none when detached.
     #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<String>,
-    /// main, safe, dirty or unpushed.
+    /// main, safe, dirty, unpushed or in-use.
     verdict: String,
 }
 

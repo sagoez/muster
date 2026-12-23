@@ -1,5 +1,7 @@
 use strum::{Display, EnumIter, EnumMessage};
 
+use crate::worktree::WorktreeFacts;
+
 /// Whether a worktree holds anything that removing it would lose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Display, EnumIter, EnumMessage)]
 #[strum(serialize_all = "kebab-case")]
@@ -16,17 +18,23 @@ pub enum WorktreeVerdict {
     /// It has commits no remote holds.
     #[strum(message = "has commits no remote holds")]
     Unpushed,
+    /// Clean and pushed, but a process runs inside it, such as an agent
+    /// working there.
+    #[strum(message = "a process runs inside it")]
+    InUse,
 }
 
 impl WorktreeVerdict {
-    /// The verdict for a linked worktree that has `dirty` changes and
-    /// `unpushed` commits no remote holds.
+    /// The verdict for a linked worktree with `facts`: uncommitted changes
+    /// outrank commits no remote holds, which outrank a process running
+    /// inside it, which keeps even a clean pushed one.
     #[must_use]
-    pub fn of_linked(dirty: bool, unpushed: usize) -> Self {
-        match (dirty, unpushed) {
-            (true, _) => Self::Dirty,
-            (false, 0) => Self::Safe,
-            (false, _) => Self::Unpushed,
+    pub fn of_linked(facts: WorktreeFacts) -> Self {
+        match (facts.dirty(), facts.unpushed(), facts.occupied()) {
+            (true, ..) => Self::Dirty,
+            (false, 0, false) => Self::Safe,
+            (false, 0, true) => Self::InUse,
+            (false, ..) => Self::Unpushed,
         }
     }
 
@@ -40,16 +48,29 @@ impl WorktreeVerdict {
 mod tests {
     use super::*;
 
-    /// Only a clean worktree with nothing unpushed is safe; uncommitted
-    /// changes outrank unpushed commits.
+    /// The facts of a worktree, clean and pushed unless told otherwise.
+    fn facts(dirty: bool, unpushed: usize, occupied: bool) -> WorktreeFacts {
+        WorktreeFacts::builder()
+            .dirty(dirty)
+            .unpushed(unpushed)
+            .occupied(occupied)
+            .build()
+    }
+
+    /// Only a clean, pushed worktree nothing runs in is safe; uncommitted
+    /// changes outrank unpushed commits, which outrank a process inside.
     #[test]
-    fn only_a_clean_pushed_worktree_is_safe() {
-        assert_eq!(WorktreeVerdict::of_linked(false, 0), WorktreeVerdict::Safe);
-        assert_eq!(
-            WorktreeVerdict::of_linked(false, 2),
-            WorktreeVerdict::Unpushed
-        );
-        assert_eq!(WorktreeVerdict::of_linked(true, 0), WorktreeVerdict::Dirty);
-        assert_eq!(WorktreeVerdict::of_linked(true, 2), WorktreeVerdict::Dirty);
+    fn only_a_clean_pushed_vacant_worktree_is_safe() {
+        let cases = [
+            (facts(false, 0, false), WorktreeVerdict::Safe),
+            (facts(false, 0, true), WorktreeVerdict::InUse),
+            (facts(false, 2, false), WorktreeVerdict::Unpushed),
+            (facts(false, 2, true), WorktreeVerdict::Unpushed),
+            (facts(true, 0, false), WorktreeVerdict::Dirty),
+            (facts(true, 2, true), WorktreeVerdict::Dirty),
+        ];
+        for (found, verdict) in cases {
+            assert_eq!(WorktreeVerdict::of_linked(found), verdict, "{found:?}");
+        }
     }
 }

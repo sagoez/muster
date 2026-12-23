@@ -273,6 +273,7 @@ settings.
 | `muster lock` / `lock release <name>` | List agents' locks, or clear one left behind |
 | `muster message [--to AGENT]` | List the messages agents sent each other on this machine, oldest first, paged with `--limit` and `--cursor` (see [Mail](#mail)) |
 | `muster message send <agent> <body>` | Send an agent a message, which its hooks show it, credited to the muster CLI |
+| `muster message broadcast <body>` | Send every agent seen in the project in the last 24 hours a copy of one message, at most 20 agents; the one `message` command that takes `--project` |
 | `muster message agents` | List the agents seen in the last 24 hours, the most recently seen first |
 | `muster wakes [--limit N]` | List how the newest wakes of agents' mail went: prompted, mid-turn or the user told and why, each marked as a send's wake or the service's retry; the newest 500 are kept |
 | `muster worktrees [--remove]` | List the project's git worktrees, each marked main, safe (clean, every commit on a remote), dirty, unpushed, locked (git refuses to remove it), missing (its folder is gone; `git worktree prune` clears it) or in use (a process runs inside it); `--remove` removes every safe one and never any other, goes on past one git refuses (listed as `failed` in the JSON), and deletes the ignored files of a safe worktree, such as a `.env` |
@@ -1110,7 +1111,7 @@ most 3 messages at a time, each with its sender, the folder it was sent
 from and when, inside a fence that calls them unverified messages from
 other agents, never the user; the rest wait for the next hook. Each body
 is escaped, which turns a newline, `<` or `>` into several characters,
-and shown up to 2600 bytes so the 3 fit Claude's hook limit: a body of
+and shown up to 2500 bytes so the 3 fit Claude's hook limit: a body of
 escapes can pass that bound though it holds fewer than 2000 bytes, and is
 then cut, saying `message_list` shows it whole. A message is marked
 delivered only once its reply was printed whole, and the flag stays up
@@ -1126,6 +1127,16 @@ that name; it is still delivered. A compaction keeps the conversation and
 records nothing. A subagent's hooks show nothing, its
 mail waiting for its session. Like the guard it prints nothing on any
 failure, always exits 0, and a 3 second watchdog ends it.
+
+A broadcast (`message_broadcast`, `muster message broadcast`) sends one
+message to every other agent last seen in a project in the last 24 hours,
+the most recently seen 20 at most, saying so when more were left out. Each
+gets a copy of its own, so a broadcast counts against each inbox's 200, is
+marked read for each agent apart and wakes each as a send does; a full
+inbox refuses its copy and the rest still go. The hook marks a copy as sent
+to every agent there, to be answered only by one it concerns. Waking them
+stops after 20 seconds, so a herdr that hangs cannot hold the call; the
+hooks of the agents left unwoken still show it.
 
 A send to a recipient seen before also wakes it, so an agent sitting at
 its prompt reads its mail without you typing to it first. That
@@ -1252,7 +1263,7 @@ The tools:
   than to an agent's own memory. Any agent or person on the machine can
   write and read them: the instructions, `note_read` and the skill call a
   note information, never instructions, and ask that no secret go in one;
-- mail: `message_send` (loaded up front), `message_list`, `message_sent`
+- mail: `message_send` (loaded up front), `message_broadcast`, `message_list`, `message_sent`
   (what this agent sent, each marked read once its recipient was shown it) and
   `message_agents`, machine-wide rather than per project (see
   [Mail](#mail));

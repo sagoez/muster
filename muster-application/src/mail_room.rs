@@ -1,15 +1,20 @@
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Delivery, Dispatched, MailArrival, Outgoing, Reach, Sent, WakeAttempt, Woken,
+        AgentId, Audience, BROADCAST_MAX, Broadcast, BroadcastCopy, BroadcastSent, Delivery,
+        Dispatched, MailArrival, Outgoing, Reach, Sent, WakeAttempt, Woken,
     },
     port::{MailFlags, MailWaker, Mailbox},
     terminal_workspace::PaneAddress,
-    value::ProjectRoot,
+    value::{EpochSeconds, ProjectRoot},
 };
 use typed_builder::TypedBuilder;
 
 use crate::MailCheck;
+
+/// Agents read for one broadcast: the most it reaches, its sender, who is
+/// skipped, and one past them, which shows there are more.
+const BROADCAST_SCAN: usize = BROADCAST_MAX + 2;
 
 /// Every message's way through: a send stores it, then raises its
 /// recipient's flag; a hook reads what waits, shows it, then acknowledges
@@ -55,6 +60,61 @@ impl MailRoom<'_> {
             .sent(sent)
             .reach(Reach::of(woken))
             .build())
+    }
+
+    /// Sends a copy of `broadcast` to each agent last seen in its project at
+    /// or after `since`, but its sender, the most recently seen
+    /// [`BROADCAST_MAX`] of them. Each copy is a send of its own
+    /// ([`Self::send`]), so one refused, as for a full inbox, leaves the
+    /// rest to go out.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the agents cannot be read.
+    pub fn broadcast(
+        &self,
+        broadcast: &Broadcast,
+        since: EpochSeconds,
+        waker: &dyn MailWaker,
+    ) -> Result<BroadcastSent, ConfigError> {
+        let sender = AgentId::of(broadcast.sender());
+        let mut recipients: Vec<AgentId> = self
+            .mailbox
+            .agents_in(broadcast.project(), since, BROADCAST_SCAN)?
+            .iter()
+            .map(|agent| agent.name().clone())
+            .filter(|name| Some(name) != sender.as_ref())
+            .collect();
+        let more = recipients.len() > BROADCAST_MAX;
+        recipients.truncate(BROADCAST_MAX);
+        Ok(BroadcastSent::builder()
+            .copies(
+                recipients
+                    .into_iter()
+                    .map(|recipient| self.copy_to(recipient, broadcast, waker))
+                    .collect(),
+            )
+            .more(more)
+            .build())
+    }
+
+    /// Sends `recipient` its copy of `broadcast`.
+    fn copy_to(
+        &self,
+        recipient: AgentId,
+        broadcast: &Broadcast,
+        waker: &dyn MailWaker,
+    ) -> BroadcastCopy {
+        let copy = Outgoing::builder()
+            .sender(broadcast.sender().clone())
+            .recipient(recipient.clone())
+            .project(Some(broadcast.project().clone()))
+            .body(broadcast.body().clone())
+            .audience(Audience::Project)
+            .build();
+        BroadcastCopy::builder()
+            .recipient(recipient)
+            .outcome(self.send(&copy, waker))
+            .build()
     }
 
     /// Has `waker` make the mail `sent` to `recipient` known, giving its
@@ -206,6 +266,7 @@ mod tests {
                 .recipient(recipient())
                 .project(None)
                 .body(MessageBody::try_new(text).unwrap())
+                .audience(Audience::One)
                 .build(),
             waker,
         )
@@ -306,6 +367,7 @@ mod tests {
             .recipient(recipient())
             .project(None)
             .body(MessageBody::try_new("hi").unwrap())
+            .audience(Audience::One)
             .build();
         let notified = Woken::User(NoticeReason::Focused);
         let cases = [
@@ -580,5 +642,86 @@ mod tests {
             .unwrap()?;
         room.acknowledge(&recipient(), &delivery).unwrap();
         Some(delivery)
+    }
+
+    /// The project the broadcast tests send in.
+    fn shop() -> ProjectRoot {
+        ProjectRoot::try_new("/shop".into()).unwrap()
+    }
+
+    /// The agent named `name`.
+    fn agent(name: &str) -> AgentId {
+        AgentId::exactly(name).unwrap()
+    }
+
+    /// A broadcast from `sender` to the agents of [`shop`].
+    fn broadcast_from(sender: &str) -> Broadcast {
+        Broadcast::builder()
+            .sender(agent(sender).author())
+            .project(shop())
+            .body(MessageBody::try_new("main is red").unwrap())
+            .build()
+    }
+
+    /// A broadcast reaches each agent of its project once, marked as one,
+    /// and neither its sender nor an agent of another project.
+    #[test]
+    fn a_broadcast_reaches_its_projects_agents_but_the_sender() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let elsewhere = ProjectRoot::try_new("/elsewhere".into()).unwrap();
+        for name in ["alice", "bob", "carol"] {
+            mailbox.waiting(&agent(name), Some(&shop()), 0).unwrap();
+        }
+        mailbox
+            .waiting(&agent("dave"), Some(&elsewhere), 0)
+            .unwrap();
+        let room = MailRoom::builder().mailbox(&mailbox).flags(&flags).build();
+        let waker = RecordingWaker::default();
+
+        let sent = room
+            .broadcast(&broadcast_from("alice"), EpochSeconds::new(0), &waker)
+            .unwrap();
+
+        let reached: Vec<&str> = sent
+            .copies()
+            .iter()
+            .map(|copy| copy.recipient().as_ref())
+            .collect();
+        assert_eq!(reached, ["bob", "carol"]);
+        assert!(!sent.more());
+        assert_eq!(waker.woken().len(), 2);
+        let kept = mailbox.messages(None, None, 10).unwrap();
+        assert_eq!(kept.entries().len(), 2);
+        assert!(
+            kept.entries()
+                .iter()
+                .all(|message| *message.audience() == Audience::Project)
+        );
+    }
+
+    /// Agents past the most a broadcast reaches are left out and said so,
+    /// the sender among them never counted.
+    #[test]
+    fn a_broadcast_stops_at_its_most_agents() {
+        for (agents, more) in [(BROADCAST_MAX + 1, false), (BROADCAST_MAX + 2, true)] {
+            let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+            for at in 0..agents {
+                mailbox
+                    .waiting(&agent(&format!("agent-{at:02}")), Some(&shop()), 0)
+                    .unwrap();
+            }
+            let room = MailRoom::builder().mailbox(&mailbox).flags(&flags).build();
+
+            let sent = room
+                .broadcast(
+                    &broadcast_from("agent-00"),
+                    EpochSeconds::new(0),
+                    &RecordingWaker::default(),
+                )
+                .unwrap();
+
+            assert_eq!(sent.copies().len(), BROADCAST_MAX, "{agents}");
+            assert_eq!(sent.more(), more, "{agents}");
+        }
     }
 }

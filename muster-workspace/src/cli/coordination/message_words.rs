@@ -38,13 +38,26 @@ pub(crate) enum MessageWords {
     /// Reports a send.
     #[strum(serialize = "sent to")]
     SentTo,
+    /// Marks an agent whose copy of a broadcast was refused.
+    #[strum(serialize = "not sent")]
+    NotSent,
+    /// Printed when a broadcast found no agent to reach.
+    #[strum(serialize = "no agent seen lately in this project")]
+    NoAgentsHere,
+    /// Said when agents past the most a broadcast reaches were left out,
+    /// before that most.
+    #[strum(serialize = "more agents were seen here; a broadcast reaches the newest")]
+    LeftOut,
+    /// Refuses a broadcast outside every project.
+    #[strum(serialize = "a broadcast is for one project's agents; name it with --project")]
+    NeedsProject,
     /// Warns that a recipient was never seen.
     #[strum(serialize = "no agent by that name was ever seen; check `muster message agents`")]
     NeverSeen,
     /// The long help's account of reach and retention, before the days.
     #[strum(
         serialize = "Messages reach agents of any project on this machine, which their hooks show \
-            them, so it takes no --project. They are kept for"
+            them, so only `broadcast` takes --project. They are kept for"
     )]
     Reach,
     /// After the days a message is kept.
@@ -59,8 +72,8 @@ pub(crate) enum MessageWords {
     ListingOnly,
     /// Refuses the global --project, which mail has no use for.
     #[strum(
-        serialize = "mail reaches agents of every project on this machine, so `muster message` \
-            takes no --project"
+        serialize = "mail reaches agents of every project on this machine, so only `muster \
+            message broadcast` takes --project"
     )]
     MachineWide,
 }

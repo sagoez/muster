@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use muster_domain::coordination::{Delivery, MailTrust, Message};
+use muster_domain::coordination::{Audience, Delivery, MailTrust, Message};
 use muster_protocol::wire::WireForm;
 use strum::Display;
 
@@ -11,7 +11,10 @@ use crate::cli::mcp::{
 
 /// The most bytes a message's body takes as shown: past the most a body
 /// holds, so only one escaped into more than it is gets cut.
-pub const BODY_SHOWN_MAX_BYTES: usize = 2_600;
+pub const BODY_SHOWN_MAX_BYTES: usize = 2_500;
+/// The most characters a hook's added context or stop reason holds before
+/// Claude Code cuts it.
+pub const HOOK_TEXT_MAX_CHARS: usize = 10_000;
 /// The most bytes of the folder a message was sent from that are shown,
 /// sized so the fullest delivery still fits a hook's text.
 const FOLDER_SHOWN_MAX_BYTES: usize = 200;
@@ -78,6 +81,10 @@ pub enum MailLetter {
             your name)"
     )]
     Earlier,
+    /// Follows the time of a copy of a broadcast, whose every recipient
+    /// answering would prompt the sender once for each.
+    #[strum(serialize = "(to every agent here: reply only if it concerns you)")]
+    Broadcast,
     /// Follows a body cut short.
     #[strum(serialize = "message_list shows it whole")]
     Cut,
@@ -120,6 +127,9 @@ impl MailLetter {
         let _ = write!(line, " {} {}", Self::At, message.sent_at().to_wire());
         if earlier {
             let _ = write!(line, " {}", Self::Earlier);
+        }
+        if *message.audience() == Audience::Project {
+            let _ = write!(line, " {}", Self::Broadcast);
         }
         let ending = format!("{SHORTENED} ({})", Self::Cut);
         let (body, cut) =
@@ -174,17 +184,21 @@ mod tests {
     use super::*;
     use crate::cli::mcp::inbox::inbox_answer::DELIVERY_MAX;
 
-    /// The most characters a hook's added context or stop reason holds
-    /// before Claude Code cuts it.
-    const HOOK_TEXT_MAX_CHARS: usize = 10_000;
     /// The folder every test message's deep project ends in.
     const SHOP: &str = "shop";
     /// When a test recipient's session started, after every test message
     /// sent at the epoch.
     const SESSION_START_S: u64 = 60;
 
-    /// A message from `sender` saying `body`, sent from a deep project.
+    /// A message from `sender` saying `body`, for its recipient alone, sent
+    /// from a deep project.
     fn message(sender: Author, body: &str) -> Message {
+        addressed(sender, body, Audience::One)
+    }
+
+    /// A message from `sender` saying `body` to `audience`, sent from a deep
+    /// project.
+    fn addressed(sender: Author, body: &str, audience: Audience) -> Message {
         Message::builder()
             .id(EntryPosition::try_new(1).unwrap())
             .sender(sender)
@@ -195,6 +209,7 @@ mod tests {
             .body(MessageBody::try_new(body).unwrap())
             .kind(MessageKind::Mail)
             .sent_at(EpochSeconds::new(0))
+            .audience(audience)
             .build()
     }
 
@@ -249,6 +264,7 @@ mod tests {
             .body(MessageBody::try_new("for you").unwrap())
             .kind(MessageKind::Mail)
             .sent_at(EpochSeconds::new(SESSION_START_S))
+            .audience(Audience::One)
             .build();
         let delivery = Delivery::builder()
             .messages(vec![message(Author::human(), "for the last agent"), later])
@@ -292,16 +308,30 @@ mod tests {
         assert!(letter.contains("never only to acknowledge"), "{letter}");
     }
 
+    /// A copy of a broadcast says a reply is wanted only from an agent it
+    /// concerns, and a message to one agent does not.
+    #[test]
+    fn a_broadcast_is_marked() {
+        let marked = MailLetter::Broadcast.to_string();
+        let copy = addressed(Author::human(), "main is red", Audience::Project);
+        let alone = message(Author::human(), "main is red");
+
+        assert!(MailLetter::message(&copy, false).contains(&marked));
+        assert!(!MailLetter::message(&alone, false).contains(&marked));
+    }
+
     /// The fullest delivery, every body the longest and most escaped a body
-    /// can be and every message from before the session, fits what an agent
+    /// can be, every sender's name the longest, and every message a
+    /// broadcast from before the session, fits what an agent
     /// reads of a hook's text under either trust.
     #[test]
     fn the_fullest_delivery_fits_a_hook() {
         let worst = "<".repeat(MESSAGE_BODY_MAX_BYTES);
+        let sender = AgentId::parse(&"a".repeat(MESSAGE_BODY_MAX_BYTES)).unwrap();
         let delivery = Delivery::builder()
             .messages(
                 (0..DELIVERY_MAX)
-                    .map(|_| message(AgentId::parse("alice").unwrap().author(), &worst))
+                    .map(|_| addressed(sender.author(), &worst, Audience::Project))
                     .collect(),
             )
             .more(true)

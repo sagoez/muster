@@ -67,8 +67,9 @@ use super::{
         wait_args::WaitArgs,
     },
     coordination::{
-        kv::kv, ledger::LedgerRun, lock::lock, message::MessageRun, note::note, todo::todo,
-        wakes::WakesRun, worktrees::WorktreesRun, worktrees_mode::WorktreesMode,
+        kv::kv, ledger::LedgerRun, lock::lock, message::MessageRun,
+        message_command::MessageCommand, note::note, todo::todo, wakes::WakesRun,
+        worktrees::WorktreesRun, worktrees_mode::WorktreesMode,
     },
     diagnose::{
         doctor::{
@@ -414,6 +415,10 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
             CommandName::Message,
             invocation.store().and_then(|store| {
                 let waker = invocation.ports().mail_waker(store.clone());
+                let audience = matches!(command, Some(MessageCommand::Broadcast { .. }))
+                    .then(|| invocation.project(store.as_ref()))
+                    .transpose()?
+                    .map(|project| project.root().clone());
                 MessageRun::builder()
                     .command(command)
                     .to(to.as_deref())
@@ -423,6 +428,7 @@ pub fn run(args: Args, ports: &dyn CliPorts) {
                     .flags(invocation.ports().mail_flags().as_ref())
                     .waker(waker.as_ref())
                     .project_named(invocation.project_flag().is_some())
+                    .audience(audience)
                     .build()
                     .run()
             }),

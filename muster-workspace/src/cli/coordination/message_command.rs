@@ -15,6 +15,15 @@ pub enum MessageCommand {
         /// What to tell it.
         body: String,
     },
+    /// Send every agent seen lately in the project a message.
+    ///
+    /// Each gets a copy, marked as a broadcast to answer only when it
+    /// concerns that agent. Unlike the rest of `muster message` it takes
+    /// --project, whose agents it is for.
+    Broadcast {
+        /// What to tell them.
+        body: String,
+    },
     /// List the agents seen lately, the most recently seen first.
     Agents {
         /// Agents listed.

@@ -140,6 +140,18 @@ pub trait Mailbox {
     /// Returns a [`ConfigError`] if the store cannot be read or parsed.
     fn latest_messages(&self, limit: usize) -> Result<Vec<Message>, ConfigError>;
 
+    /// At most `limit` of the agents last seen in `project`, at or after
+    /// `since`, the most recently seen first.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the store cannot be read or parsed.
+    fn agents_in(
+        &self,
+        project: &ProjectRoot,
+        since: EpochSeconds,
+        limit: usize,
+    ) -> Result<Vec<SeenAgent>, ConfigError>;
+
     /// At most `limit` of the agents seen at or after `since`, the most
     /// recently seen first.
     ///

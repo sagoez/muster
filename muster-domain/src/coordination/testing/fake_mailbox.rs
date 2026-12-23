@@ -37,6 +37,8 @@ pub struct FakeMailbox {
     sessions: Mutex<HashMap<AgentId, EpochSeconds>>,
     /// Where each agent's session started, for those in a pane.
     panes: Mutex<HashMap<AgentId, PaneAddress>>,
+    /// The project each agent was last seen in, for those seen in one.
+    projects: Mutex<HashMap<AgentId, ProjectRoot>>,
     /// Each agent's standing wake claim: the message that took it and when.
     wake_claims: Mutex<HashMap<AgentId, (EntryPosition, EpochSeconds)>>,
     /// Every wake recorded, oldest first.
@@ -77,6 +79,15 @@ impl FakeMailbox {
             return Err(ConfigError::Storage(REFUSAL.into()));
         }
         Ok(())
+    }
+
+    /// Records `agent` as last seen in `project`, or in none.
+    fn place(&self, agent: &AgentId, project: Option<&ProjectRoot>) {
+        let mut projects = lock(&self.projects);
+        match project {
+            Some(project) => projects.insert(agent.clone(), project.clone()),
+            None => projects.remove(agent),
+        };
     }
 
     /// The messages for `recipient` past its delivered mark, oldest first.
@@ -125,6 +136,7 @@ impl Mailbox for FakeMailbox {
                 .project(message.project().clone())
                 .body(message.body().clone())
                 .kind(MessageKind::Mail)
+                .audience(*message.audience())
                 .sent_at(self.now())
                 .build(),
         );
@@ -183,13 +195,14 @@ impl Mailbox for FakeMailbox {
     fn start_session(
         &self,
         agent: &AgentId,
-        _project: Option<&ProjectRoot>,
+        project: Option<&ProjectRoot>,
         address: Option<&PaneAddress>,
     ) -> Result<(), ConfigError> {
         self.refusal()?;
         lock(&self.delivered)
             .entry(agent.clone())
             .or_insert_with(|| Self::position(0));
+        self.place(agent, project);
         lock(&self.sessions).insert(agent.clone(), self.now());
         let mut panes = lock(&self.panes);
         panes.retain(|_, held| Some(&*held) != address);
@@ -203,13 +216,14 @@ impl Mailbox for FakeMailbox {
     fn waiting(
         &self,
         recipient: &AgentId,
-        _project: Option<&ProjectRoot>,
+        project: Option<&ProjectRoot>,
         limit: usize,
     ) -> Result<Delivery, ConfigError> {
         self.refusal()?;
         lock(&self.delivered)
             .entry(recipient.clone())
             .or_insert_with(|| Self::position(0));
+        self.place(recipient, project);
         let mut waiting = self.undelivered(recipient);
         let more = waiting.len() > limit;
         waiting.truncate(limit);
@@ -299,6 +313,32 @@ impl Mailbox for FakeMailbox {
             .rev()
             .take(limit)
             .cloned()
+            .collect())
+    }
+
+    fn agents_in(
+        &self,
+        project: &ProjectRoot,
+        _since: EpochSeconds,
+        limit: usize,
+    ) -> Result<Vec<SeenAgent>, ConfigError> {
+        self.refusal()?;
+        let mut names: Vec<AgentId> = lock(&self.projects)
+            .iter()
+            .filter(|(_, seen_in)| *seen_in == project)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort_by(|one, other| one.as_ref().cmp(other.as_ref()));
+        Ok(names
+            .into_iter()
+            .take(limit)
+            .map(|name| {
+                SeenAgent::builder()
+                    .name(name)
+                    .project(Some(project.clone()))
+                    .seen_at(EpochSeconds::new(0))
+                    .build()
+            })
             .collect())
     }
 

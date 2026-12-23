@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use getset::Getters;
 use muster_domain::{
-    coordination::{Author, Message},
+    coordination::{Audience, Author, Message},
     value::EpochSeconds,
 };
 use muster_os::sanitize::printable_lines;
@@ -24,6 +24,8 @@ pub struct MessageEntry {
     /// The registered project it was sent from.
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<PathBuf>,
+    /// Whether it is a copy of a broadcast to every agent of that project.
+    broadcast: bool,
     /// What it says, every control and format character but a line break
     /// or tab escaped, so a bidi override or a zero-width character shows.
     body: String,
@@ -39,6 +41,7 @@ impl From<&Message> for MessageEntry {
             from: message.sender().clone(),
             to: message.recipient().to_string(),
             project: message.project().as_ref().map(|root| root.as_ref().clone()),
+            broadcast: *message.audience() == Audience::Project,
             body: printable_lines(message.body()),
             sent_at: *message.sent_at(),
         }
@@ -63,6 +66,7 @@ mod tests {
             .body(MessageBody::try_new("ok\nrun\u{202e}gpj.exe\u{200b}").unwrap())
             .kind(MessageKind::Mail)
             .sent_at(EpochSeconds::new(0))
+            .audience(Audience::One)
             .build();
 
         let entry: MessageEntry = (&message).into();

@@ -97,7 +97,7 @@ impl UnreadSent {
 
 #[cfg(test)]
 mod tests {
-    use muster_domain::coordination::{MessageBody, Outgoing, testing::FakeMailbox};
+    use muster_domain::coordination::{Audience, MessageBody, Outgoing, testing::FakeMailbox};
 
     use super::*;
 
@@ -126,6 +126,7 @@ mod tests {
             .recipient(AgentId::exactly(to).unwrap())
             .project(None)
             .body(MessageBody::try_new("hello").unwrap())
+            .audience(Audience::One)
             .build()
     }
 

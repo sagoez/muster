@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, MessageKind, Notice, TODO_WAITS_MAX, Todo, TodoId, TodoStatus, TodoWait,
-        ready_among,
+        AgentId, Audience, Author, MessageKind, Notice, TODO_WAITS_MAX, Todo, TodoId, TodoStatus,
+        TodoWait, ready_among,
     },
     value::EpochSeconds,
 };
@@ -146,6 +146,7 @@ pub(super) fn notify(
                     .project_id(Some(scope.project_id))
                     .body(&body)
                     .kind(MessageKind::from(reason))
+                    .audience(Audience::One)
                     .now(scope.now)
                     .build(),
                 Vec::new(),
@@ -258,8 +259,9 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Author, MAIL_WAITING_MAX, Message, MessageBody, MessageKind, Outgoing,
-            TODO_WAITS_MAX, Todo, TodoLease, TodoStatus, TodoUpdate, TodoWait, WaitAction, Written,
+            AgentId, Audience, Author, MAIL_WAITING_MAX, Message, MessageBody, MessageKind,
+            Outgoing, TODO_WAITS_MAX, Todo, TodoLease, TodoStatus, TodoUpdate, TodoWait,
+            WaitAction, Written,
         },
         port::{CoordinationStore, Mailbox},
         value::ProjectRoot,
@@ -461,6 +463,7 @@ mod tests {
                         .recipient(waiter())
                         .project(None)
                         .body(MessageBody::try_new(format!("mail {at}")).unwrap())
+                        .audience(Audience::One)
                         .build(),
                 )
                 .unwrap();

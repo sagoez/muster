@@ -2,14 +2,17 @@ use std::iter;
 
 use getset::CopyGetters;
 use muster_application::MailRoom;
-use muster_client::{AgentEntry, MessagePage, MessageSent, PageSize};
+use muster_client::{
+    AgentEntry, BROADCAST_WAKE_BUDGET, BroadcastRefusal, BroadcastReport, BudgetedWaker,
+    MessagePage, MessageSent, PageSize,
+};
 use muster_domain::{
     coordination::{
-        AGENT_AROUND_WINDOW, AgentId, Author, Dispatched, MESSAGE_RETENTION, Message, MessageBody,
-        Outgoing, Reach,
+        AGENT_AROUND_WINDOW, AgentId, Audience, Author, BROADCAST_MAX, Broadcast, Dispatched,
+        MESSAGE_RETENTION, Message, MessageBody, Outgoing, Reach,
     },
     port::{LocalState, MailFlags, MailWaker},
-    value::{ONE_DAY, whole},
+    value::{ONE_DAY, ProjectRoot, whole},
 };
 use muster_os::clock::epoch_now;
 use muster_protocol::wire::WireForm;
@@ -63,9 +66,13 @@ pub struct MessageRun<'a> {
     /// What wakes the agent a send is for.
     #[getset(get_copy = "pub")]
     waker: &'a dyn MailWaker,
-    /// Whether the global --project was given, which mail refuses.
+    /// Whether the global --project was given, which only a broadcast takes.
     #[getset(get_copy = "pub")]
     project_named: bool,
+    /// The project whose agents a broadcast is for, none for any other
+    /// action.
+    #[getset(skip)]
+    audience: Option<ProjectRoot>,
 }
 
 impl MessageRun<'_> {
@@ -73,12 +80,12 @@ impl MessageRun<'_> {
     /// messages, for [`Self::to`] alone when given, after [`Self::cursor`].
     ///
     /// # Errors
-    /// Returns [`CliError::Usage`] for --project, or a listing's option
-    /// given with a subcommand, and [`CliError`] for a recipient or body out
+    /// Returns [`CliError::Usage`] for --project without a broadcast, or a
+    /// listing's option given with a subcommand, and [`CliError`] for a recipient or body out
     /// of form, a cursor no page printed, or a store that cannot be read or
     /// written.
     pub fn run(self) -> Result<Answer, CliError> {
-        if self.project_named {
+        if self.project_named && self.audience.is_none() {
             return Err(CliError::Usage(MessageWords::MachineWide.to_string()));
         }
         let narrowed = self.to.is_some() || self.cursor.is_some() || self.limit.is_some();
@@ -88,6 +95,7 @@ impl MessageRun<'_> {
         match &self.command {
             None => self.list(),
             Some(MessageCommand::Send { to, body }) => self.send(to, body),
+            Some(MessageCommand::Broadcast { body }) => self.broadcast(body),
             Some(MessageCommand::Agents { limit }) => self.agents(*limit),
         }
     }
@@ -154,6 +162,7 @@ impl MessageRun<'_> {
             .recipient(recipient.clone())
             .project(None)
             .body(MessageBody::try_new(body).map_err(CliError::InvalidMessage)?)
+            .audience(Audience::One)
             .build();
         let dispatched = MailRoom::builder()
             .mailbox(self.state())
@@ -172,6 +181,41 @@ impl MessageRun<'_> {
             ));
         }
         Answer::of(rows, &MessageSent::of(&recipient, &dispatched))
+    }
+
+    /// Sends `body` from the CLI to every agent seen lately in the
+    /// project, ending with a failed action's code when a copy was refused.
+    ///
+    /// # Errors
+    /// Returns [`CliError::Usage`] outside every project,
+    /// [`CliError::InvalidMessage`] for a body out of form, or a store read
+    /// failure.
+    fn broadcast(&self, body: &str) -> Result<Answer, CliError> {
+        let project = self
+            .audience
+            .clone()
+            .ok_or_else(|| CliError::Usage(MessageWords::NeedsProject.to_string()))?;
+        let broadcast = Broadcast::builder()
+            .sender(Author::human())
+            .project(project)
+            .body(MessageBody::try_new(body).map_err(CliError::InvalidMessage)?)
+            .build();
+        let sent = MailRoom::builder()
+            .mailbox(self.state())
+            .flags(self.flags())
+            .build()
+            .broadcast(
+                &broadcast,
+                epoch_now().before(AGENT_AROUND_WINDOW),
+                &BudgetedWaker::new(self.waker(), BROADCAST_WAKE_BUDGET),
+            )?;
+        let report = BroadcastReport::from(&sent);
+        let answer = Answer::of(broadcast_rows(&report), &report)?;
+        Ok(if report.refused().is_empty() {
+            answer
+        } else {
+            answer.failing()
+        })
     }
 
     /// The row saying how far `dispatched` got, and why the user was
@@ -237,6 +281,46 @@ fn recipient(raw: &str) -> Result<AgentId, CliError> {
     AgentId::exactly(raw).ok_or_else(|| CliError::InvalidRecipient(raw.to_string()))
 }
 
+/// A broadcast as rows: each agent sent a copy and how far it got, each one
+/// refused and why, and whether some were left out or none was there.
+fn broadcast_rows(report: &BroadcastReport) -> Vec<Row> {
+    let mut rows: Vec<Row> = report
+        .sent()
+        .iter()
+        .map(|sent| {
+            Row::labeled(
+                RowKind::Ok,
+                format!("{} {}", MessageWords::SentTo, sent.sent_to()),
+                sent.reached().clone(),
+            )
+        })
+        .chain(report.refused().iter().map(refusal_row))
+        .collect();
+    if rows.is_empty() {
+        rows.push(Row::unlabeled(
+            RowKind::Hint,
+            MessageWords::NoAgentsHere.to_string(),
+        ));
+    }
+    if report.more() {
+        rows.push(Row::unlabeled(
+            RowKind::Hint,
+            format!("{} {BROADCAST_MAX}", MessageWords::LeftOut),
+        ));
+    }
+    rows
+}
+
+/// The row of an agent whose copy was refused, and why.
+fn refusal_row(refusal: &BroadcastRefusal) -> Row {
+    Row::labeled(
+        RowKind::Fail,
+        refusal.to().clone(),
+        MessageWords::NotSent.to_string(),
+    )
+    .with_note(refusal.error().clone())
+}
+
 /// A message as rows: who sent it to whom and when, then each line of its
 /// body.
 fn message_rows(message: &Message) -> Vec<Row> {
@@ -272,7 +356,7 @@ mod tests {
             MailArrival,
             testing::{FakeMailFlags, RecordingWaker},
         },
-        port::Mailbox,
+        port::{Mailbox, StackStore},
         terminal_workspace::PaneAddress,
         value::WorkspacePaneId,
     };
@@ -303,6 +387,7 @@ mod tests {
             .flags(flags)
             .waker(waker)
             .project_named(false)
+            .audience(None)
             .build()
     }
 
@@ -385,6 +470,48 @@ mod tests {
         );
     }
 
+    /// A broadcast from the CLI reaches the agents seen in its project, a
+    /// named project included, and is refused outside every project.
+    #[test]
+    fn a_broadcast_reaches_the_projects_agents() {
+        let (store, scratch) = fresh_store();
+        let root = ProjectRoot::try_new(scratch.path().canonicalize().unwrap()).unwrap();
+        store.register(&root, &Author::human()).unwrap();
+        store
+            .waiting(&AgentId::parse(BOB).unwrap(), Some(&root), 0)
+            .unwrap();
+        store
+            .waiting(&AgentId::parse("alice").unwrap(), None, 0)
+            .unwrap();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+        let command = MessageCommand::Broadcast {
+            body: "main is red".to_string(),
+        };
+
+        let answer = MessageRun::builder()
+            .command(Some(command))
+            .to(None)
+            .limit(None)
+            .cursor(None)
+            .state(&store)
+            .flags(&flags)
+            .waker(&waker)
+            .project_named(true)
+            .audience(Some(root))
+            .build()
+            .run()
+            .unwrap();
+
+        assert_eq!(answer.json()["sent"].as_array().unwrap().len(), 1);
+        assert_eq!(answer.json()["sent"][0]["sent_to"], BOB);
+        assert!(!answer.failed());
+        let command = MessageCommand::Broadcast {
+            body: "main is red".to_string(),
+        };
+        let outside = run(Some(command), None, &store, &flags, &waker);
+        assert!(matches!(outside, Err(CliError::Usage(_))), "{outside:?}");
+    }
+
     /// `muster message agents` with a default page.
     fn agents() -> MessageCommand {
         MessageCommand::Agents {
@@ -431,6 +558,7 @@ mod tests {
             .flags(&flags)
             .waker(&waker)
             .project_named(true)
+            .audience(None)
             .build()
             .run();
 
@@ -490,7 +618,7 @@ mod tests {
         let help = message_long_help();
 
         assert!(help.contains("kept for 7 days."), "{help}");
-        assert!(help.contains("takes no --project"), "{help}");
+        assert!(help.contains("only `broadcast` takes --project"), "{help}");
     }
 
     /// What stands for a time a run stamped, which changes every run.

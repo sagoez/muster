@@ -12,6 +12,7 @@ all green
   "messages": [
     {
       "body": "deploy is done",
+      "broadcast": false,
       "from": "human",
       "id": "1",
       "sent_at": "<time>",
@@ -19,6 +20,7 @@ all green
     },
     {
       "body": "and tested\nall green",
+      "broadcast": false,
       "from": "human",
       "id": "2",
       "sent_at": "<time>",

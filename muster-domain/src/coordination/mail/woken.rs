@@ -14,4 +14,6 @@ pub enum Woken {
     /// No one: nothing could reach the agent or the user, so a later send
     /// tries again.
     Nobody,
+    /// No one, as no wake was tried, so a later send may try.
+    Untried,
 }

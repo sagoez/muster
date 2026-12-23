@@ -37,6 +37,10 @@ pub struct FakeMailbox {
     sessions: Mutex<HashMap<AgentId, EpochSeconds>>,
     /// Where each agent's session started, for those in a pane.
     panes: Mutex<HashMap<AgentId, PaneAddress>>,
+    /// The agents whose inbox is full.
+    full: Mutex<Vec<AgentId>>,
+    /// Whether every send fails to store.
+    refusing_sends: AtomicBool,
     /// The project each agent was last seen in, for those seen in one.
     projects: Mutex<HashMap<AgentId, ProjectRoot>>,
     /// Each agent's standing wake claim: the message that took it and when.
@@ -68,6 +72,16 @@ impl FakeMailbox {
     /// Makes every later call fail.
     pub fn refuse(&self) {
         self.refusing.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes every later send fail to store, reads still answering.
+    pub fn refuse_sends(&self) {
+        self.refusing_sends.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes every later send to `agent` find its inbox full.
+    pub fn fill(&self, agent: AgentId) {
+        lock(&self.full).push(agent);
     }
 
     /// The failure every call meets while refusing.
@@ -126,6 +140,17 @@ impl FakeMailbox {
 impl Mailbox for FakeMailbox {
     fn send(&self, message: &Outgoing) -> Result<Sent, ConfigError> {
         self.refusal()?;
+        if self.refusing_sends.load(Ordering::SeqCst) {
+            return Err(ConfigError::Storage(REFUSAL.into()));
+        }
+        if lock(&self.full).contains(message.recipient()) {
+            return Err(ConfigError::InboxFull {
+                recipient: message.recipient().clone(),
+            });
+        }
+        if let Some(sender) = AgentId::of(message.sender()) {
+            self.place(&sender, message.project().as_ref());
+        }
         let mut messages = lock(&self.messages);
         let id = Self::position(messages.len() + 1);
         messages.push(

@@ -2,8 +2,6 @@
 
 mod audience;
 mod broadcast;
-mod broadcast_copy;
-mod broadcast_sent;
 mod delivery;
 mod dispatched;
 mod mail_arrival;
@@ -26,8 +24,6 @@ mod woken;
 
 pub use audience::*;
 pub use broadcast::*;
-pub use broadcast_copy::*;
-pub use broadcast_sent::*;
 pub use delivery::*;
 pub use dispatched::*;
 pub use mail_arrival::*;

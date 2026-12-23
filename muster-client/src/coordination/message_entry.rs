@@ -24,7 +24,7 @@ pub struct MessageEntry {
     /// The registered project it was sent from.
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<PathBuf>,
-    /// Whether it is a copy of a broadcast to every agent of that project.
+    /// Whether it is a copy of a broadcast to every agent of a project.
     broadcast: bool,
     /// What it says, every control and format character but a line break
     /// or tab escaped, so a bidi override or a zero-width character shows.

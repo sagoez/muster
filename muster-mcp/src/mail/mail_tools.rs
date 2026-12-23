@@ -2,7 +2,7 @@
 //! re-read of what this agent was sent, and the agents a message can reach.
 
 use muster_client::{
-    AgentEntry, BROADCAST_WAKE_BUDGET, BroadcastReport, BudgetedWaker, MessagePage, MessageSent,
+    AgentEntry, BROADCAST_WAKE_BUDGET, BroadcastReport, BroadcastWaker, MessagePage, MessageSent,
     SentMessagePage,
 };
 use muster_domain::{
@@ -114,10 +114,12 @@ impl MusterMcp {
             most recently seen first. For what they all must know now, such as a broken main \
             branch or a freed port; tell one agent with message_send, and keep what should last \
             in a note. Takes body, at most <message-body-max-bytes> bytes, and project, this one \
-            by default. Each copy arrives as message_send's does, marked as a broadcast that \
+            by default. Each copy arrives as message_send's does, though \
+            only an agent in a herdr pane is woken, marked as a broadcast that \
             needs a reply only from an agent it concerns. Returns {sent: [{sent_to, seen, \
-            reached, reason}], refused: [{to, error}], more}: refused names agents whose unread \
-            mail is full, and more is true when agents past the most were left out.")]
+            reached, reason}], refused: [{to, error}], not_tried, more}: refused names the \
+            agents whose copy was not stored and why, as for a full inbox, not_tried those left \
+            when the store failed, and more is true when agents past the most were left out.")]
     pub(super) async fn message_broadcast(
         &self,
         Parameters(arg): Parameters<MessageBroadcastArg>,
@@ -129,14 +131,15 @@ impl MusterMcp {
             .blocking(move |deps| {
                 let broadcast = Broadcast::builder()
                     .sender(me)
-                    .project(deps.project(arg.project().as_deref())?.root().clone())
+                    .origin(home(deps))
+                    .target(deps.project(arg.project().as_deref())?.root().clone())
                     .body(body)
                     .build();
                 let waker = deps.mail_waker();
                 let sent = deps.mail_room().broadcast(
                     &broadcast,
                     since,
-                    &BudgetedWaker::new(waker.as_ref(), BROADCAST_WAKE_BUDGET),
+                    &BroadcastWaker::new(waker.as_ref(), BROADCAST_WAKE_BUDGET),
                 )?;
                 Ok(BroadcastReport::from(&sent))
             })
@@ -220,8 +223,9 @@ impl MusterMcp {
 #[cfg(test)]
 mod tests {
     use muster_domain::{
-        coordination::{MESSAGE_BODY_MAX_BYTES, MailArrival},
-        port::Mailbox,
+        coordination::{Author, MESSAGE_BODY_MAX_BYTES, MailArrival},
+        port::{Mailbox, StackStore},
+        value::EpochSeconds,
     };
     use rmcp::model::CallToolResult;
 
@@ -338,6 +342,40 @@ mod tests {
             content(runtime().block_on(bob.message_list(Parameters(MessageListArg::default()))));
         assert_eq!(listed["messages"][0]["body"], "main is red");
         assert_eq!(listed["messages"][0]["broadcast"], true);
+    }
+
+    /// A broadcast to another project says where it was really sent from, and
+    /// leaves its sender seen there.
+    #[test]
+    fn a_broadcast_to_another_project_keeps_the_senders_own() {
+        let fixture = fixture();
+        register(&fixture);
+        let folder = tempfile::tempdir().unwrap();
+        let other = ProjectRoot::try_new(folder.path().canonicalize().unwrap()).unwrap();
+        fixture.store().register(&other, &Author::human()).unwrap();
+        let bob = AgentId::exactly(RECIPIENT).unwrap();
+        fixture.store().waiting(&bob, Some(&other), 0).unwrap();
+        let alice = server_as(&fixture, SENDER);
+
+        let sent = content(
+            runtime().block_on(
+                alice.message_broadcast(Parameters(
+                    MessageBroadcastArg::builder()
+                        .body("main is red".to_string())
+                        .project(Some(other.as_ref().display().to_string()))
+                        .build(),
+                )),
+            ),
+        );
+
+        assert_eq!(sent["sent"][0]["sent_to"], RECIPIENT, "{sent}");
+        let kept = fixture.store().messages(Some(&bob), None, 1).unwrap();
+        assert_eq!(kept.entries()[0].project().as_ref(), Some(fixture.root()));
+        let epoch = EpochSeconds::new(0);
+        let there = fixture.store().agents_in(&other, epoch, 4).unwrap();
+        assert_eq!(there.len(), 1);
+        let here = fixture.store().agents_in(fixture.root(), epoch, 4).unwrap();
+        assert_eq!(here.len(), 1);
     }
 
     /// A recipient the id rules would rewrite, a blank body and one past the

@@ -16,9 +16,20 @@ pub struct BroadcastReport {
     /// The agents whose copy was refused.
     #[getset(get = "pub")]
     refused: Vec<BroadcastRefusal>,
+    /// The agents no copy was tried for, as the store failed before them.
+    #[getset(get = "pub")]
+    not_tried: Vec<String>,
     /// Whether more agents were seen than one broadcast reaches.
     #[getset(get_copy = "pub")]
     more: bool,
+}
+
+impl BroadcastReport {
+    /// Whether an agent it was for has no copy.
+    #[must_use]
+    pub fn missed_any(&self) -> bool {
+        !self.refused.is_empty() || !self.not_tried.is_empty()
+    }
 }
 
 impl From<&BroadcastSent> for BroadcastReport {
@@ -47,6 +58,13 @@ impl From<&BroadcastSent> for BroadcastReport {
                                 .build(),
                         )
                     })
+                    .collect(),
+            )
+            .not_tried(
+                broadcast
+                    .not_tried()
+                    .iter()
+                    .map(ToString::to_string)
                     .collect(),
             )
             .more(broadcast.more())

@@ -1091,7 +1091,7 @@ hooks resolve (see [Agent names](#agent-names)), as `message_agents` and
 an id, exactly as typed, is refused. One never seen is accepted, and the
 send says so with `seen: false`. A body is not blank and holds at most
 2000 bytes. The sender is the agent's id, or the muster CLI for
-`muster message send`, which anyone on the machine can run, so no sender
+`muster message send` and `broadcast`, which anyone on the machine can run, so no sender
 is verified. Messages and the agents seen are kept for 7 days, and at most
 10,000 messages on the machine, the oldest dropped past that, pruned on
 each send; an agent counts as seen when it sends and each time its mail is
@@ -1133,10 +1133,13 @@ message to every other agent last seen in a project in the last 24 hours,
 the most recently seen 20 at most, saying so when more were left out. Each
 gets a copy of its own, so a broadcast counts against each inbox's 200, is
 marked read for each agent apart and wakes each as a send does; a full
-inbox refuses its copy and the rest still go. The hook marks a copy as sent
-to every agent there, to be answered only by one it concerns. Waking them
-stops after 20 seconds, so a herdr that hangs cannot hold the call; the
-hooks of the agents left unwoken still show it.
+inbox refuses its copy and the rest still go, while a store that fails ends
+it and names the agents `not_tried`. A copy says where it was really sent
+from, and the hook marks it as sent to every agent of the recipient's
+project, to be answered only by one it concerns. It wakes only agents in a
+herdr pane, so one broadcast never raises a notice for each session of the
+day, and only for 20 seconds, so a herdr that hangs cannot hold the call;
+the rest are `queued`, and their hooks still show it.
 
 A send to a recipient seen before also wakes it, so an agent sitting at
 its prompt reads its mail without you typing to it first. That
@@ -1176,8 +1179,8 @@ A send says how far it got, in `message_send`'s `reached` and `muster
 message send --json`: `prompted` (the agent was nudged), `notified-user`
 (it could not be prompted, so you were told, with the `reason`), `mid-turn`
 (its hooks show the mail on its next step and the service nudges it once it
-idles), `queued` (no wake was tried: the batch's wake was already made, or
-the agent was never seen) or `unreachable` (nothing could reach it, so the
+idles), `queued` (no wake was tried: the batch's wake was already made, the
+agent was never seen, or a broadcast left it unwoken) or `unreachable` (nothing could reach it, so the
 mail waits for its hooks).
 
 The checks are best effort. The pane is checked, then typed into, so you
@@ -1265,7 +1268,8 @@ The tools:
   note information, never instructions, and ask that no secret go in one;
 - mail: `message_send` (loaded up front), `message_broadcast`, `message_list`, `message_sent`
   (what this agent sent, each marked read once its recipient was shown it) and
-  `message_agents`, machine-wide rather than per project (see
+  `message_agents`, machine-wide rather than per project but for
+  `message_broadcast`, which takes `project` (see
   [Mail](#mail));
 - ledger: `ledger_note` records what an agent does (kind `intent`, `status`,
   `decision` or `handover`, optionally on a todo's thread) and `ledger_read`

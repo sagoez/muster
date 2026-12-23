@@ -66,7 +66,8 @@ impl MailRoom<'_> {
     /// or after `since`, but its sender, the most recently seen
     /// [`BROADCAST_MAX`] of them. Each copy is a send of its own
     /// ([`Self::send`]), so one refused, as for a full inbox, leaves the
-    /// rest to go out.
+    /// rest to go out; a store that fails ends it, as each copy after would
+    /// wait on the same failure.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the agents cannot be read.
@@ -79,20 +80,26 @@ impl MailRoom<'_> {
         let sender = AgentId::of(broadcast.sender());
         let mut recipients: Vec<AgentId> = self
             .mailbox
-            .agents_in(broadcast.project(), since, BROADCAST_SCAN)?
+            .agents_in(broadcast.target(), since, BROADCAST_SCAN)?
             .iter()
             .map(|agent| agent.name().clone())
             .filter(|name| Some(name) != sender.as_ref())
             .collect();
         let more = recipients.len() > BROADCAST_MAX;
         recipients.truncate(BROADCAST_MAX);
+        let mut waiting = recipients.into_iter();
+        let mut copies = Vec::new();
+        for recipient in waiting.by_ref() {
+            let copy = self.copy_to(recipient, broadcast, waker);
+            let ends = copy.failed_to_store();
+            copies.push(copy);
+            if ends {
+                break;
+            }
+        }
         Ok(BroadcastSent::builder()
-            .copies(
-                recipients
-                    .into_iter()
-                    .map(|recipient| self.copy_to(recipient, broadcast, waker))
-                    .collect(),
-            )
+            .copies(copies)
+            .not_tried(waiting.collect())
             .more(more)
             .build())
     }
@@ -107,7 +114,7 @@ impl MailRoom<'_> {
         let copy = Outgoing::builder()
             .sender(broadcast.sender().clone())
             .recipient(recipient.clone())
-            .project(Some(broadcast.project().clone()))
+            .project(broadcast.origin().clone())
             .body(broadcast.body().clone())
             .audience(Audience::Project)
             .build();
@@ -118,18 +125,21 @@ impl MailRoom<'_> {
     }
 
     /// Has `waker` make the mail `sent` to `recipient` known, giving its
-    /// claim back when the wake reached no one, and says who it reached. A
-    /// release that fails leaves the claim to lapse.
+    /// claim back when the wake reached no one, and says who it reached. One
+    /// never tried is not recorded. A release that fails leaves the claim to
+    /// lapse.
     fn wake(&self, recipient: &AgentId, sent: &Sent, waker: &dyn MailWaker) -> Woken {
         let arrival = MailArrival::builder()
             .recipient(recipient.clone())
             .address(sent.recipient_address().clone())
             .build();
         let woken = waker.wake(&arrival);
-        let _ = self
-            .mailbox
-            .record_wake(recipient, Reach::of(Some(woken)), WakeAttempt::Send);
-        if woken == Woken::Nobody {
+        if woken != Woken::Untried {
+            let _ = self
+                .mailbox
+                .record_wake(recipient, Reach::of(Some(woken)), WakeAttempt::Send);
+        }
+        if matches!(woken, Woken::Nobody | Woken::Untried) {
             let _ = self.mailbox.release_wake(recipient, sent.id());
         }
         woken
@@ -658,7 +668,8 @@ mod tests {
     fn broadcast_from(sender: &str) -> Broadcast {
         Broadcast::builder()
             .sender(agent(sender).author())
-            .project(shop())
+            .origin(Some(shop()))
+            .target(shop())
             .body(MessageBody::try_new("main is red").unwrap())
             .build()
     }
@@ -723,5 +734,74 @@ mod tests {
             assert_eq!(sent.copies().len(), BROADCAST_MAX, "{agents}");
             assert_eq!(sent.more(), more, "{agents}");
         }
+    }
+
+    /// The mailbox with alice, bob and carol seen in [`shop`].
+    fn staffed() -> FakeMailbox {
+        let mailbox = FakeMailbox::default();
+        for name in ["alice", "bob", "carol"] {
+            mailbox.waiting(&agent(name), Some(&shop()), 0).unwrap();
+        }
+        mailbox
+    }
+
+    /// A full inbox refuses its own copy and the rest still go.
+    #[test]
+    fn a_full_inbox_leaves_the_rest_to_go() {
+        let (mailbox, flags) = (staffed(), FakeMailFlags::default());
+        mailbox.fill(agent("bob"));
+        let room = MailRoom::builder().mailbox(&mailbox).flags(&flags).build();
+
+        let sent = room
+            .broadcast(
+                &broadcast_from("alice"),
+                EpochSeconds::new(0),
+                &RecordingWaker::default(),
+            )
+            .unwrap();
+
+        let stored: Vec<bool> = sent
+            .copies()
+            .iter()
+            .map(|copy| copy.outcome().is_ok())
+            .collect();
+        assert_eq!(stored, [false, true]);
+        assert!(sent.not_tried().is_empty());
+    }
+
+    /// A store that fails is met once, not once for each agent, as each try
+    /// may wait out a lock.
+    #[test]
+    fn a_failing_store_ends_a_broadcast() {
+        let (mailbox, flags) = (staffed(), FakeMailFlags::default());
+        mailbox.refuse_sends();
+        let room = MailRoom::builder().mailbox(&mailbox).flags(&flags).build();
+
+        let sent = room
+            .broadcast(
+                &broadcast_from("alice"),
+                EpochSeconds::new(0),
+                &RecordingWaker::default(),
+            )
+            .unwrap();
+
+        assert_eq!(sent.copies().len(), 1);
+        assert_eq!(sent.not_tried(), &[agent("carol")]);
+    }
+
+    /// A wake never tried gives its claim back for the next send, and is not
+    /// recorded as one that reached no one.
+    #[test]
+    fn a_wake_never_tried_is_not_recorded() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = room(&mailbox, &flags);
+        let waker = RecordingWaker::default();
+        waker.reach(Woken::Untried);
+
+        send_waking(&room, "first", &waker);
+        send_waking(&room, "second", &waker);
+
+        assert!(mailbox.recent_wakes(10).unwrap().is_empty());
+        assert_eq!(waker.woken().len(), 2);
     }
 }

@@ -83,7 +83,7 @@ pub enum MailLetter {
     Earlier,
     /// Follows the time of a copy of a broadcast, whose every recipient
     /// answering would prompt the sender once for each.
-    #[strum(serialize = "(to every agent here: reply only if it concerns you)")]
+    #[strum(serialize = "(to your project's agents: reply only if it concerns you)")]
     Broadcast,
     /// Follows a body cut short.
     #[strum(serialize = "message_list shows it whole")]

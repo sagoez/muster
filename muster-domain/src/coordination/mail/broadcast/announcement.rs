@@ -16,8 +16,11 @@ pub const BROADCAST_MAX: usize = 20;
 pub struct Broadcast {
     /// Who sends it: an agent, or the human through the CLI.
     sender: Author,
+    /// The registered project it is sent from, if any, which need not be
+    /// the one it is for.
+    origin: Option<ProjectRoot>,
     /// The project whose agents it is for.
-    project: ProjectRoot,
+    target: ProjectRoot,
     /// What it says.
     body: MessageBody,
 }

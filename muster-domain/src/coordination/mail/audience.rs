@@ -7,7 +7,7 @@ use strum::{Display, EnumIter, EnumString};
 pub enum Audience {
     /// The recipient alone.
     One,
-    /// Every agent seen lately in the project it was sent from.
+    /// Every agent seen lately in one project, the recipient's.
     Project,
 }
 

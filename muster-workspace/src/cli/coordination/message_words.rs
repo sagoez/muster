@@ -48,9 +48,6 @@ pub(crate) enum MessageWords {
     /// before that most.
     #[strum(serialize = "more agents were seen here; a broadcast reaches the newest")]
     LeftOut,
-    /// Refuses a broadcast outside every project.
-    #[strum(serialize = "a broadcast is for one project's agents; name it with --project")]
-    NeedsProject,
     /// Warns that a recipient was never seen.
     #[strum(serialize = "no agent by that name was ever seen; check `muster message agents`")]
     NeverSeen,

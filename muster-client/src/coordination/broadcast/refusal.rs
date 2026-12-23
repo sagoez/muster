@@ -8,6 +8,6 @@ use typed_builder::TypedBuilder;
 pub struct BroadcastRefusal {
     /// The agent it was for.
     to: String,
-    /// Why, as for a full inbox.
+    /// Why: its inbox is full, or the store failed.
     error: String,
 }

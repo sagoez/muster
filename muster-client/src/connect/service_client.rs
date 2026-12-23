@@ -97,7 +97,7 @@ impl ServiceClient {
         let running = client.reach()?;
         match running.compared_with(&ours) {
             Ordering::Equal => return Ok(client),
-            Ordering::Less => return Err(newer(running)),
+            Ordering::Less => return Err(running.refused_as_newer()),
             Ordering::Greater => client.replace(&running)?,
         }
         let replacement = client.reach()?;
@@ -319,18 +319,18 @@ impl ServiceClient {
             },
             Ok(ServiceResponse::Error(_)) => return Ok(Asked::Absent),
             Ok(other) => return Err(ClientError::UnexpectedAnswer((&other).into())),
-            Err(error) if not_listening(&error) || gone(&error) => {
+            Err(error) if error.is_not_listening() || error.is_gone() => {
                 return Ok(if self.is_starting() {
                     Asked::Starting
                 } else {
                     Asked::Absent
                 });
             },
-            Err(failure) => return Err(io_error(failure)),
+            Err(failure) => return Err(failure.into()),
         }
         self.send_once(request, timeout)
             .map(Asked::Answered)
-            .map_err(io_error)
+            .map_err(ClientError::from)
     }
 
     /// Whether another client holds the start lock, so a service is being
@@ -561,12 +561,12 @@ impl ServiceClient {
                 self.reach()?;
                 self.try_send(request, timeout)
             },
-            Err(error) if not_listening(&error) => {
+            Err(error) if error.is_not_listening() => {
                 self.reach()?;
                 self.try_send(request, timeout)
             },
             Ok(response) => Ok(response),
-            Err(failure) => Err(io_error(failure)),
+            Err(failure) => Err(failure.into()),
         }
     }
 
@@ -582,9 +582,9 @@ impl ServiceClient {
             Ok(ServiceResponse::Ok) => Ok(true),
             Ok(ServiceResponse::Error(body)) if *body.kind() == ServiceErrorKind::Busy => Ok(true),
             Ok(other) => Err(ClientError::UnexpectedAnswer((&other).into())),
-            Err(error) if not_listening(&error) => Ok(false),
-            Err(error) if gone(&error) => Ok(true),
-            Err(failure) => Err(io_error(failure)),
+            Err(error) if error.is_not_listening() => Ok(false),
+            Err(error) if error.is_gone() => Ok(true),
+            Err(failure) => Err(failure.into()),
         }
     }
 
@@ -598,7 +598,7 @@ impl ServiceClient {
         request: &ServiceRequest,
         timeout: Duration,
     ) -> Result<ServiceResponse, ClientError> {
-        self.send_once(request, timeout).map_err(io_error)
+        self.send_once(request, timeout).map_err(ClientError::from)
     }
 
     /// Sends `request` once.
@@ -655,9 +655,9 @@ impl ServiceClient {
                 ))
             },
             Ok(other) => Err(ClientError::UnexpectedAnswer((&other).into())),
-            Err(error) if not_listening(&error) => Ok(Probe::Absent),
-            Err(error) if gone(&error) => Ok(Probe::Exiting),
-            Err(failure) => Err(io_error(failure)),
+            Err(error) if error.is_not_listening() => Ok(Probe::Absent),
+            Err(error) if error.is_gone() => Ok(Probe::Exiting),
+            Err(failure) => Err(failure.into()),
         }
     }
 
@@ -818,7 +818,7 @@ impl ServiceClient {
             Ok(ServiceResponse::Ok) => Ok(()),
             Ok(ServiceResponse::Error(body)) if *body.kind() == ServiceErrorKind::Busy => Ok(()),
             Ok(other) => Err(ClientError::UnexpectedAnswer((&other).into())),
-            Err(error) if not_listening(&error) || gone(&error) => Ok(()),
+            Err(error) if error.is_not_listening() || error.is_gone() => Ok(()),
             Err(failure) => Err(self.unavailable(
                 UnavailableReason::DidNotMakeWay {
                     theirs: running
@@ -846,55 +846,6 @@ impl ServiceClient {
             tail,
         }
     }
-}
-
-/// The client failure of an exchange that failed as `failure` says, naming
-/// the socket it went to.
-fn io_error(failure: ExchangeFailure) -> ClientError {
-    let (socket, source) = failure.into_parts();
-    ClientError::ServiceIo { socket, source }
-}
-
-/// The refusal to use `running`, a service of another version that a call
-/// which never replaces one found: newer as `connect` names it, or older.
-pub(crate) fn other_version(running: RunningService) -> ClientError {
-    if running.compared_with(&ServiceVersion::current()) == Ordering::Less {
-        return newer(running);
-    }
-    ClientError::ServiceOlder {
-        ours: APP_VERSION.to_string(),
-        theirs: running.version().as_ref().map(ToString::to_string),
-    }
-}
-
-/// The refusal to use the newer service `running`.
-fn newer(running: RunningService) -> ClientError {
-    ClientError::ServiceNewer {
-        ours: APP_VERSION.to_string(),
-        theirs: running
-            .version()
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        binary: running.binary().clone(),
-    }
-}
-
-/// Whether `failure` means nothing listens at the socket.
-fn not_listening(failure: &ExchangeFailure) -> bool {
-    matches!(
-        failure.source().kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
-}
-
-/// Whether `failure` means the service closed the connection without
-/// answering, as one exiting does.
-fn gone(failure: &ExchangeFailure) -> bool {
-    matches!(
-        failure.source().kind(),
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
-    )
 }
 
 /// The directory holding `socket`.

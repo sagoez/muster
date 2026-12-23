@@ -20,14 +20,7 @@ use crate::{
             config_command::{set_rows as setting_rows, set_setting, settings, settings_table},
             config_subcommand::ConfigCommand,
         },
-        diagnose::{
-            doctor::{
-                any_failed, completions_probe, database_probe, doctor_report, legacy_probe,
-                processes_probe, project_probe, projects_probe, shell_hook_probe, socket_probe,
-                workspace_probe,
-            },
-            doctor_view::DoctorView,
-        },
+        diagnose::{doctor_view::DoctorView, probe::Probe, probes::LegacyFiles},
         hook::{
             hooked_shell::{HOOK_SEARCH_DEPTH, ancestors_up_to},
             shell_init::shell_init,
@@ -120,20 +113,18 @@ impl Dispatcher<'_> {
     /// JSON, and exits non-zero if any failed.
     pub(super) fn doctor(&self, json: bool) {
         let opened = self.invocation.ports().open_state();
-        let mut probes = vec![database_probe(&opened)];
+        let mut probes = vec![Probe::of_database(&opened)];
         if let Ok(store) = &opened {
             let store = store.as_ref();
-            probes.push(projects_probe(store));
-            probes.push(processes_probe(store, store));
-            probes.push(project_probe(&self.invocation.target(store)));
+            probes.push(Probe::of_projects(store));
+            probes.push(Probe::of_processes(store, store));
+            probes.push(Probe::of_this_folder(&self.invocation.target(store)));
         }
         let config_dir =
             ProjectDirs::from("", "", APP_NAME).map(|dirs| dirs.config_dir().to_path_buf());
-        probes.push(legacy_probe(
-            state_dir().ok().as_deref(),
-            config_dir.as_deref(),
-        ));
-        probes.push(socket_probe(&ServiceClient::socket_dirs()));
+        probes
+            .push(LegacyFiles::within(state_dir().ok().as_deref(), config_dir.as_deref()).probe());
+        probes.push(Probe::of_socket(&ServiceClient::socket_dirs()));
         let shell = env::var(SHELL_ENV).ok();
         let home = BaseDirs::new()
             .map(|dirs| dirs.home_dir().to_path_buf())
@@ -144,8 +135,8 @@ impl Dispatcher<'_> {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| home.join(XDG_CONFIG_HOME_DEFAULT));
-        probes.push(completions_probe(shell.as_deref(), &home, &xdg_config));
-        probes.push(shell_hook_probe(
+        probes.push(Probe::of_completions(shell.as_deref(), &home, &xdg_config));
+        probes.push(Probe::of_shell_hook(
             env::var(MUSTER_SHELL_ENV).ok().as_deref(),
             &ancestors_up_to(HOOK_SEARCH_DEPTH),
             shell.as_deref(),
@@ -155,16 +146,13 @@ impl Dispatcher<'_> {
             .ok()
             .and_then(|store| store.load().ok())
             .map(|settings| settings.detach_key().clone());
-        probes.push(workspace_probe(
+        probes.push(Probe::of_workspace(
             self.invocation.ports().terminal_workspace().as_deref(),
             detach.as_ref(),
         ));
-        let view = DoctorView::builder()
-            .checks(&probes)
-            .failed(any_failed(&probes))
-            .build();
+        let view = DoctorView::of(&probes);
         finish_result(json, view.failed(), &view, |view| {
-            written(Presenter::detect(false).show(&doctor_report(view.checks())));
+            written(Presenter::detect(false).show(&Report::from(view)));
         });
     }
 

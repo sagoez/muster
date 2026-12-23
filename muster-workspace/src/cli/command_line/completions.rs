@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 use strum::{Display, EnumIter, EnumMessage, EnumProperty};
 
+/// Prefix of a commented-out rc line, ignored by every probed shell.
+const COMMENT_PREFIX: &str = "#";
+
 /// The property naming the file a shell's hook line belongs in.
 const DESTINATION: &str = "destination";
 /// The property naming a shell's rc file under the home folder.
@@ -71,6 +74,27 @@ impl CompletionShell {
     /// takes one.
     pub fn xdg_drop_in(self) -> Option<&'static str> {
         self.get_str(XDG_DROP_IN)
+    }
+
+    /// The completion shell a `$SHELL` path names, if muster knows it.
+    pub fn of_shell_path(shell_path: &str) -> Option<Self> {
+        let name = Path::new(shell_path).file_name()?.to_str()?;
+        Self::from_str(name, false).ok()
+    }
+
+    /// Whether any active (non-comment) line of `content` contains its
+    /// registration hook; a commented-out line is never evaluated by the
+    /// shell.
+    pub fn is_registered_in(self, content: &str) -> bool {
+        // A shell with no hook line is never registered, rather than matching
+        // every line on an empty pattern.
+        let Some(hook) = self.get_message().filter(|hook| !hook.is_empty()) else {
+            return false;
+        };
+        content.lines().any(|line| {
+            let active = line.trim_start();
+            !active.starts_with(COMMENT_PREFIX) && active.contains(hook)
+        })
     }
 
     /// The files that may hold this shell's hook line: its rc file under
@@ -174,5 +198,19 @@ mod tests {
         let [hint, line] = registration(CompletionShell::Zsh);
         assert!(hint.contains(".zshrc"));
         assert_eq!(Some(line.as_str()), CompletionShell::Zsh.get_message());
+    }
+
+    /// A `$SHELL` path maps to a completion shell only when muster knows it.
+    #[test]
+    fn shell_from_path_names_known_shells_only() {
+        assert_eq!(
+            CompletionShell::of_shell_path("/bin/zsh"),
+            Some(CompletionShell::Zsh)
+        );
+        assert_eq!(
+            CompletionShell::of_shell_path("/usr/bin/pwsh"),
+            Some(CompletionShell::Powershell)
+        );
+        assert_eq!(CompletionShell::of_shell_path("/bin/tcsh"), None);
     }
 }

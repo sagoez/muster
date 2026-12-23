@@ -18,12 +18,7 @@ use muster_domain::{
 };
 
 use crate::cli::mcp::{
-    context::{
-        bounds::{CONTEXT_MAX_BYTES, MIN_ENTRY_BYTES},
-        fence::Fence,
-        listing::Listing,
-        rendering::Rendering,
-    },
+    context::{bounds::CONTEXT_MAX_BYTES, fence::Fence, listing::Listing, rendering::Rendering},
     quoted::{PROJECT_NAME_MAX_BYTES, ROOT_MAX_BYTES, bounded, credit},
 };
 
@@ -356,7 +351,7 @@ fn listed<T>(
     let (mut index, mut left_out, mut unreadable) = (0, 0, 0);
     for row in rows {
         let left = budget.saturating_sub(used);
-        if !fits_heading || index == limit || left < MIN_ENTRY_BYTES {
+        if !fits_heading || index == limit || left < listing.min_entry_bytes() {
             break;
         }
         index += 1;
@@ -546,7 +541,7 @@ mod tests {
             TodoChange, TodoDeps, TodoLease, TodoStatus,
         },
         port::{CoordinationStore, Ledger, Mailbox, ProjectStore, StackStore},
-        value::ProjectRoot,
+        value::{ProjectName, ProjectRoot},
     };
     use muster_mcp::ToolName;
     use muster_os::clock::epoch_now;
@@ -559,7 +554,10 @@ mod tests {
 
     use super::*;
     use crate::cli::mcp::{
-        context::{bounds::MIN_NOTE_BYTES, rendering::BODY_QUOTE},
+        context::{
+            bounds::{MIN_AGENT_BYTES, MIN_NOTE_BYTES, MIN_PROJECT_BYTES},
+            rendering::BODY_QUOTE,
+        },
         quoted::SHORTENED,
     };
 
@@ -1214,6 +1212,46 @@ mod tests {
             line.ends_with("left] \"fix it\""),
             "the claim comes before the title, which ends the line, so no title can forge one: {line}"
         );
+    }
+
+    /// The shortest agent and project lines take exactly the bytes their
+    /// listings give up at.
+    #[test]
+    fn the_smallest_agent_and_project_take_their_least_bytes() {
+        let (store, project, _scratch) = shop();
+        store
+            .waiting(&AgentId::exactly("a").unwrap(), Some(project.root()), 0)
+            .unwrap();
+        let agents = project_agents(&store, &project, epoch_now()).unwrap();
+        let smallest = Project::builder()
+            .root(ProjectRoot::try_new("/".into()).unwrap())
+            .name(ProjectName::try_new("a").unwrap())
+            .build();
+
+        let agent = agent_line(agents[0].as_ref().unwrap(), CONTEXT_MAX_BYTES).unwrap();
+        let listed = project_line(&smallest, &project, CONTEXT_MAX_BYTES).unwrap();
+
+        assert_eq!(agent.len(), MIN_AGENT_BYTES, "{agent}");
+        assert_eq!(listed.len(), MIN_PROJECT_BYTES, "{listed}");
+    }
+
+    /// An agent with a short name still shows in the little room left once
+    /// others took theirs.
+    #[test]
+    fn a_short_name_shows_in_the_last_of_the_room() {
+        let line = "- \"bob\"";
+        let mut lines = Vec::new();
+        let budget = Listing::Agents.heading().len() + line.len() + 2 * LINE_BREAK.len();
+
+        listed(
+            &mut lines,
+            Listing::Agents,
+            budget,
+            &[Ok(line)],
+            |line, room| (line.len() <= room).then(|| (*line).to_owned()),
+        );
+
+        assert_eq!(lines, [Listing::Agents.heading(), line]);
     }
 
     /// The smallest note there can be, a one-letter label and key and an

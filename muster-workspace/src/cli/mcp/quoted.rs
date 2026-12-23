@@ -2,6 +2,8 @@
 //! in the guard's refusals: quoted and escaped within a bound, and credited
 //! to its writer.
 
+use std::fmt::{self, Display, Formatter};
+
 use muster_domain::coordination::Author;
 
 use crate::cli::mcp::context::rendering::Rendering;
@@ -19,23 +21,34 @@ const BY: &str = "by";
 /// Credits a write made through the CLI, which names no one.
 const VIA_CLI: &str = "via muster CLI";
 
-/// `raw` quoted within `max` bytes, or as much of it as fits with
-/// [`SHORTENED`] after it, rendered in one pass.
-pub fn bounded(raw: &str, max: usize) -> String {
-    let (start, cut) = Rendering::Quoted.fitted(raw, max, SHORTENED.len());
-    if cut == 0 {
-        start
-    } else {
-        format!("{start}{SHORTENED}")
+/// A piece of shared text, to show quoted.
+#[derive(Clone, Copy, Debug)]
+pub struct Quoted<'a>(pub &'a str);
+
+impl Quoted<'_> {
+    /// It quoted within `max` bytes, or as much of it as fits with
+    /// [`SHORTENED`] after it, rendered in one pass.
+    pub fn within(self, max: usize) -> String {
+        let (start, cut) = Rendering::Quoted.fitted(self.0, max, SHORTENED.len());
+        if cut == 0 {
+            start
+        } else {
+            format!("{start}{SHORTENED}")
+        }
     }
 }
 
 /// How a writer is credited: a write through the CLI, which names no one,
 /// as made via muster's CLI, and an agent by its own label, quoted.
-pub fn credit(author: &Author) -> String {
-    if author.is_human() {
-        VIA_CLI.to_owned()
-    } else {
-        format!("{BY} {}", bounded(author.label(), LABEL_MAX_BYTES))
+#[derive(Clone, Copy, Debug)]
+pub struct Credit<'a>(pub &'a Author);
+
+impl Display for Credit<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if self.0.is_human() {
+            f.write_str(VIA_CLI)
+        } else {
+            write!(f, "{BY} {}", Quoted(self.0.label()).within(LABEL_MAX_BYTES))
+        }
     }
 }

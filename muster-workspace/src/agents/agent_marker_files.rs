@@ -25,7 +25,7 @@ use tempfile::Builder;
 
 use crate::{
     agents::{marker_record::MarkerRecord, marker_state::MarkerState, marker_text::MarkerText},
-    process_tree::agent_above,
+    process_tree::ProcessTable,
 };
 
 /// The folder under the runtime folder that holds every agent's marker.
@@ -69,7 +69,7 @@ impl AgentMarkerFiles {
     /// The process running as `pid` now, with its start token; none once it
     /// has gone or exited.
     pub fn identify(&self, pid: Pid) -> Option<AgentProcess> {
-        if !is_running(pid) {
+        if !Self::is_running(pid) {
             return None;
         }
         let start = LocalProcessIdentity::portable_start_token(pid)?;
@@ -115,7 +115,7 @@ impl AgentMarkerFiles {
     /// Returns [`AgentMarkerError::Write`] naming the agent when it fails.
     fn write(&self, agent: &AgentProcess, text: &str) -> Result<(), AgentMarkerError> {
         self.write_file(agent, text)
-            .map_err(|error| failed(agent, &error))
+            .map_err(|error| Self::failed(agent, &error))
     }
 
     /// The I/O of [`Self::write`]: a temporary file renamed into place with
@@ -171,7 +171,7 @@ impl AgentMarkerFiles {
             .into_iter()
             .filter(|agent| {
                 let pid = agent.pid();
-                !is_running(pid)
+                !Self::is_running(pid)
                     || !LocalProcessIdentity::same_start(
                         Some(agent.start()),
                         LocalProcessIdentity::portable_start_token(pid),
@@ -205,18 +205,31 @@ impl AgentMarkerFiles {
             let _ = fs::remove_file(self.path(agent));
         }
     }
+
+    /// Whether `pid` runs now: alive and not exited waiting to be reaped.
+    fn is_running(pid: Pid) -> bool {
+        SignalTarget::Process(pid).is_alive() && !LocalProcessIdentity::has_exited(pid)
+    }
+
+    /// The write failure of `agent`'s marker for `error`.
+    fn failed(agent: &AgentProcess, error: &dyn ToString) -> AgentMarkerError {
+        AgentMarkerError::Write {
+            pid: agent.pid(),
+            reason: error.to_string(),
+        }
+    }
 }
 
 impl AgentMarkers for AgentMarkerFiles {
-    /// Found as [`agent_above`] finds it.
+    /// Found as [`ProcessTable::agent_above`] finds it.
     fn agent_of(&self, pid: Pid) -> Option<AgentProcess> {
-        self.identify(agent_above(pid)?)
+        self.identify(ProcessTable::agent_above(pid)?)
     }
 
     /// The ended agents are found before the lock and removed under it.
     fn serve(&self, agent: &AgentProcess, name: Option<&AgentId>) -> Result<(), AgentMarkerError> {
         let ended = self.ended();
-        let _lock = self.lock().map_err(|error| failed(agent, &error))?;
+        let _lock = self.lock().map_err(|error| Self::failed(agent, &error))?;
         self.prune(&ended);
         if !self.read(agent).may_be_served() {
             return Ok(());
@@ -238,7 +251,7 @@ impl AgentMarkers for AgentMarkerFiles {
         if self.read(agent) != MarkerState::Unnamed {
             return Ok(false);
         }
-        let _lock = self.lock().map_err(|error| failed(agent, &error))?;
+        let _lock = self.lock().map_err(|error| Self::failed(agent, &error))?;
         if self.read(agent) != MarkerState::Unnamed {
             return Ok(false);
         }
@@ -266,7 +279,7 @@ impl AgentMarkers for AgentMarkerFiles {
             return Ok(false);
         }
         let ended = self.ended();
-        let _lock = self.lock().map_err(|error| failed(agent, &error))?;
+        let _lock = self.lock().map_err(|error| Self::failed(agent, &error))?;
         if self.read(agent) != MarkerState::Unnamed {
             return Ok(false);
         }
@@ -290,7 +303,7 @@ impl AgentMarkers for AgentMarkerFiles {
         if self.read(agent).session() == Some(session) {
             return Ok(false);
         }
-        let _lock = self.lock().map_err(|error| failed(agent, &error))?;
+        let _lock = self.lock().map_err(|error| Self::failed(agent, &error))?;
         match self.read(agent) {
             MarkerState::Named(record) if record.session().as_ref() != Some(session) => {
                 self.write(agent, &record.with_session(session.clone()).to_text())?;
@@ -305,19 +318,6 @@ impl AgentMarkers for AgentMarkerFiles {
         self.others(agent, &ended)
             .iter()
             .any(|other| other.session() == Some(session))
-    }
-}
-
-/// Whether `pid` runs now: alive and not exited waiting to be reaped.
-fn is_running(pid: Pid) -> bool {
-    SignalTarget::Process(pid).is_alive() && !LocalProcessIdentity::has_exited(pid)
-}
-
-/// The write failure of `agent`'s marker for `error`.
-fn failed(agent: &AgentProcess, error: &dyn ToString) -> AgentMarkerError {
-    AgentMarkerError::Write {
-        pid: agent.pid(),
-        reason: error.to_string(),
     }
 }
 

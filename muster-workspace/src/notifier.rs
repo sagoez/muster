@@ -33,10 +33,53 @@ impl DesktopNotifier {
         thread::spawn(move || {
             // Ends when the sender (and so this notifier) is dropped on shutdown.
             for notification in receiver {
-                let _ = os_notification(&notification).show();
+                let _ = Self::raised_for(&notification).show();
             }
         });
         Self { sender }
+    }
+
+    /// Builds one OS notification from the domain value: its title, or the
+    /// process's name when it has none, over its plain-text body.
+    fn raised_for(notification: &Notification) -> OsNotification {
+        let summary = notification
+            .title()
+            .clone()
+            .unwrap_or_else(|| notification.source().as_ref().to_string());
+        Self::notification(&summary, notification.body().as_deref().unwrap_or_default())
+    }
+
+    /// One OS notification from muster: `summary` over the plain-text `body`.
+    pub(crate) fn notification(summary: &str, body: &str) -> OsNotification {
+        let mut output = OsNotification::new();
+        output
+            .appname(APP_NAME)
+            .summary(summary)
+            .body(&Self::body(body));
+        output
+    }
+
+    /// Converts a plain-text body into safe XDG notification markup so servers
+    /// display markup characters literally.
+    #[cfg(not(target_os = "macos"))]
+    fn body(body: &str) -> String {
+        let mut escaped = String::with_capacity(body.len());
+        for character in body.chars() {
+            match character {
+                '&' => escaped.push_str(XDG_AMPERSAND),
+                '<' => escaped.push_str(XDG_LESS_THAN),
+                '>' => escaped.push_str(XDG_GREATER_THAN),
+                _ => escaped.push(character),
+            }
+        }
+        escaped
+    }
+
+    /// Keeps plain text unchanged on backends whose body is not interpreted as XDG
+    /// markup.
+    #[cfg(target_os = "macos")]
+    fn body(body: &str) -> String {
+        body.to_string()
     }
 }
 
@@ -53,49 +96,6 @@ impl Notifier for DesktopNotifier {
     }
 }
 
-/// Builds one OS notification from the domain value: its title, or the
-/// process's name when it has none, over its plain-text body.
-fn os_notification(notification: &Notification) -> OsNotification {
-    let summary = notification
-        .title()
-        .clone()
-        .unwrap_or_else(|| notification.source().as_ref().to_string());
-    desktop_notification(&summary, notification.body().as_deref().unwrap_or_default())
-}
-
-/// One OS notification from muster: `summary` over the plain-text `body`.
-pub(crate) fn desktop_notification(summary: &str, body: &str) -> OsNotification {
-    let mut output = OsNotification::new();
-    output
-        .appname(APP_NAME)
-        .summary(summary)
-        .body(&notification_body(body));
-    output
-}
-
-/// Converts a plain-text body into safe XDG notification markup so servers
-/// display markup characters literally.
-#[cfg(not(target_os = "macos"))]
-fn notification_body(body: &str) -> String {
-    let mut escaped = String::with_capacity(body.len());
-    for character in body.chars() {
-        match character {
-            '&' => escaped.push_str(XDG_AMPERSAND),
-            '<' => escaped.push_str(XDG_LESS_THAN),
-            '>' => escaped.push_str(XDG_GREATER_THAN),
-            _ => escaped.push(character),
-        }
-    }
-    escaped
-}
-
-/// Keeps plain text unchanged on backends whose body is not interpreted as XDG
-/// markup.
-#[cfg(target_os = "macos")]
-fn notification_body(body: &str) -> String {
-    body.to_string()
-}
-
 #[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::*;
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn xdg_delivery_escapes_plain_text_markup_characters() {
         assert_eq!(
-            notification_body("<b>two & three</b>"),
+            DesktopNotifier::body("<b>two & three</b>"),
             "&lt;b&gt;two &amp; three&lt;/b&gt;"
         );
     }

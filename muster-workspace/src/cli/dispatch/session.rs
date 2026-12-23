@@ -14,7 +14,7 @@ use crate::cli::{
     command_line::{CommandName, cli_exit::CliExit},
     control::process_choice::ProcessChoice,
     failure::error::CliError,
-    pane::{open::open_here, open_args::OpenArgs, opened_line::OpenedLine},
+    pane::{open::PaneOpening, open_args::OpenArgs, opened_line::OpenedLine},
     present::{answer_form::AnswerForm, or_end::OrEnd, presenter::Presenter},
     session::{
         attachment::Attachment,
@@ -145,14 +145,13 @@ impl Dispatcher<'_> {
             .open(Title::of_command(CommandName::Open, project.name()))
             .or_end();
         let result = self.invocation.connect().and_then(|client| {
-            open_here(
-                &client,
-                &project,
-                args,
-                workspace.as_ref(),
-                &this_binary(),
-                presenter,
-            )
+            PaneOpening::builder()
+                .project(&project)
+                .args(args)
+                .binary(&this_binary())
+                .presenter(presenter)
+                .build()
+                .beside(&client, workspace.as_ref())
         });
         match result {
             Ok(view) => AnswerForm::of(json).print(&view, |view| {

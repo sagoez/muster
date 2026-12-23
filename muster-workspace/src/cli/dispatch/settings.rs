@@ -11,17 +11,10 @@ use muster_os::private_dir::state_dir;
 use super::{dispatcher::Dispatcher, machine_wide::MachineWide};
 use crate::{
     cli::{
-        command_line::{
-            CommandName,
-            cli_ports::CliPorts,
-            completions::{CompletionShell, registration},
-        },
+        command_line::{CommandName, cli_ports::CliPorts, completions::CompletionShell},
         config::{config_command::SettingsTable, config_subcommand::ConfigCommand},
         diagnose::{doctor_view::DoctorView, probe::Probe, probes::LegacyFiles},
-        hook::{
-            hooked_shell::{HOOK_SEARCH_DEPTH, ancestors_up_to},
-            shell_init::shell_init,
-        },
+        hook::hooked_shell::{ExportedShell, HOOK_SEARCH_DEPTH},
         present::{answer_form::AnswerForm, or_end::OrEnd, output::Output, presenter::Presenter},
         rows::{report::Report, row::Row, row_kind::RowKind},
         service::{service_command::ServiceCommand, service_stopped::ServiceStopped},
@@ -131,7 +124,7 @@ impl Dispatcher<'_> {
         probes.push(Probe::of_completions(shell.as_deref(), &home, &xdg_config));
         probes.push(Probe::of_shell_hook(
             env::var(MUSTER_SHELL_ENV).ok().as_deref(),
-            &ancestors_up_to(HOOK_SEARCH_DEPTH),
+            &ExportedShell::ancestors(HOOK_SEARCH_DEPTH),
             shell.as_deref(),
         ));
         let detach = opened
@@ -151,7 +144,7 @@ impl Dispatcher<'_> {
 
     /// Prints the prompt hook for `shell`, running this binary.
     pub(super) fn print_hook(ports: &dyn CliPorts, shell: HookShell) {
-        match shell_init(ports, shell, &this_binary()) {
+        match shell.init_script(ports, &this_binary()) {
             Ok(script) => Output::Raw(script.as_bytes()).emit(),
             Err(error) => AnswerForm::Lines.fail(&error),
         }
@@ -159,7 +152,7 @@ impl Dispatcher<'_> {
 
     /// Prints the shell-specific registration hook lines for completions.
     pub(super) fn completions(shell: CompletionShell) {
-        let [hint, line] = registration(shell);
+        let [hint, line] = shell.registration();
         Self::show(&Report::new(CommandName::Completions.invocation(), vec![
             Row::unlabeled(RowKind::Dim, hint),
             Row::unlabeled(RowKind::Plain, line),

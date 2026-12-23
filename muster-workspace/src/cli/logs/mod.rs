@@ -12,6 +12,7 @@ pub(crate) mod log_follower;
 pub(crate) mod omitted_lines;
 pub(crate) mod project_log_slice;
 pub(crate) mod rendered_log;
+pub(crate) mod rotated_away;
 pub(crate) mod terminal_safe;
 pub(crate) mod unrendered_lines;
 

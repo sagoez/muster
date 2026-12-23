@@ -41,89 +41,87 @@ const ZSH_TEMPLATE: &str = include_str!("scripts/muster.zsh");
 /// The fish hook, before its placeholders are filled.
 const FISH_TEMPLATE: &str = include_str!("scripts/muster.fish");
 
-/// The hook for `shell`, running `binary` and reading notes from `notes_dir`.
-///
-/// # Errors
-/// Returns [`HookScriptError`] when either path is not UTF-8 or holds a nul
-/// byte.
-pub fn hook_script(
-    shell: HookShell,
-    binary: &Path,
-    notes_dir: &Path,
-) -> Result<String, HookScriptError> {
-    let template = match shell {
-        HookShell::Bash => BASH_TEMPLATE,
-        HookShell::Zsh => ZSH_TEMPLATE,
-        HookShell::Fish => FISH_TEMPLATE,
-    };
-    Ok(template
-        .replace(MUSTER_BIN_PLACEHOLDER, &quoted(shell, binary)?)
-        .replace(NOTES_DIR_PLACEHOLDER, &quoted(shell, notes_dir)?)
-        .replace(SHELL_ENV_PLACEHOLDER, MUSTER_SHELL_ENV)
-        .replace(REPORT_PLACEHOLDER, SHELL_REPORT_SUBCOMMAND)
-        .replace(OPEN_ENV_PLACEHOLDER, MUSTER_OPEN_PROGRAM_ENV))
-}
+impl HookShell {
+    /// The hook for this shell, running `binary` and reading notes from `notes_dir`.
+    ///
+    /// # Errors
+    /// Returns [`HookScriptError`] when either path is not UTF-8 or holds a nul
+    /// byte.
+    pub fn script(self, binary: &Path, notes_dir: &Path) -> Result<String, HookScriptError> {
+        let template = match self {
+            HookShell::Bash => BASH_TEMPLATE,
+            HookShell::Zsh => ZSH_TEMPLATE,
+            HookShell::Fish => FISH_TEMPLATE,
+        };
+        Ok(template
+            .replace(MUSTER_BIN_PLACEHOLDER, &self.quoted(binary)?)
+            .replace(NOTES_DIR_PLACEHOLDER, &self.quoted(notes_dir)?)
+            .replace(SHELL_ENV_PLACEHOLDER, MUSTER_SHELL_ENV)
+            .replace(REPORT_PLACEHOLDER, SHELL_REPORT_SUBCOMMAND)
+            .replace(OPEN_ENV_PLACEHOLDER, MUSTER_OPEN_PROGRAM_ENV))
+    }
 
-/// `path` as one word of `shell`, as it is when every character is safe
-/// bare.
-///
-/// # Errors
-/// Returns [`HookScriptError`] when `path` is not UTF-8 or holds a nul byte.
-fn quoted(shell: HookShell, path: &Path) -> Result<String, HookScriptError> {
-    let text = path.to_str().ok_or_else(|| HookScriptError::NotUtf8 {
-        path: path.to_path_buf(),
-    })?;
-    if text.contains(NUL) {
-        return Err(HookScriptError::Unquotable {
+    /// `path` as one word of this shell, as it is when every character is safe
+    /// bare.
+    ///
+    /// # Errors
+    /// Returns [`HookScriptError`] when `path` is not UTF-8 or holds a nul byte.
+    fn quoted(self, path: &Path) -> Result<String, HookScriptError> {
+        let text = path.to_str().ok_or_else(|| HookScriptError::NotUtf8 {
             path: path.to_path_buf(),
-        });
-    }
-    if text
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || BARE_SAFE.contains(c))
-    {
-        return Ok(text.to_string());
-    }
-    Ok(match shell {
-        HookShell::Bash | HookShell::Zsh => posix_quoted(text),
-        HookShell::Fish => fish_quoted(text),
-    })
-}
-
-/// `text` in POSIX single quotes for bash and zsh, each quote in it written
-/// outside them as `\'`. Two quotes never meet inside a quoted run, so zsh
-/// with `RC_QUOTES` reads it the same.
-fn posix_quoted(text: &str) -> String {
-    let mut word = String::new();
-    let mut open = false;
-    for c in text.chars() {
-        if c == QUOTE {
-            if open {
-                word.push(QUOTE);
-                open = false;
-            }
-            word.push_str(ESCAPED_QUOTE);
-        } else {
-            if !open {
-                word.push(QUOTE);
-                open = true;
-            }
-            word.push(c);
+        })?;
+        if text.contains(NUL) {
+            return Err(HookScriptError::Unquotable {
+                path: path.to_path_buf(),
+            });
         }
+        if text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || BARE_SAFE.contains(c))
+        {
+            return Ok(text.to_string());
+        }
+        Ok(match self {
+            HookShell::Bash | HookShell::Zsh => Self::posix_quoted(text),
+            HookShell::Fish => Self::fish_quoted(text),
+        })
     }
-    if open {
-        word.push(QUOTE);
-    }
-    word
-}
 
-/// `text` in fish single quotes, where a backslash and a quote are the only
-/// characters escaped.
-fn fish_quoted(text: &str) -> String {
-    let escaped = text
-        .replace(BACKSLASH, ESCAPED_BACKSLASH)
-        .replace(QUOTE, ESCAPED_QUOTE);
-    format!("{QUOTE}{escaped}{QUOTE}")
+    /// `text` in POSIX single quotes for bash and zsh, each quote in it written
+    /// outside them as `\'`. Two quotes never meet inside a quoted run, so zsh
+    /// with `RC_QUOTES` reads it the same.
+    fn posix_quoted(text: &str) -> String {
+        let mut word = String::new();
+        let mut open = false;
+        for c in text.chars() {
+            if c == QUOTE {
+                if open {
+                    word.push(QUOTE);
+                    open = false;
+                }
+                word.push_str(ESCAPED_QUOTE);
+            } else {
+                if !open {
+                    word.push(QUOTE);
+                    open = true;
+                }
+                word.push(c);
+            }
+        }
+        if open {
+            word.push(QUOTE);
+        }
+        word
+    }
+
+    /// `text` in fish single quotes, where a backslash and a quote are the only
+    /// characters escaped.
+    fn fish_quoted(text: &str) -> String {
+        let escaped = text
+            .replace(BACKSLASH, ESCAPED_BACKSLASH)
+            .replace(QUOTE, ESCAPED_QUOTE);
+        format!("{QUOTE}{escaped}{QUOTE}")
+    }
 }
 
 #[cfg(test)]
@@ -334,7 +332,7 @@ mod tests {
         let notes = scratch.join(NOTES_DIR);
         fs::create_dir_all(&notes).unwrap();
         let script = scratch.join(SCRIPT_FILE);
-        fs::write(&script, hook_script(shell, &binary, &notes).unwrap()).unwrap();
+        fs::write(&script, shell.script(&binary, &notes).unwrap()).unwrap();
         (script, notes, bin_dir.join(CALLS_FILE))
     }
 
@@ -356,8 +354,9 @@ mod tests {
     #[test]
     fn each_script_snapshot() {
         for shell in HookShell::iter() {
-            let script =
-                hook_script(shell, Path::new(SNAPSHOT_BINARY), Path::new(SNAPSHOT_NOTES)).unwrap();
+            let script = shell
+                .script(Path::new(SNAPSHOT_BINARY), Path::new(SNAPSHOT_NOTES))
+                .unwrap();
             insta::assert_snapshot!(format!("hook_{shell}"), script);
         }
     }
@@ -365,8 +364,9 @@ mod tests {
     #[test]
     fn every_placeholder_is_filled() {
         for shell in HookShell::iter() {
-            let script =
-                hook_script(shell, Path::new(AWKWARD_BINARY), Path::new(SNAPSHOT_NOTES)).unwrap();
+            let script = shell
+                .script(Path::new(AWKWARD_BINARY), Path::new(SNAPSHOT_NOTES))
+                .unwrap();
             assert!(!script.is_empty());
             assert!(!script.contains(PLACEHOLDER_MARK), "{shell}: {script}");
             assert!(script.contains(SHELL_REPORT_SUBCOMMAND));
@@ -382,7 +382,7 @@ mod tests {
                 SHELL_REPORT_SUBCOMMAND,
                 MUSTER_OPEN_PROGRAM_ENV,
             ] {
-                assert_eq!(quoted(shell, Path::new(name)).unwrap(), name, "{shell}");
+                assert_eq!(shell.quoted(Path::new(name)).unwrap(), name, "{shell}");
             }
         }
     }
@@ -392,9 +392,10 @@ mod tests {
     #[test]
     fn a_binary_path_with_spaces_and_quotes_is_quoted_for_each_shell() {
         for shell in HookShell::iter() {
-            let word = quoted(shell, Path::new(AWKWARD_BINARY)).unwrap();
-            let script =
-                hook_script(shell, Path::new(AWKWARD_BINARY), Path::new(SNAPSHOT_NOTES)).unwrap();
+            let word = shell.quoted(Path::new(AWKWARD_BINARY)).unwrap();
+            let script = shell
+                .script(Path::new(AWKWARD_BINARY), Path::new(SNAPSHOT_NOTES))
+                .unwrap();
             assert!(script.contains(&word), "{shell}: {script}");
             let mut readings = vec![format!("printf '%s' {word}")];
             if shell == HookShell::Zsh {
@@ -422,12 +423,9 @@ mod tests {
         let script = scratch.path().join(SCRIPT_FILE);
         fs::write(
             &script,
-            hook_script(
-                HookShell::Zsh,
-                Path::new(AWKWARD_BINARY),
-                Path::new(AWKWARD_BINARY),
-            )
-            .unwrap(),
+            HookShell::Zsh
+                .script(Path::new(AWKWARD_BINARY), Path::new(AWKWARD_BINARY))
+                .unwrap(),
         )
         .unwrap();
         let probe =
@@ -495,7 +493,9 @@ mod tests {
             let script = scratch.path().join(shell.to_string());
             fs::write(
                 &script,
-                hook_script(shell, Path::new(AWKWARD_BINARY), Path::new(SNAPSHOT_NOTES)).unwrap(),
+                shell
+                    .script(Path::new(AWKWARD_BINARY), Path::new(SNAPSHOT_NOTES))
+                    .unwrap(),
             )
             .unwrap();
             let check = match shell {
@@ -605,12 +605,9 @@ mod tests {
     /// report.
     #[test]
     fn the_fish_hook_passes_its_arrival_time() {
-        let script = hook_script(
-            HookShell::Fish,
-            Path::new(SNAPSHOT_BINARY),
-            Path::new(SNAPSHOT_NOTES),
-        )
-        .unwrap();
+        let script = HookShell::Fish
+            .script(Path::new(SNAPSHOT_BINARY), Path::new(SNAPSHOT_NOTES))
+            .unwrap();
 
         assert!(script.contains(FISH_ARRIVED_LINE), "{script}");
         let report = script
@@ -667,7 +664,9 @@ mod tests {
     #[test]
     fn a_path_that_is_not_utf8_is_refused_naming_it() {
         let binary = Path::new(OsStr::from_bytes(b"/tmp/\xffmuster"));
-        let error = hook_script(HookShell::Bash, binary, Path::new(SNAPSHOT_NOTES)).unwrap_err();
+        let error = HookShell::Bash
+            .script(binary, Path::new(SNAPSHOT_NOTES))
+            .unwrap_err();
         assert!(matches!(error, HookScriptError::NotUtf8 { .. }));
         assert!(error.to_string().contains("/tmp/"));
     }

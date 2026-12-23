@@ -6,7 +6,7 @@ use muster_domain::{
 use typed_builder::TypedBuilder;
 
 use super::{page::LINE_BREAK, rendering::Rendering};
-use crate::cli::mcp::quoted::{bounded, credit};
+use crate::cli::mcp::quoted::{Credit, Quoted};
 
 /// The most bytes one note takes as shown, escaped and quoted, so no note
 /// can crowd out the rest.
@@ -84,7 +84,7 @@ impl EntryLines<'_> {
         let lead = format!(
             "{ITEM}{} {} {STATUS_OPEN}{}{STATUS_CLOSE}{} ",
             Self::byline(todo.author()),
-            bounded(todo.id().as_ref(), ID_MAX_BYTES),
+            Quoted(todo.id().as_ref()).within(ID_MAX_BYTES),
             todo.effective_status(self.now),
             self.claim(todo),
         );
@@ -92,7 +92,7 @@ impl EntryLines<'_> {
         let cap = TODO_MAX_BYTES.saturating_sub(fixed);
         let left = room.checked_sub(fixed)?;
         let title = if left >= cap {
-            bounded(todo.title().as_ref(), cap)
+            Quoted(todo.title().as_ref()).within(cap)
         } else {
             let (title, cut) = Rendering::Quoted.fitted(todo.title().as_ref(), left, 0);
             if cut > 0 {
@@ -111,13 +111,13 @@ impl EntryLines<'_> {
         let lead = format!(
             "{ITEM}{} {} {STATUS_OPEN}{}{STATUS_CLOSE} ",
             Self::byline(&entry.agent().author()),
-            bounded(todo, ID_MAX_BYTES),
+            Quoted(todo).within(ID_MAX_BYTES),
             entry.kind(),
         );
         let cap = THREAD_MAX_BYTES.saturating_sub(lead.len());
         let left = room.checked_sub(lead.len())?;
         let detail = if left >= cap {
-            bounded(entry.detail().as_ref(), cap)
+            Quoted(entry.detail().as_ref()).within(cap)
         } else {
             let (detail, cut) = Rendering::Quoted.fitted(entry.detail().as_ref(), left, 0);
             if cut > 0 {
@@ -134,7 +134,7 @@ impl EntryLines<'_> {
         let line = format!(
             "{ITEM}{} {} {LOCK_LEFT}{} {CLAIM_LEFT_TAIL}",
             Self::byline(lock.owner()),
-            bounded(lock.name().as_ref(), LOCK_NAME_MAX_BYTES),
+            Quoted(lock.name().as_ref()).within(LOCK_NAME_MAX_BYTES),
             humantime::format_duration(lock.expires_in(self.now)),
         );
         (line.len() <= room).then_some(line)
@@ -145,7 +145,7 @@ impl EntryLines<'_> {
     pub(super) fn agent(agent: &SeenAgent, room: usize) -> Option<String> {
         let line = format!(
             "{ITEM}{}",
-            bounded(agent.name().as_ref(), AGENT_NAME_MAX_BYTES)
+            Quoted(agent.name().as_ref()).within(AGENT_NAME_MAX_BYTES)
         );
         (line.len() <= room).then_some(line)
     }
@@ -160,11 +160,8 @@ impl EntryLines<'_> {
         };
         let line = format!(
             "{ITEM}{} ({}){mark}",
-            bounded(listed.name().as_ref(), LISTED_NAME_MAX_BYTES),
-            bounded(
-                &listed.root().as_ref().display().to_string(),
-                LISTED_ROOT_MAX_BYTES
-            ),
+            Quoted(listed.name().as_ref()).within(LISTED_NAME_MAX_BYTES),
+            Quoted(&listed.root().as_ref().display().to_string()).within(LISTED_ROOT_MAX_BYTES),
         );
         (line.len() <= room).then_some(line)
     }
@@ -177,7 +174,7 @@ impl EntryLines<'_> {
         let heading = format!(
             "{ITEM}{} {}{NOTE_HEADING_END}",
             Self::byline(note.author()),
-            bounded(note.key().as_ref(), KEY_MAX_BYTES),
+            Quoted(note.key().as_ref()).within(KEY_MAX_BYTES),
         );
         let fixed = heading.len() + LINE_BREAK.len();
         let budget = NOTE_MAX_BYTES
@@ -227,17 +224,17 @@ impl EntryLines<'_> {
             ClaimState::Unclaimed => String::new(),
             ClaimState::Held { owner, expires_in } => format!(
                 "{CLAIM_HELD} {}{CLAIM_LEFT} {} {CLAIM_LEFT_TAIL}",
-                credit(owner),
+                Credit(owner),
                 humantime::format_duration(expires_in)
             ),
             ClaimState::Stale { owner } => {
-                format!("{CLAIM_LAPSED} {} {CLAIM_LAPSED_TAIL}", credit(owner))
+                format!("{CLAIM_LAPSED} {} {CLAIM_LAPSED_TAIL}", Credit(owner))
             },
         }
     }
 
     /// Who wrote an entry, as its byline.
     fn byline(author: &Author) -> String {
-        format!("{BYLINE_OPEN}{}{BYLINE_CLOSE}", credit(author))
+        format!("{BYLINE_OPEN}{}{BYLINE_CLOSE}", Credit(author))
     }
 }

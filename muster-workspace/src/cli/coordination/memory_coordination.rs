@@ -24,23 +24,25 @@ pub(super) struct MemoryCoordination {
     entries: RefCell<Vec<KeyValue>>,
 }
 
-/// The page of `limit` of `items` after `after`, each item standing at its
-/// place in the list counted from one, as `map` lists it.
-fn paged<T, U>(
-    items: &[T],
-    after: Option<EntryPosition>,
-    limit: usize,
-    map: impl Fn(&T) -> U,
-) -> EntryPage<U> {
-    let rows = items
-        .iter()
-        .zip(1_i64..)
-        .filter_map(|(item, at)| Some((EntryPosition::try_new(at).ok()?, item)))
-        .filter(|(position, _)| after.is_none_or(|after| *position > after))
-        .map(|(position, item)| (position, map(item)))
-        .take(limit.saturating_add(1))
-        .collect();
-    EntryPage::of(rows, limit)
+impl MemoryCoordination {
+    /// The page of `limit` of `items` after `after`, each item standing at its
+    /// place in the list counted from one, as `map` lists it.
+    fn paged<T, U>(
+        items: &[T],
+        after: Option<EntryPosition>,
+        limit: usize,
+        map: impl Fn(&T) -> U,
+    ) -> EntryPage<U> {
+        let rows = items
+            .iter()
+            .zip(1_i64..)
+            .filter_map(|(item, at)| Some((EntryPosition::try_new(at).ok()?, item)))
+            .filter(|(position, _)| after.is_none_or(|after| *position > after))
+            .map(|(position, item)| (position, map(item)))
+            .take(limit.saturating_add(1))
+            .collect();
+        EntryPage::of(rows, limit)
+    }
 }
 
 impl CoordinationStore for MemoryCoordination {
@@ -54,7 +56,7 @@ impl CoordinationStore for MemoryCoordination {
         after: Option<EntryPosition>,
         limit: usize,
     ) -> Result<EntryPage<NoteHeader>, ConfigError> {
-        Ok(paged(&self.notes.borrow(), after, limit, |note| {
+        Ok(Self::paged(&self.notes.borrow(), after, limit, |note| {
             NoteHeader::builder()
                 .key(note.key().clone())
                 .author(note.author().clone())
@@ -246,7 +248,12 @@ impl CoordinationStore for MemoryCoordination {
         after: Option<EntryPosition>,
         limit: usize,
     ) -> Result<EntryPage<KeyValue>, ConfigError> {
-        Ok(paged(&self.entries.borrow(), after, limit, Clone::clone))
+        Ok(Self::paged(
+            &self.entries.borrow(),
+            after,
+            limit,
+            Clone::clone,
+        ))
     }
 
     fn value_keys(&self, _project: &ProjectRoot) -> Result<Vec<KvKey>, ConfigError> {

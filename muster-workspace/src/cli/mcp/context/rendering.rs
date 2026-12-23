@@ -5,10 +5,10 @@
 //! brackets are escaped; no list of lookalikes is kept.
 
 use muster_domain::value::steers_the_terminal;
-use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::cli::mcp::context::{
-    char_judge::{ANGLES, BRAILLE_BLANK, CharJudge, is_unknown},
+    char_judge::CharJudge,
+    shared_char::{ANGLES, SharedChar},
     shown_as::ShownAs,
 };
 
@@ -26,8 +26,6 @@ const ESCAPED_QUOTE: &str = "\\\"";
 const ESCAPED_BACKSLASH: &str = "\\\\";
 /// A tab inside a JSON string.
 const ESCAPED_TAB: &str = "\\t";
-/// The one space a quoted string shows as itself.
-const SPACE: char = ' ';
 /// Opens each line of a note's body.
 pub const BODY_QUOTE: &str = "    > ";
 /// Breaks a body's lines.
@@ -116,72 +114,63 @@ impl Rendering {
     /// `shown_as` judged it.
     fn push_piece(self, out: &mut String, character: char, shown_as: ShownAs) {
         match self {
-            Self::Quoted => push_shared(out, character, true, shown_as),
+            Self::Quoted => self.push_shared(out, character, shown_as),
             Self::Body if character == LINE_BREAK => {
                 out.push(LINE_BREAK);
                 out.push_str(BODY_QUOTE);
             },
-            Self::Body => push_shared(out, character, false, shown_as),
+            Self::Body => self.push_shared(out, character, shown_as),
         }
     }
-}
 
-/// Writes `character` onto `out` as shared text shows it: as itself when
-/// [`ShownAs::Written`]; an angle bracket, an unknown character or one
-/// [`ShownAs::Escaped`] as its unicode escape; a character that would steer
-/// a terminal escaped as text; and, `in_string`, a character that shows as
-/// blank as its unicode escape, each character so written escaped for a
-/// JSON string. A backslash shows doubled, then escaped for a JSON string
-/// too, so no text can pass for one of those escapes.
-fn push_shared(out: &mut String, character: char, in_string: bool, shown_as: ShownAs) {
-    let shown = |out: &mut String, shown: char| {
-        if in_string {
-            push_in_string(out, shown);
+    /// Writes `character` onto `out` as shared text shows it: as itself when
+    /// [`ShownAs::Written`]; an angle bracket, an unknown character or one
+    /// [`ShownAs::Escaped`] as its unicode escape; a character that would steer
+    /// a terminal escaped as text; and, in a quoted string, a character that
+    /// shows as blank as its unicode escape, each character so written escaped
+    /// for a JSON string. A backslash shows doubled, then escaped for a JSON string
+    /// too, so no text can pass for one of those escapes.
+    fn push_shared(self, out: &mut String, character: char, shown_as: ShownAs) {
+        if shown_as == ShownAs::Written {
+            out.push(character);
+        } else if ANGLES.contains(&character)
+            || SharedChar(character).is_unknown()
+            || shown_as == ShownAs::Escaped
+            || (self == Self::Quoted && SharedChar(character).blanks_in_a_string())
+        {
+            character
+                .escape_unicode()
+                .for_each(|escaped| self.push_shown(out, escaped));
+        } else if steers_the_terminal(character) {
+            character
+                .escape_default()
+                .for_each(|escaped| self.push_shown(out, escaped));
+        } else if character == BACKSLASH {
+            self.push_shown(out, BACKSLASH);
+            self.push_shown(out, BACKSLASH);
         } else {
-            out.push(shown);
+            self.push_shown(out, character);
         }
-    };
-    if shown_as == ShownAs::Written {
-        out.push(character);
-    } else if ANGLES.contains(&character)
-        || is_unknown(character)
-        || shown_as == ShownAs::Escaped
-        || (in_string && blank_in_a_string(character))
-    {
-        character
-            .escape_unicode()
-            .for_each(|escaped| shown(out, escaped));
-    } else if steers_the_terminal(character) {
-        character
-            .escape_default()
-            .for_each(|escaped| shown(out, escaped));
-    } else if character == BACKSLASH {
-        shown(out, BACKSLASH);
-        shown(out, BACKSLASH);
-    } else {
-        shown(out, character);
     }
-}
 
-/// Whether `character` shows as blank space inside a quoted string, where
-/// it could hide where the string ends: a space other than the plain one,
-/// or the blank braille pattern. What shows as nothing is a format or
-/// control character, which [`steers_the_terminal`] owns, an unknown
-/// character, or a default-ignorable one or a mark, which [`CharJudge`]
-/// judges.
-fn blank_in_a_string(character: char) -> bool {
-    character == BRAILLE_BLANK
-        || (character.general_category() == GeneralCategory::SpaceSeparator && character != SPACE)
-}
+    /// Writes `shown`, one character of how shared text shows, onto `out`,
+    /// escaped when it lands in a quoted string.
+    fn push_shown(self, out: &mut String, shown: char) {
+        match self {
+            Self::Quoted => Self::push_in_string(out, shown),
+            Self::Body => out.push(shown),
+        }
+    }
 
-/// Writes `character`, which steers no terminal, onto `out` as a JSON
-/// string holds it, as `serde_json` writes it.
-fn push_in_string(out: &mut String, character: char) {
-    match character {
-        QUOTE => out.push_str(ESCAPED_QUOTE),
-        BACKSLASH => out.push_str(ESCAPED_BACKSLASH),
-        TAB => out.push_str(ESCAPED_TAB),
-        other => out.push(other),
+    /// Writes `character`, which steers no terminal, onto `out` as a JSON
+    /// string holds it, as `serde_json` writes it.
+    fn push_in_string(out: &mut String, character: char) {
+        match character {
+            QUOTE => out.push_str(ESCAPED_QUOTE),
+            BACKSLASH => out.push_str(ESCAPED_BACKSLASH),
+            TAB => out.push_str(ESCAPED_TAB),
+            other => out.push(other),
+        }
     }
 }
 
@@ -206,7 +195,7 @@ mod tests {
             .filter(|character| !steers_the_terminal(*character));
         for character in samples {
             let mut out = String::new();
-            push_in_string(&mut out, character);
+            Rendering::push_in_string(&mut out, character);
             let json = serde_json::to_string(&character.to_string()).unwrap();
             assert_eq!(out, json[1..json.len() - 1], "{:?}", character);
         }
@@ -310,7 +299,9 @@ mod tests {
         for rendering in [Rendering::Quoted, Rendering::Body] {
             let shown = whole(rendering, &raw);
             assert!(
-                shown.chars().all(|character| !is_unknown(character)),
+                shown
+                    .chars()
+                    .all(|character| !SharedChar(character).is_unknown()),
                 "{shown}"
             );
             assert_eq!(

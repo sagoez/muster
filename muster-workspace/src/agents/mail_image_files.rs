@@ -63,7 +63,7 @@ impl MailImageFiles {
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| Some((written_at(&entry)?, entry.path())))
+            .filter_map(|entry| Some((Self::written_at(&entry)?, entry.path())))
             .collect()
     }
 
@@ -108,11 +108,11 @@ impl MailImageFiles {
             }
         }
     }
-}
 
-/// When the file at `entry` was last written, if it can be told.
-fn written_at(entry: &DirEntry) -> Option<SystemTime> {
-    entry.metadata().ok()?.modified().ok()
+    /// When the file at `entry` was last written, if it can be told.
+    fn written_at(entry: &DirEntry) -> Option<SystemTime> {
+        entry.metadata().ok()?.modified().ok()
+    }
 }
 
 impl MailImages for MailImageFiles {

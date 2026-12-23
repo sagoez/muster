@@ -5,50 +5,62 @@ use std::path::Path;
 
 use muster_client::{ClientError, OpenRequest, OpenView, ServiceClient, open::open_beside};
 use muster_domain::{port::TerminalWorkspace, project::Project, terminal_workspace::PaneFocus};
+use typed_builder::TypedBuilder;
 
 use crate::cli::{
     control::process_choice::ProcessChoice, failure::error::CliError, pane::open_args::OpenArgs,
     present::presenter::Presenter,
 };
 
-/// Opens the running process of `project` that `args` names, or the one
-/// chosen through `presenter`, in a pane of `workspace` beside this one that
-/// takes the focus and runs `binary` to attach, as `args` asks.
-///
-/// # Errors
-/// Returns the [`CliError`] of a process that cannot be found or chosen, or
-/// is not running, before any pane is asked for, or
-/// [`CliError::OpenFailed`] naming the attach hint when the workspace did
-/// not open the pane or `binary` is gone.
-pub fn open_here(
-    client: &ServiceClient,
-    project: &Project,
-    args: &OpenArgs,
-    workspace: &dyn TerminalWorkspace,
-    binary: &Path,
+/// An `open` asked for in one pane of a terminal workspace.
+#[derive(Clone, Copy, TypedBuilder)]
+pub struct PaneOpening<'a> {
+    /// The project whose process is shown.
+    project: &'a Project,
+    /// Which process, and how to show it.
+    args: &'a OpenArgs,
+    /// The muster binary the new pane runs to attach.
+    binary: &'a Path,
+    /// Asks which process when `args` names none.
     presenter: Presenter,
-) -> Result<OpenView, CliError> {
-    let name = ProcessChoice::builder()
-        .project(project)
-        .name(args.name().as_ref())
-        .presenter(presenter)
-        .build()
-        .running(client)?;
-    let request = OpenRequest::builder()
-        .binary(binary.to_path_buf())
-        .read_only(args.read_only())
-        .focus(PaneFocus::Take)
-        .direction(args.direction())
-        .build();
-    open_beside(client, project, &name, workspace, &request).map_err(|error| match error {
-        ClientError::Workspace(_) | ClientError::BinaryGone(_) => CliError::OpenFailed {
-            root: project.root().clone(),
-            name,
-            read_only: args.read_only(),
-            source: Box::new(error),
-        },
-        other => other.into(),
-    })
+}
+
+impl PaneOpening<'_> {
+    /// Opens the running process named, or chosen, in a pane of `workspace`
+    /// beside this one that takes the focus.
+    ///
+    /// # Errors
+    /// Returns the [`CliError`] of a process that cannot be found or chosen,
+    /// or is not running, before any pane is asked for, or
+    /// [`CliError::OpenFailed`] naming the attach hint when the workspace did
+    /// not open the pane or the binary is gone.
+    pub fn beside(
+        self,
+        client: &ServiceClient,
+        workspace: &dyn TerminalWorkspace,
+    ) -> Result<OpenView, CliError> {
+        let name = ProcessChoice::builder()
+            .project(self.project)
+            .name(self.args.name().as_ref())
+            .presenter(self.presenter)
+            .build()
+            .running(client)?;
+        let request = OpenRequest::builder()
+            .binary(self.binary.to_path_buf())
+            .read_only(self.args.read_only())
+            .focus(PaneFocus::Take)
+            .direction(self.args.direction())
+            .build();
+        open_beside(client, self.project, &name, workspace, &request).map_err(|error| match error {
+            ClientError::Workspace(_) | ClientError::BinaryGone(_) => CliError::OpenFailed {
+                root: self.project.root().clone(),
+                name,
+                read_only: self.args.read_only(),
+                source: Box::new(error),
+            },
+            other => other.into(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -175,14 +187,13 @@ mod tests {
         workspace: &RecordingWorkspace,
         words: &[&str],
     ) -> Result<OpenView, CliError> {
-        open_here(
-            &served.connector()(),
-            &shop(),
-            &open_args(words),
-            workspace,
-            &this_binary(),
-            Presenter::Plain,
-        )
+        PaneOpening::builder()
+            .project(&shop())
+            .args(&open_args(words))
+            .binary(&this_binary())
+            .presenter(Presenter::Plain)
+            .build()
+            .beside(&served.connector()(), workspace)
     }
 
     /// The workspace's refusal to split a pane.
@@ -339,15 +350,14 @@ mod tests {
         let workspace = RecordingWorkspace::opening(OPENED);
         let gone = Path::new("/opt/muster/bin/muster (deleted)");
 
-        let error = open_here(
-            &served.connector()(),
-            &shop(),
-            &open_args(&["api"]),
-            &workspace,
-            gone,
-            Presenter::Plain,
-        )
-        .unwrap_err();
+        let error = PaneOpening::builder()
+            .project(&shop())
+            .args(&open_args(&["api"]))
+            .binary(gone)
+            .presenter(Presenter::Plain)
+            .build()
+            .beside(&served.connector()(), &workspace)
+            .unwrap_err();
 
         assert_eq!(error.kind(), FailureKind::WorkspaceFailed);
         assert_eq!(CliExit::from(error.kind()), CliExit::ActionFailed);

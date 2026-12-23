@@ -17,7 +17,7 @@ use crate::cli::{
         kv::Values, ledger::LedgerRun, lock::Locks, message::MessageRun, note::Notes, todo::Todos,
         wakes::WakesRun, worktrees::WorktreesRun, worktrees_mode::WorktreesMode,
     },
-    hook::shell_report::shell_report,
+    hook::shell_report::ShellReport,
     status::PsShape,
     transfer::{export::ExportRun, import::ImportFlags},
 };
@@ -256,7 +256,13 @@ impl Dispatcher<'_> {
                 if let Ok(cwd) = self.invocation.cwd() {
                     let load = LoadId::builder().started(load).pid(load_pid).build();
                     let stamp = ReportStamp::builder().load(load).seq(seq).build();
-                    let _ = shell_report(self.invocation.ports(), pid, stamp, arrived, &cwd);
+                    let _ = ShellReport::builder()
+                        .pid(pid)
+                        .stamp(stamp)
+                        .arrived(arrived)
+                        .cwd(&cwd)
+                        .build()
+                        .send(self.invocation.ports());
                 }
             },
             Some(Command::Holder { spec }) => {

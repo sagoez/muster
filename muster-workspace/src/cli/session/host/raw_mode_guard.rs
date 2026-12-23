@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io, panic,
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
@@ -98,6 +98,22 @@ impl RawModeGuard {
                 let _ = terminal.restore();
             }
         }
+    }
+
+    /// Installs the top-level panic hook: a terminal `muster attach` holds in
+    /// raw mode is given back before the panic is printed, so the message is
+    /// readable and the shell usable. A panic on one of the session's helper
+    /// threads is held instead, and the session prints it once it has given the
+    /// terminal back itself.
+    pub fn restore_on_panic() {
+        let print = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if SessionAlarm::hold_helper_panic(info.to_string()) {
+                return;
+            }
+            Self::restore_all();
+            print(info);
+        }));
     }
 }
 

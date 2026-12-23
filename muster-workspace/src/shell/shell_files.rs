@@ -67,7 +67,7 @@ impl ShellFiles {
     fn note_path(&self, shell: &ShellId, stamp: ReportStamp) -> PathBuf {
         self.dir.join(format!(
             "{}{:0width$}{NOTE_SEPARATOR}{:0pid_width$}{NOTE_SEPARATOR}{:0width$}{NOTE_SUFFIX}",
-            note_prefix(shell),
+            Self::note_prefix(shell),
             stamp.load().started().into_inner(),
             stamp.load().pid().into_inner(),
             stamp.seq().into_inner(),
@@ -79,12 +79,12 @@ impl ShellFiles {
     /// The record stored for whichever shell ran as `pid`, none when absent
     /// or unreadable.
     fn stored(&self, pid: Pid) -> Option<ShellRecord> {
-        read_record(&self.record_path(pid))
+        Self::read_record(&self.record_path(pid))
     }
 
     /// The note files waiting for `shell`.
     fn notes_of(&self, shell: &ShellId) -> Vec<PathBuf> {
-        let prefix = note_prefix(shell);
+        let prefix = Self::note_prefix(shell);
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -137,6 +137,23 @@ impl ShellFiles {
         flock(&dir, FlockOperation::LockExclusive)?;
         Ok(dir)
     }
+
+    /// What every note file of `shell` is named from: its pid, which the hook
+    /// globs on, then its start token.
+    fn note_prefix(shell: &ShellId) -> String {
+        format!(
+            "{}{NOTE_SEPARATOR}{}{NOTE_SEPARATOR}",
+            shell.pid(),
+            shell.start()
+        )
+    }
+
+    /// The record in the file at `path`, none when it cannot be read or parsed.
+    fn read_record(path: &Path) -> Option<ShellRecord> {
+        let bytes = fs::read(path).ok()?;
+        let wire: ShellRecordWire = serde_json::from_slice(&bytes).ok()?;
+        ShellRecord::from_wire(wire).ok()
+    }
 }
 
 impl ShellRegistry for ShellFiles {
@@ -166,7 +183,7 @@ impl ShellRegistry for ShellFiles {
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.ends_with(RECORD_SUFFIX))
             })
-            .filter_map(|path| read_record(&path))
+            .filter_map(|path| Self::read_record(&path))
             .collect()
     }
 
@@ -253,23 +270,6 @@ impl ShellRegistry for ShellFiles {
     fn notes_dir(&self) -> PathBuf {
         self.dir.clone()
     }
-}
-
-/// What every note file of `shell` is named from: its pid, which the hook
-/// globs on, then its start token.
-fn note_prefix(shell: &ShellId) -> String {
-    format!(
-        "{}{NOTE_SEPARATOR}{}{NOTE_SEPARATOR}",
-        shell.pid(),
-        shell.start()
-    )
-}
-
-/// The record in the file at `path`, none when it cannot be read or parsed.
-fn read_record(path: &Path) -> Option<ShellRecord> {
-    let bytes = fs::read(path).ok()?;
-    let wire: ShellRecordWire = serde_json::from_slice(&bytes).ok()?;
-    ShellRecord::from_wire(wire).ok()
 }
 
 #[cfg(test)]
@@ -433,7 +433,7 @@ mod tests {
         assert!(files.amend(&shell, &moved).unwrap());
         assert!(fs::symlink_metadata(&path).unwrap().file_type().is_file());
         assert_eq!(
-            read_record(&target),
+            ShellFiles::read_record(&target),
             Some(named(record(shell, 5, None))),
             "the link's target was written through"
         );

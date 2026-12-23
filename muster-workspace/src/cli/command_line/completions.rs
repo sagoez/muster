@@ -110,17 +110,17 @@ impl CompletionShell {
         .flatten()
         .collect()
     }
-}
 
-/// The comment naming the destination file, then the hook line itself.
-pub fn registration(shell: CompletionShell) -> [String; 2] {
-    [
-        format!(
-            "# add to {}:",
-            shell.get_str(DESTINATION).unwrap_or_default()
-        ),
-        shell.get_message().unwrap_or_default().to_string(),
-    ]
+    /// The comment naming the destination file, then the hook line itself.
+    pub fn registration(self) -> [String; 2] {
+        [
+            format!(
+                "# add to {}:",
+                self.get_str(DESTINATION).unwrap_or_default()
+            ),
+            self.get_message().unwrap_or_default().to_string(),
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -195,7 +195,7 @@ mod tests {
     /// The printed output pairs a destination hint with the line.
     #[test]
     fn output_names_the_destination_file() {
-        let [hint, line] = registration(CompletionShell::Zsh);
+        let [hint, line] = CompletionShell::Zsh.registration();
         assert!(hint.contains(".zshrc"));
         assert_eq!(Some(line.as_str()), CompletionShell::Zsh.get_message());
     }

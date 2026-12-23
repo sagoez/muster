@@ -60,6 +60,13 @@ impl GitWorktrees {
     /// # Errors
     /// Returns a [`WorktreeError`] when git cannot inspect it.
     fn judged(listed: ListedWorktree, folders: &ProcessFolders) -> Result<Worktree, WorktreeError> {
+        if let Some(verdict) = listed.state_verdict() {
+            return Ok(Worktree::builder()
+                .path(listed.path)
+                .branch(listed.branch)
+                .verdict(verdict)
+                .build());
+        }
         let dirty = !Self::run(&listed.path, GitCall::Status)?.trim().is_empty();
         let unpushed = Self::run(&listed.path, GitCall::Unpushed)?
             .trim()
@@ -234,5 +241,45 @@ mod tests {
 
         assert_eq!(busy, WorktreeVerdict::InUse);
         assert_eq!(scratch.verdict(), WorktreeVerdict::Safe);
+    }
+
+    /// The verdicts of every linked worktree, judged now.
+    fn verdicts(scratch: &Scratch) -> Vec<WorktreeVerdict> {
+        let root = ProjectRoot::try_new(scratch.repo().canonicalize().unwrap()).unwrap();
+        GitWorktrees
+            .list(&root)
+            .unwrap()
+            .iter()
+            .skip(1)
+            .map(Worktree::verdict)
+            .collect()
+    }
+
+    /// A worktree whose folder was deleted by hand is listed missing, a
+    /// locked one locked, and a path holding a newline is read whole, none of
+    /// which stops the listing.
+    #[test]
+    fn missing_locked_and_oddly_named_worktrees_are_listed() {
+        let scratch = Scratch::pushed();
+        let repo = scratch.repo();
+        scratch.git(&repo, &["worktree", "add", "-q", "-b", "gone", "../gone"]);
+        fs::remove_dir_all(scratch.dir.path().join("gone")).unwrap();
+        scratch.git(&repo, &["worktree", "add", "-q", "-b", "held", "../held"]);
+        scratch.git(&repo, &["worktree", "lock", "../held"]);
+        scratch.git(&repo, &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "odd",
+            "../odd\nname",
+        ]);
+
+        let verdicts = verdicts(&scratch);
+
+        assert!(verdicts.contains(&WorktreeVerdict::Missing), "{verdicts:?}");
+        assert!(verdicts.contains(&WorktreeVerdict::Locked), "{verdicts:?}");
+        assert!(verdicts.contains(&WorktreeVerdict::Safe), "{verdicts:?}");
+        assert_eq!(verdicts.len(), 3);
     }
 }

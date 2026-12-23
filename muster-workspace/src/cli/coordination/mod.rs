@@ -15,6 +15,7 @@ mod message_words;
 pub(crate) mod note;
 pub(crate) mod note_command;
 mod page_cursor;
+mod removals;
 pub(crate) mod todo;
 pub(crate) mod todo_command;
 pub(crate) mod wakes;

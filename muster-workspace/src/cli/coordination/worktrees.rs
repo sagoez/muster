@@ -1,14 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use muster_client::WorktreeList;
-use muster_domain::{
-    port::Worktrees,
-    value::ProjectRoot,
-    worktree::{Worktree, WorktreeVerdict},
-};
+use muster_client::{RemovalFailure, WorktreeList};
+use muster_domain::{port::Worktrees, value::ProjectRoot, worktree::Worktree};
 
 use crate::cli::{
-    coordination::{worktrees_mode::WorktreesMode, worktrees_words::WorktreesWords},
+    coordination::{
+        removals::Removals, worktrees_mode::WorktreesMode, worktrees_words::WorktreesWords,
+    },
     failure::error::CliError,
     rows::{answer::Answer, row::Row, row_kind::RowKind},
 };
@@ -39,46 +37,32 @@ impl<'a> WorktreesRun<'a> {
     }
 
     /// Lists the project's worktrees, each with whether removing it loses
-    /// work, removing the safe ones first in [`WorktreesMode::RemoveSafe`];
-    /// its JSON is the same list and what was removed.
+    /// work, removing the safe ones first in [`WorktreesMode::RemoveSafe`],
+    /// going on past one git refuses; its JSON is the same list, what was
+    /// removed and what git refused.
     ///
     /// # Errors
-    /// Returns [`CliError`] when git cannot list, inspect or remove them.
+    /// Returns [`CliError`] when git cannot list or inspect them.
     pub fn run(self) -> Result<Answer, CliError> {
         let listed = self.worktrees.list(self.project)?;
-        let removed = self.remove_safe(&listed)?;
+        let done = match self.mode {
+            WorktreesMode::List => Removals::none(),
+            WorktreesMode::RemoveSafe => Removals::of_safe(self.worktrees, self.project, &listed),
+        };
         let mut rows: Vec<Row> = listed
             .iter()
-            .filter(|worktree| !removed.contains(worktree.path()))
+            .filter(|worktree| !done.removed.contains(worktree.path()))
             .map(Self::row)
             .collect();
-        rows.extend(removed.iter().map(PathBuf::as_path).map(Self::removed_row));
+        rows.extend(done.removed.iter().map(|path| Self::removed_row(path)));
+        rows.extend(done.failed.iter().map(Self::failed_row));
         if listed.len() <= 1 {
             rows.push(Row::unlabeled(
                 RowKind::Hint,
                 WorktreesWords::NoOthers.to_string(),
             ));
         }
-        Answer::of(rows, &WorktreeList::of(&listed, removed))
-    }
-
-    /// Removes every safe worktree when the mode says to, returning the
-    /// folders removed.
-    ///
-    /// # Errors
-    /// Returns [`CliError`] when git cannot remove one.
-    fn remove_safe(&self, listed: &[Worktree]) -> Result<Vec<PathBuf>, CliError> {
-        match self.mode {
-            WorktreesMode::List => Ok(Vec::new()),
-            WorktreesMode::RemoveSafe => listed
-                .iter()
-                .filter(|worktree| worktree.verdict() == WorktreeVerdict::Safe)
-                .map(|worktree| {
-                    self.worktrees.remove(self.project, worktree.path())?;
-                    Ok(worktree.path().clone())
-                })
-                .collect(),
-        }
+        Answer::of(rows, &WorktreeList::of(&listed, done.removed, done.failed))
     }
 
     /// The row of one worktree: its folder and branch, labeled by the
@@ -96,6 +80,16 @@ impl<'a> WorktreesRun<'a> {
         )
     }
 
+    /// The row of one worktree git refused to remove, with its reason.
+    fn failed_row(failure: &RemovalFailure) -> Row {
+        Row::labeled(
+            RowKind::Fail,
+            failure.path().display().to_string(),
+            WorktreesWords::Refused.to_string(),
+        )
+        .with_note(failure.error().clone())
+    }
+
     /// The row of one worktree this run removed.
     fn removed_row(path: &Path) -> Row {
         Row::labeled(
@@ -108,6 +102,8 @@ impl<'a> WorktreesRun<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use muster_domain::worktree::{FakeWorktrees, WorktreeVerdict};
 
     use super::*;
@@ -177,5 +173,30 @@ mod tests {
 
         assert_eq!(listing.removed(), [PathBuf::from("/safe")]);
         assert_eq!(answer.json()["removed"][0], "/safe");
+    }
+
+    /// A refusal on one worktree is reported with git's reason and the safe
+    /// ones after it are still removed.
+    #[test]
+    fn a_refused_removal_does_not_stop_the_rest() {
+        let listing = FakeWorktrees::listing(vec![
+            worktree("/repo", Some("main"), WorktreeVerdict::Main),
+            worktree("/first", None, WorktreeVerdict::Safe),
+            worktree("/stuck", None, WorktreeVerdict::Safe),
+            worktree("/last", None, WorktreeVerdict::Safe),
+        ])
+        .refusing(PathBuf::from("/stuck"));
+        let root = root();
+
+        let answer = WorktreesRun::new(&listing, &root, WorktreesMode::RemoveSafe)
+            .run()
+            .unwrap();
+
+        assert_eq!(listing.removed(), [
+            PathBuf::from("/first"),
+            PathBuf::from("/last")
+        ]);
+        assert_eq!(answer.json()["failed"][0]["path"], "/stuck");
+        assert_eq!(answer.json()["failed"][0]["error"], "git failed: refused");
     }
 }

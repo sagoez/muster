@@ -810,7 +810,7 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Author, LedgerDetail, NewLedgerEntry, NewTodoTitle, TodoDeps,
+            AgentId, Author, HeldTodo, LedgerDetail, NewLedgerEntry, NewTodoTitle, TodoDeps,
             testing::{jira_connection, linear_connection},
         },
         port::{CoordinationStore, Ledger, StackStore},
@@ -1056,7 +1056,7 @@ mod tests {
         shop.record(&kept, LedgerKind::Intent, "kept");
 
         shop.store
-            .delete_todo(&shop.root, &Author::human(), &gone)
+            .delete_todo(&shop.root, &Author::human(), &gone, HeldTodo::Keep)
             .unwrap();
 
         assert_eq!(shop.store.linked_threads(&shop.root).unwrap().len(), 1);

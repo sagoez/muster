@@ -282,9 +282,9 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Audience, Author, MAIL_WAITING_MAX, Message, MessageBody, MessageKind,
-            Outgoing, TODO_WAITS_MAX, Todo, TodoLease, TodoStatus, TodoUpdate, TodoWait,
-            WaitAction, Written,
+            AgentId, Audience, Author, HeldTodo, MAIL_WAITING_MAX, Message, MessageBody,
+            MessageKind, Outgoing, TODO_WAITS_MAX, Todo, TodoDeletion, TodoLease, TodoStatus,
+            TodoUpdate, TodoWait, WaitAction, Written,
         },
         port::{CoordinationStore, Mailbox},
         value::ProjectRoot,
@@ -452,7 +452,9 @@ mod tests {
         let done = add(&store, &root, "done", &[]);
         set(&store, &root, &done, TodoStatus::Done);
         let gone = add(&store, &root, "gone", &[]);
-        store.delete_todo(&root, &author(), gone.id()).unwrap();
+        store
+            .delete_todo(&root, &author(), gone.id(), HeldTodo::Keep)
+            .unwrap();
 
         assert!(matches!(
             wait(&store, &root, &waiter(), &done),
@@ -530,9 +532,11 @@ mod tests {
         let blocked = add(&store, &root, "blocked", &[blocker.id().clone()]);
         wait(&store, &root, &waiter(), &blocked);
 
-        let deleted = store.delete_todo(&root, &author(), blocker.id()).unwrap();
+        let deleted = store
+            .delete_todo(&root, &author(), blocker.id(), HeldTodo::Keep)
+            .unwrap();
 
-        assert!(*deleted.outcome());
+        assert_eq!(*deleted.outcome(), TodoDeletion::Deleted);
         assert_eq!(deleted.notices().len(), 1);
         assert_eq!(*inbox(&store, &waiter())[0].kind(), MessageKind::TodoReady);
     }
@@ -546,7 +550,9 @@ mod tests {
         let blocked = add(&store, &root, "blocked", &[blocker.id().clone()]);
         wait(&store, &root, &waiter(), &blocked);
 
-        let deleted = store.delete_todo(&root, &author(), blocked.id()).unwrap();
+        let deleted = store
+            .delete_todo(&root, &author(), blocked.id(), HeldTodo::Keep)
+            .unwrap();
 
         assert_eq!(deleted.notices().len(), 1);
         assert_eq!(*inbox(&store, &waiter())[0].kind(), MessageKind::TodoGone);

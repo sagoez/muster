@@ -5,8 +5,8 @@ use typed_builder::TypedBuilder;
 
 use crate::{
     coordination::{
-        Author, ClaimState, TodoChange, TodoClaim, TodoId, TodoLease, TodoStatus, TodoTitle,
-        TodoUpdate,
+        Author, ClaimState, HeldTodo, TodoChange, TodoClaim, TodoDeletion, TodoId, TodoLease,
+        TodoStatus, TodoTitle, TodoUpdate,
     },
     value::EpochSeconds,
 };
@@ -71,6 +71,24 @@ impl Todo {
     ) -> bool {
         self.effective_status(now) == TodoStatus::Pending
             && self.deps.iter().all(|dep| is_done(dep).unwrap_or(true))
+    }
+
+    /// What deleting this todo comes to for `me` at `now`: refused, naming
+    /// the holder, when another agent's live lease guards it and `held` keeps
+    /// such a todo.
+    #[must_use]
+    pub fn deletion(&self, me: &Author, held: HeldTodo, now: EpochSeconds) -> TodoDeletion {
+        match (self.claim_state(now), held) {
+            (ClaimState::Held { owner, expires_in }, HeldTodo::Keep) if owner != me => {
+                TodoDeletion::HeldBy {
+                    owner: owner.clone(),
+                    expires_in,
+                }
+            },
+            (ClaimState::Held { .. } | ClaimState::Unclaimed | ClaimState::Stale { .. }, _) => {
+                TodoDeletion::Deleted
+            },
+        }
     }
 
     /// This todo with `change` applied by `me` at `now`, or who holds it when

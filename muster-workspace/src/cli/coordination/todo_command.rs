@@ -41,5 +41,8 @@ pub enum TodoCommand {
     Rm {
         /// Todo id.
         id: String,
+        /// Delete it even though an agent holds it.
+        #[arg(long)]
+        force: bool,
     },
 }

@@ -71,8 +71,8 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Author, IssueKey, LedgerDetail, LedgerKind, NewLedgerEntry, NewTodoTitle,
-            TodoDeps, testing::linear_connection,
+            AgentId, Author, HeldTodo, IssueKey, LedgerDetail, LedgerKind, NewLedgerEntry,
+            NewTodoTitle, TodoDeps, testing::linear_connection,
         },
         port::{CoordinationStore, Ledger, ProjectStore, StackStore, TrackerStore},
     };
@@ -134,7 +134,7 @@ mod tests {
         let gone = thread(&store, project.root(), "deleted");
         corrupt_todo(&database(&scratch), &bad);
         store
-            .delete_todo(project.root(), &Author::human(), &gone)
+            .delete_todo(project.root(), &Author::human(), &gone, HeldTodo::Keep)
             .unwrap();
 
         let Some(HubEvent::Ledger(reading)) = read_ledger(&store, &project) else {

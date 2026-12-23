@@ -1,5 +1,4 @@
 use std::{
-    os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
         Arc,
@@ -16,11 +15,11 @@ pub(super) struct SocketGuard {
 }
 
 impl Drop for SocketGuard {
-    /// Flags the acceptor, wakes it with a throwaway connection and unlinks the
-    /// socket so no client can reach a holder that has stopped serving.
+    /// Flags the acceptor, which looks at its flag every
+    /// `SOCKET_CHECK_INTERVAL`, and unlinks the socket so no client can reach
+    /// a holder that has stopped serving.
     fn drop(&mut self) {
         self.closing.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.path);
         ipc::unlink(&self.path);
     }
 }

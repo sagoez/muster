@@ -59,13 +59,14 @@ or an administrator removes it, or a reboot clears `/tmp`, and no holder can
 start until then. Every path in a suggested command is quoted for the shell.
 
 If something deletes a running holder's socket, by hand or a tmp cleaner, the
-holder makes it again within about a second, its folders too. Until then
-`muster attach` cannot reach it; try again. A file put in the socket's place
-is left alone, and so is a folder that is not yours with mode 0700: the holder
-is out of reach until you remove it. A holder an earlier muster started never
-makes its socket again: restart its process to replace it. `ps ax -o
-pid,command | grep __holder` lists every holder with the spec it started from,
-which is named like its socket with `.json` in place of `.sock`.
+holder makes it again within about a second, its folders too. A file put in
+the socket's place is left alone while the holder runs, and so is a folder that
+is not yours with mode 0700: the holder is out of reach until you remove it. A
+holder an earlier muster started never makes its socket again: `muster stop`
+its process, then `muster start` it. The old holder stays until you kill it or
+the machine reboots; `ps ax -o pid,command | grep __holder` lists every holder
+with the spec it started from, which is named like its socket with `.json` in
+place of `.sock`.
 
 Every muster process must see the same `/tmp`: a service or terminal run in a
 sandbox with a private `/tmp` (systemd `PrivateTmp=`, some Flatpak or snap

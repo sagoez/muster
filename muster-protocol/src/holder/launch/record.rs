@@ -125,7 +125,13 @@ impl HolderRecord {
     /// a running holder binds it again, so it is waited for, up to
     /// [`REBIND_WAIT`].
     pub fn is_serving(&self) -> bool {
-        let deadline = Instant::now() + REBIND_WAIT;
+        self.is_serving_by(Instant::now() + REBIND_WAIT)
+    }
+
+    /// Whether the holder this record names still serves, as
+    /// [`Self::is_serving`] tells, waiting for a missing socket no later than
+    /// `deadline`.
+    pub(super) fn is_serving_by(&self, deadline: Instant) -> bool {
         while SignalTarget::Process(self.holder_pid).is_alive() {
             match ipc::connect_within(&self.socket, LIVENESS_PROBE_TIMEOUT) {
                 Ok(_) => return true,

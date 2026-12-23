@@ -704,7 +704,8 @@ pub use state::*;
   other thread (socket acceptor, client readers, PTY reader, timers, the
   view's pollers and connections) only sends events to that loop over a
   `crossbeam-channel`, an ask with a reply channel of its own; none of them
-  touches the state. The exceptions are the service's `LedgerSender`, which
+  touches the state. A holder's acceptor also owns its socket, which it
+  alone binds again. The exceptions are the service's `LedgerSender`, which
   works from the stored delivery queue alone, and its `WakeRetrier`, a
   thread with a pending list of its own, fed arrivals over a channel, that
   asks the mailbox and the waker directly and answers no event. The one
@@ -738,13 +739,14 @@ pub use state::*;
   adopted wherever it bound.
 - A holder's acceptor thread owns its socket. Once a second without a client
   it looks whether the socket is still at its path, and binds it again, its
-  folders made and checked private, when nothing is there; anything else put
-  there is never taken. Open connections carry on. A holder an earlier
-  muster started never binds again.
+  folders made and checked private, when nothing is there; it never takes
+  the place of anything else put there. Open connections carry on. A holder
+  an earlier muster started never binds again.
 - Service start reads the holder records once, as a `RecordScan`, and
   judges every holder by it with the adoption rule (`is_serving`: pid alive
   and socket accepts, a missing socket waited for while the child runs on,
-  since its holder binds it again); adoption and both sweeps share that one reading.
+  since its holder binds it again, one bounded wait shared by the whole
+  scan); adoption and both sweeps share that one reading.
   Every sweep keeps the socket of a holder whose record cannot be read,
   named by the record file's stem, since that holder may well be running;
   such a holder is reported as unreadable, never as running.

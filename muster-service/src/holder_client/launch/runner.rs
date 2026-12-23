@@ -1228,6 +1228,25 @@ mod tests {
         forget_records(&fixture);
     }
 
+    /// Holders that never bind again hold a scan up together, not one after
+    /// another, so a service start stays bounded however many there are.
+    #[test]
+    fn missing_sockets_share_one_wait() {
+        let fixture = Fixture::new();
+        for _ in 0..STALE_RECORDS {
+            save_reused_pid_record(&fixture, own_pid(), own_start_token());
+        }
+        let asked = Instant::now();
+        let alone = fixture.runner().live_records().remove(0);
+        let together = asked.elapsed();
+        let asked = Instant::now();
+
+        assert!(!alone.is_serving());
+
+        assert!(together < asked.elapsed() * 2, "took {together:?}");
+        forget_records(&fixture);
+    }
+
     /// Deletes the fixture's stand-in records, which name no holder, so its
     /// drop does not wait out an abandon of each.
     fn forget_records(fixture: &Fixture) {

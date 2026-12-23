@@ -1,4 +1,4 @@
-use std::{str::FromStr, time::Duration};
+use std::str::FromStr;
 
 use bytesize::ByteSize as RawByteSize;
 use muster_domain::{
@@ -7,19 +7,19 @@ use muster_domain::{
     port::{SettingsReader, SettingsStore},
     pty::PtySize,
     settings::Settings,
-    value::{ByteSize, DetachKey, IdleStop, LogMaxSize, PositiveDuration, ScrollbackLines},
+    value::{ByteSize, DetachKey, LogMaxSize, ScrollbackLines},
 };
 use rusqlite::{Connection, Row, types::FromSql};
 
 use crate::{
-    history::edit_log_rows::record_edit_everywhere,
-    sql::{ColumnForm, RowValues, SqlList},
-    sqlite_store::{
-        SqliteStore, column_integer, db_error, duration_millis, grace_from_millis, refused,
-    },
+    history::edit_log_rows::EditLogRows,
+    sql::{ColumnForm, Field, RowValues, SqlList},
+    sqlite_store::SqliteStore,
     state::{
-        idle_stop_kind::IdleStopKind, idle_stop_refusal::IdleStopRefusal, refusal::Refusal,
-        settings_column::SettingsColumn, settings_row::SettingsRow,
+        idle_stop_kind::{IDLE_STOP, IdleStopKind},
+        refusal::Refusal,
+        settings_column::SettingsColumn,
+        settings_row::SettingsRow,
     },
     store_error::StoreError,
 };
@@ -28,8 +28,6 @@ use crate::{
 const SETTINGS: &str = "settings";
 /// Finds the one settings row the initial migration seeds.
 const ONLY_ROW: &str = "id = 1";
-/// An idle stop, as its errors name it.
-const IDLE_STOP: &str = "idle stop";
 /// What the stored mail trust is called in a refusal.
 const MAIL_TRUST: &str = "mail trust";
 /// What the stored log size is called in a refusal.
@@ -37,205 +35,173 @@ const LOG_SIZE: &str = "log size";
 /// What the stored scrollback is called in a refusal.
 const SCROLLBACK: &str = "scrollback";
 
-/// The `idle_stop_kind` and `idle_stop_ms` columns `idle_stop` is stored as,
-/// in the settings row and a project's row alike.
-///
-/// # Errors
-/// Returns [`ConfigError::TooLarge`] for a duration too long to store.
-pub(super) fn idle_stop_columns(
-    idle_stop: &IdleStop,
-) -> Result<(IdleStopKind, Option<i64>), ConfigError> {
-    match idle_stop {
-        IdleStop::After(duration) => Ok((
-            IdleStopKind::After,
-            Some(duration_millis(IDLE_STOP, duration.into_inner())?),
-        )),
-        IdleStop::Never => Ok((IdleStopKind::Never, None)),
+/// The settings row, read a column at a time.
+#[derive(Clone, Copy)]
+struct SettingsFields<'a>(&'a Row<'a>);
+
+impl SettingsFields<'_> {
+    /// The value the row holds in `column`.
+    ///
+    /// # Errors
+    /// Returns the [`ConfigError`] of a value of another type.
+    fn stored<T: FromSql>(self, column: SettingsColumn) -> Result<T, ConfigError> {
+        self.0.get(column.as_ref()).map_err(StoreError::sqlite)
     }
-}
 
-/// The idle stop the `idle_stop_kind` and `idle_stop_ms` columns hold.
-///
-/// # Errors
-/// Returns [`IdleStopRefusal::Mismatched`] for an unknown kind or milliseconds
-/// that do not match the kind, and [`IdleStopRefusal::NotPositive`] for a
-/// duration that is not positive.
-pub(super) fn idle_stop_from_columns(
-    kind: &str,
-    millis: Option<i64>,
-) -> Result<IdleStop, IdleStopRefusal> {
-    let kind = kind
-        .parse::<IdleStopKind>()
-        .map_err(|_| IdleStopRefusal::Mismatched)?;
-    match (kind, millis) {
-        (IdleStopKind::After, Some(millis)) => u64::try_from(millis)
-            .ok()
-            .and_then(|millis| PositiveDuration::try_new(Duration::from_millis(millis)).ok())
-            .map(IdleStop::After)
-            .ok_or(IdleStopRefusal::NotPositive),
-        (IdleStopKind::Never, None) => Ok(IdleStop::Never),
-        _ => Err(IdleStopRefusal::Mismatched),
+    /// The value the text in `column` of the row names, called `what` in a
+    /// refusal.
+    ///
+    /// # Errors
+    /// Returns the [`ConfigError`] of a column that is no text, or text that
+    /// names no such value.
+    fn parsed<T>(self, column: SettingsColumn, what: &str) -> Result<T, ConfigError>
+    where
+        T: FromStr<Err: Refusal>,
+    {
+        self.stored::<String>(column)?
+            .parse()
+            .map_err(|error| Field(what).refused(&error))
     }
-}
 
-/// The value `row` holds in `column`.
-///
-/// # Errors
-/// Returns the [`ConfigError`] of a value of another type.
-fn stored<T: FromSql>(row: &Row, column: SettingsColumn) -> Result<T, ConfigError> {
-    row.get(column.as_ref()).map_err(db_error)
-}
-
-/// The value the text in `column` of `row` names, called `what` in a
-/// refusal.
-///
-/// # Errors
-/// Returns the [`ConfigError`] of a column that is no text, or text that
-/// names no such value.
-fn parsed<T>(row: &Row, column: SettingsColumn, what: &str) -> Result<T, ConfigError>
-where
-    T: FromStr<Err: Refusal>,
-{
-    stored::<String>(row, column)?
-        .parse()
-        .map_err(|error| refused(what, &error))
-}
-
-/// The terminal size the default rows and columns of `row` make.
-///
-/// # Errors
-/// Returns [`ConfigError::InvalidDefaultSize`] for one no terminal has, and
-/// the [`ConfigError`] of a column of another type.
-fn default_size(row: &Row) -> Result<PtySize, ConfigError> {
-    PtySize::try_new(
-        stored(row, SettingsColumn::DefaultRows)?,
-        stored(row, SettingsColumn::DefaultCols)?,
-    )
-    .map_err(|source| ConfigError::InvalidDefaultSize { source })
-}
-
-/// The log size `row` holds.
-///
-/// # Errors
-/// Returns the [`ConfigError`] of a size out of bounds or of another type.
-fn log_max_size(row: &Row) -> Result<LogMaxSize, ConfigError> {
-    u64::try_from(stored::<i64>(row, SettingsColumn::LogMaxSizeBytes)?)
-        .map_err(|error| refused(LOG_SIZE, &error))
-        .and_then(|bytes| {
-            ByteSize::try_new(RawByteSize::b(bytes)).map_err(|error| refused(LOG_SIZE, &error))
-        })
-        .and_then(|size| LogMaxSize::try_new(size).map_err(|error| refused(LOG_SIZE, &error)))
-}
-
-/// The scrollback `row` holds.
-///
-/// # Errors
-/// Returns the [`ConfigError`] of a line count out of bounds or of another
-/// type.
-fn scrollback(row: &Row) -> Result<ScrollbackLines, ConfigError> {
-    usize::try_from(stored::<i64>(row, SettingsColumn::ScrollbackLines)?)
-        .map_err(|error| refused(SCROLLBACK, &error))
-        .and_then(|lines| {
-            ScrollbackLines::try_new(lines).map_err(|error| refused(SCROLLBACK, &error))
-        })
-}
-
-/// Reads a row [`load_settings`] selects, validating each value through the domain
-/// so a hand edit cannot smuggle in a value a write would refuse.
-fn settings_from_row(row: &Row) -> Result<Settings, ConfigError> {
-    let detach_key: String = stored(row, SettingsColumn::DetachKey)?;
-    let idle_stop_kind: String = stored(row, SettingsColumn::IdleStopKind)?;
-    Ok(Settings::builder()
-        .desktop_notifications(stored(row, SettingsColumn::DesktopNotifications)?)
-        .default_size(default_size(row)?)
-        .detach_key(DetachKey::try_new(detach_key).map_err(|error| refused("detach key", &error))?)
-        .log_max_size(log_max_size(row)?)
-        .scrollback(scrollback(row)?)
-        .color_scheme(parsed(row, SettingsColumn::ColorScheme, "color scheme")?)
-        .default_autostart(stored(row, SettingsColumn::DefaultAutostart)?)
-        .default_restart(parsed(
-            row,
-            SettingsColumn::DefaultRestart,
-            "default restart policy",
-        )?)
-        .default_stop_signal(parsed(
-            row,
-            SettingsColumn::DefaultStopSignal,
-            "default stop signal",
-        )?)
-        .default_stop_grace(grace_from_millis(
-            "default stop grace",
-            stored(row, SettingsColumn::DefaultStopGraceMs)?,
-        )?)
-        .mcp_stack_edits(parsed(
-            row,
-            SettingsColumn::McpStackEdits,
-            "MCP stack edits",
-        )?)
-        .idle_stop(
-            idle_stop_from_columns(&idle_stop_kind, stored(row, SettingsColumn::IdleStopMs)?)
-                .map_err(|error| refused(IDLE_STOP, &error))?,
+    /// The terminal size the default rows and columns of the row make.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidDefaultSize`] for one no terminal has, and
+    /// the [`ConfigError`] of a column of another type.
+    fn default_size(self) -> Result<PtySize, ConfigError> {
+        PtySize::try_new(
+            self.stored(SettingsColumn::DefaultRows)?,
+            self.stored(SettingsColumn::DefaultCols)?,
         )
-        .mail_trust(parsed(row, SettingsColumn::MailTrust, MAIL_TRUST)?)
-        .build())
-}
+        .map_err(|source| ConfigError::InvalidDefaultSize { source })
+    }
 
-/// Reads the one settings row the initial migration seeds.
-fn load_settings(conn: &Connection) -> Result<Settings, ConfigError> {
-    let mut statement = conn
-        .prepare(&format!(
-            "SELECT {} FROM {SETTINGS} WHERE {ONLY_ROW}",
-            SettingsColumn::all().written(ColumnForm::Name, SqlList::Commas)
-        ))
-        .map_err(db_error)?;
-    let mut rows = statement.query([]).map_err(db_error)?;
-    match rows.next().map_err(db_error)? {
-        Some(row) => settings_from_row(row),
-        None => Err(StoreError::MissingSettings.into()),
+    /// The log size the row holds.
+    ///
+    /// # Errors
+    /// Returns the [`ConfigError`] of a size out of bounds or of another type.
+    fn log_max_size(self) -> Result<LogMaxSize, ConfigError> {
+        u64::try_from(self.stored::<i64>(SettingsColumn::LogMaxSizeBytes)?)
+            .map_err(|error| Field(LOG_SIZE).refused(&error))
+            .and_then(|bytes| {
+                ByteSize::try_new(RawByteSize::b(bytes))
+                    .map_err(|error| Field(LOG_SIZE).refused(&error))
+            })
+            .and_then(|size| {
+                LogMaxSize::try_new(size).map_err(|error| Field(LOG_SIZE).refused(&error))
+            })
+    }
+
+    /// The scrollback the row holds.
+    ///
+    /// # Errors
+    /// Returns the [`ConfigError`] of a line count out of bounds or of another
+    /// type.
+    fn scrollback(self) -> Result<ScrollbackLines, ConfigError> {
+        usize::try_from(self.stored::<i64>(SettingsColumn::ScrollbackLines)?)
+            .map_err(|error| Field(SCROLLBACK).refused(&error))
+            .and_then(|lines| {
+                ScrollbackLines::try_new(lines).map_err(|error| Field(SCROLLBACK).refused(&error))
+            })
+    }
+
+    /// Reads a row [`SettingsRows::load`] selects, validating each value through the domain
+    /// so a hand edit cannot smuggle in a value a write would refuse.
+    fn settings(self) -> Result<Settings, ConfigError> {
+        let detach_key: String = self.stored(SettingsColumn::DetachKey)?;
+        let idle_stop_kind: String = self.stored(SettingsColumn::IdleStopKind)?;
+        Ok(Settings::builder()
+            .desktop_notifications(self.stored(SettingsColumn::DesktopNotifications)?)
+            .default_size(self.default_size()?)
+            .detach_key(
+                DetachKey::try_new(detach_key)
+                    .map_err(|error| Field("detach key").refused(&error))?,
+            )
+            .log_max_size(self.log_max_size()?)
+            .scrollback(self.scrollback()?)
+            .color_scheme(self.parsed(SettingsColumn::ColorScheme, "color scheme")?)
+            .default_autostart(self.stored(SettingsColumn::DefaultAutostart)?)
+            .default_restart(self.parsed(SettingsColumn::DefaultRestart, "default restart policy")?)
+            .default_stop_signal(
+                self.parsed(SettingsColumn::DefaultStopSignal, "default stop signal")?,
+            )
+            .default_stop_grace(
+                Field("default stop grace")
+                    .grace(self.stored(SettingsColumn::DefaultStopGraceMs)?)?,
+            )
+            .mcp_stack_edits(self.parsed(SettingsColumn::McpStackEdits, "MCP stack edits")?)
+            .idle_stop(
+                IdleStopKind::idle_stop(&idle_stop_kind, self.stored(SettingsColumn::IdleStopMs)?)
+                    .map_err(|error| Field(IDLE_STOP).refused(&error))?,
+            )
+            .mail_trust(self.parsed(SettingsColumn::MailTrust, MAIL_TRUST)?)
+            .build())
     }
 }
 
-/// Overwrites the settings row with `settings`.
-fn store_settings(conn: &Connection, settings: &Settings) -> Result<(), ConfigError> {
-    let (idle_stop_kind, idle_stop_ms) = idle_stop_columns(settings.idle_stop())?;
-    let row = SettingsRow::builder()
-        .desktop_notifications(*settings.desktop_notifications())
-        .default_rows(settings.default_size().rows().into_inner())
-        .default_cols(settings.default_size().cols().into_inner())
-        .detach_key(settings.detach_key().as_ref().to_string())
-        .log_max_size_bytes(column_integer("log size", settings.log_max_size().bytes())?)
-        .scrollback_lines(column_integer(
-            "scrollback",
-            settings.scrollback().into_inner(),
-        )?)
-        .color_scheme(settings.color_scheme().to_string())
-        .default_autostart(*settings.default_autostart())
-        .default_restart(settings.default_restart().to_string())
-        .default_stop_signal(settings.default_stop_signal().to_string())
-        .default_stop_grace_ms(duration_millis(
-            "default stop grace",
-            settings.default_stop_grace().into_inner(),
-        )?)
-        .mcp_stack_edits(settings.mcp_stack_edits().to_string())
-        .idle_stop_kind(idle_stop_kind.to_string())
-        .idle_stop_ms(idle_stop_ms)
-        .mail_trust(settings.mail_trust().to_string())
-        .build();
-    let columns = SettingsColumn::all();
-    conn.execute(
-        &format!(
-            "UPDATE {SETTINGS} SET {} WHERE {ONLY_ROW}",
-            columns.written(ColumnForm::Equals, SqlList::Commas)
-        ),
-        RowValues::of(&columns, &row).params().as_slice(),
-    )
-    .map_err(db_error)?;
-    Ok(())
+/// The settings, reached inside one transaction.
+#[derive(Clone, Copy)]
+struct SettingsRows<'a> {
+    /// The transaction every statement runs in.
+    conn: &'a Connection,
+}
+
+impl SettingsRows<'_> {
+    /// Reads the one settings row the initial migration seeds.
+    fn load(self) -> Result<Settings, ConfigError> {
+        let mut statement = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM {SETTINGS} WHERE {ONLY_ROW}",
+                SettingsColumn::all().written(ColumnForm::Name, SqlList::Commas)
+            ))
+            .map_err(StoreError::sqlite)?;
+        let mut rows = statement.query([]).map_err(StoreError::sqlite)?;
+        match rows.next().map_err(StoreError::sqlite)? {
+            Some(row) => SettingsFields(row).settings(),
+            None => Err(StoreError::MissingSettings.into()),
+        }
+    }
+
+    /// Overwrites the settings row with `settings`.
+    fn store(self, settings: &Settings) -> Result<(), ConfigError> {
+        let (idle_stop_kind, idle_stop_ms) = IdleStopKind::columns(settings.idle_stop())?;
+        let row = SettingsRow::builder()
+            .desktop_notifications(*settings.desktop_notifications())
+            .default_rows(settings.default_size().rows().into_inner())
+            .default_cols(settings.default_size().cols().into_inner())
+            .detach_key(settings.detach_key().as_ref().to_string())
+            .log_max_size_bytes(Field("log size").integer(settings.log_max_size().bytes())?)
+            .scrollback_lines(Field("scrollback").integer(settings.scrollback().into_inner())?)
+            .color_scheme(settings.color_scheme().to_string())
+            .default_autostart(*settings.default_autostart())
+            .default_restart(settings.default_restart().to_string())
+            .default_stop_signal(settings.default_stop_signal().to_string())
+            .default_stop_grace_ms(
+                Field("default stop grace").millis(settings.default_stop_grace().into_inner())?,
+            )
+            .mcp_stack_edits(settings.mcp_stack_edits().to_string())
+            .idle_stop_kind(idle_stop_kind.to_string())
+            .idle_stop_ms(idle_stop_ms)
+            .mail_trust(settings.mail_trust().to_string())
+            .build();
+        let columns = SettingsColumn::all();
+        self.conn
+            .execute(
+                &format!(
+                    "UPDATE {SETTINGS} SET {} WHERE {ONLY_ROW}",
+                    columns.written(ColumnForm::Equals, SqlList::Commas)
+                ),
+                RowValues::of(&columns, &row).params().as_slice(),
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
 }
 
 impl SettingsReader for SqliteStore {
     fn load(&self) -> Result<Settings, ConfigError> {
-        self.read(load_settings)
+        self.read(|conn| SettingsRows { conn }.load())
     }
 }
 
@@ -246,13 +212,14 @@ impl SettingsStore for SqliteStore {
         author: &Author,
     ) -> Result<AppliedSettings, ConfigError> {
         self.write(|conn| {
-            let before = load_settings(conn)?;
-            store_settings(conn, &before.clone().with_change(change))?;
-            let stored = load_settings(conn)?;
+            let rows = SettingsRows { conn };
+            let before = rows.load()?;
+            rows.store(&before.clone().with_change(change))?;
+            let stored = rows.load()?;
             let changed = stored != before;
             if changed {
                 let key = change.key();
-                record_edit_everywhere(conn, &StackEdit::Configured {
+                EditLogRows::new(conn).record_edit_everywhere(&StackEdit::Configured {
                     author: author.clone(),
                     key,
                     value: stored.value_text(key),
@@ -276,7 +243,7 @@ mod tests {
         coordination::MailTrust,
         port::{StackEditLog, StackStore},
         process::{RestartPolicy, StopSignal},
-        value::ProjectRoot,
+        value::{IdleStop, ProjectRoot},
     };
 
     use super::*;
@@ -339,7 +306,8 @@ mod tests {
         store
             .add_process(&root, &spec("web", "true"), &Author::human())
             .unwrap();
-        let edit = |sql: &str| store.write(|conn| conn.execute(sql, []).map_err(db_error));
+        let edit =
+            |sql: &str| store.write(|conn| conn.execute(sql, []).map_err(StoreError::sqlite));
 
         for refused in [
             "UPDATE settings SET idle_stop_ms = NULL",
@@ -385,7 +353,7 @@ mod tests {
                          UPDATE settings SET {columns};
                          PRAGMA ignore_check_constraints = OFF;"
                     ))
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
                 })
                 .unwrap();
 
@@ -455,7 +423,7 @@ mod tests {
         store
             .write(|conn| {
                 conn.execute("UPDATE settings SET detach_key = 'alt-x'", [])
-                    .map_err(db_error)
+                    .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -476,7 +444,7 @@ mod tests {
             store
                 .write(|conn| {
                     conn.execute(&format!("UPDATE settings SET {edit}"), [])
-                        .map_err(db_error)
+                        .map_err(StoreError::sqlite)
                 })
                 .unwrap();
 

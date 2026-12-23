@@ -8,10 +8,10 @@ use muster_domain::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{
-    sqlite_store::{
-        SqliteStore, column_integer, db_error, duration_from_millis, duration_millis, refused,
-    },
-    state::project_rows::find_project,
+    sql::{Field, FromRow},
+    sqlite_store::SqliteStore,
+    state::project_rows::ProjectRows,
+    store_error::StoreError,
 };
 
 /// Most edits kept per project; recording one more drops the oldest.
@@ -29,103 +29,113 @@ const RECORDED_AT: &str = "edit time";
 /// What the retention bound is called in a refusal.
 const RETENTION: &str = "edit log retention";
 
-/// Reads one `stack_edits` row, its text made [`printable`] since it quotes
-/// a command an agent wrote.
-fn edit_from_row(row: &Row) -> Result<RecordedEdit, ConfigError> {
-    let at_ms: i64 = row.get(AT_MS).map_err(db_error)?;
-    let process: Option<String> = row.get(PROCESS).map_err(db_error)?;
-    let message: String = row.get(MESSAGE).map_err(db_error)?;
-    Ok(RecordedEdit::builder()
-        .id(EditId::new(row.get(ID).map_err(db_error)?))
-        .at(UNIX_EPOCH + duration_from_millis(RECORDED_AT, at_ms)?)
-        .process(
-            process
-                .map(ProcessName::try_new)
-                .transpose()
-                .map_err(|error| refused(PROCESS, &error))?,
+impl FromRow for RecordedEdit {
+    /// Reads one `stack_edits` row, its text made [`printable`] since it quotes
+    /// a command an agent wrote.
+    fn from_row(row: &Row) -> Result<Self, ConfigError> {
+        let at_ms: i64 = row.get(AT_MS).map_err(StoreError::sqlite)?;
+        let process: Option<String> = row.get(PROCESS).map_err(StoreError::sqlite)?;
+        let message: String = row.get(MESSAGE).map_err(StoreError::sqlite)?;
+        Ok(RecordedEdit::builder()
+            .id(EditId::new(row.get(ID).map_err(StoreError::sqlite)?))
+            .at(UNIX_EPOCH + Field(RECORDED_AT).duration(at_ms)?)
+            .process(
+                process
+                    .map(ProcessName::try_new)
+                    .transpose()
+                    .map_err(|error| Field(PROCESS).refused(&error))?,
+            )
+            .message(printable(&message))
+            .build())
+    }
+}
+
+/// The log of stack edits, written inside one transaction.
+#[derive(Clone, Copy)]
+pub(crate) struct EditLogRows<'a> {
+    /// The transaction every statement runs in.
+    conn: &'a Connection,
+}
+
+impl<'a> EditLogRows<'a> {
+    /// The rows reached through `conn`.
+    pub(crate) fn new(conn: &'a Connection) -> Self {
+        Self { conn }
+    }
+
+    /// Records `edit` to the log of the project `project_id`, stamped now,
+    /// inside the caller's write transaction when the log keeps it, and drops
+    /// the entries past [`EDIT_LOG_RETENTION`].
+    ///
+    /// # Errors
+    /// Returns a storage failure when the log cannot be written, which rolls
+    /// the caller's transaction back.
+    pub(crate) fn record_edit(&self, project_id: i64, edit: &StackEdit) -> Result<(), ConfigError> {
+        if !edit.is_logged() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO stack_edits (project_id, at_ms, process, message) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                project_id,
+                Self::now_millis()?,
+                edit.process().map(AsRef::<str>::as_ref),
+                edit.to_string()
+            ],
         )
-        .message(printable(&message))
-        .build())
-}
-
-/// Milliseconds since the Unix epoch now, or zero if the clock predates it.
-///
-/// # Errors
-/// Returns [`ConfigError::TooLarge`] when the time does not fit a column.
-fn now_millis() -> Result<i64, ConfigError> {
-    duration_millis(
-        RECORDED_AT,
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default(),
-    )
-}
-
-/// Records `edit` to the log of the project `project_id`, stamped now,
-/// inside the caller's write transaction when the log keeps it, and drops
-/// the entries past [`EDIT_LOG_RETENTION`].
-///
-/// # Errors
-/// Returns a storage failure when the log cannot be written, which rolls
-/// the caller's transaction back.
-pub(crate) fn record_edit(
-    conn: &Connection,
-    project_id: i64,
-    edit: &StackEdit,
-) -> Result<(), ConfigError> {
-    if !edit.is_logged() {
-        return Ok(());
+        .map_err(StoreError::sqlite)?;
+        self.conn
+            .execute(
+                "DELETE FROM stack_edits WHERE project_id = ?1 AND id NOT IN \
+             (SELECT id FROM stack_edits WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2)",
+                params![project_id, Field(RETENTION).integer(EDIT_LOG_RETENTION)?],
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(())
     }
-    conn.execute(
-        "INSERT INTO stack_edits (project_id, at_ms, process, message) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            project_id,
-            now_millis()?,
-            edit.process().map(AsRef::<str>::as_ref),
-            edit.to_string()
-        ],
-    )
-    .map_err(db_error)?;
-    conn.execute(
-        "DELETE FROM stack_edits WHERE project_id = ?1 AND id NOT IN \
-         (SELECT id FROM stack_edits WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2)",
-        params![project_id, column_integer(RETENTION, EDIT_LOG_RETENTION)?],
-    )
-    .map_err(db_error)?;
-    Ok(())
-}
 
-/// Records `edit` to the log of every registered project, as
-/// [`record_edit`] does for one.
-///
-/// # Errors
-/// Returns a storage failure when a log cannot be written, which rolls the
-/// caller's transaction back.
-pub(crate) fn record_edit_everywhere(
-    conn: &Connection,
-    edit: &StackEdit,
-) -> Result<(), ConfigError> {
-    if !edit.is_logged() {
-        return Ok(());
+    /// Records `edit` to the log of every registered project, as
+    /// [`Self::record_edit`] does for one.
+    ///
+    /// # Errors
+    /// Returns a storage failure when a log cannot be written, which rolls the
+    /// caller's transaction back.
+    pub(crate) fn record_edit_everywhere(&self, edit: &StackEdit) -> Result<(), ConfigError> {
+        if !edit.is_logged() {
+            return Ok(());
+        }
+        let mut statement = self
+            .conn
+            .prepare("SELECT id FROM projects ORDER BY id")
+            .map_err(StoreError::sqlite)?;
+        let ids: Vec<i64> = statement
+            .query_map([], |row| row.get(0))
+            .map_err(StoreError::sqlite)?
+            .collect::<Result<_, _>>()
+            .map_err(StoreError::sqlite)?;
+        for project_id in ids {
+            self.record_edit(project_id, edit)?;
+        }
+        Ok(())
     }
-    let mut statement = conn
-        .prepare("SELECT id FROM projects ORDER BY id")
-        .map_err(db_error)?;
-    let ids: Vec<i64> = statement
-        .query_map([], |row| row.get(0))
-        .map_err(db_error)?
-        .collect::<Result<_, _>>()
-        .map_err(db_error)?;
-    for project_id in ids {
-        record_edit(conn, project_id, edit)?;
+
+    /// Milliseconds since the Unix epoch now, or zero if the clock predates it.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::TooLarge`] when the time does not fit a column.
+    fn now_millis() -> Result<i64, ConfigError> {
+        Field(RECORDED_AT).millis(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
+        )
     }
-    Ok(())
 }
 
 impl StackEditLog for SqliteStore {
     fn edits(&self, root: &ProjectRoot) -> Result<Vec<RecordedEdit>, ConfigError> {
         self.read(|conn| {
-            let Some((project_id, _)) = find_project(conn, root)? else {
+            let Some((project_id, _)) = ProjectRows::new(conn).find(root)? else {
                 return Ok(Vec::new());
             };
             let mut statement = conn
@@ -133,11 +143,13 @@ impl StackEditLog for SqliteStore {
                     "SELECT id, at_ms, process, message FROM stack_edits WHERE project_id = ?1 \
                      ORDER BY id",
                 )
-                .map_err(db_error)?;
-            let mut rows = statement.query(params![project_id]).map_err(db_error)?;
+                .map_err(StoreError::sqlite)?;
+            let mut rows = statement
+                .query(params![project_id])
+                .map_err(StoreError::sqlite)?;
             let mut edits = Vec::new();
-            while let Some(row) = rows.next().map_err(db_error)? {
-                edits.push(edit_from_row(row)?);
+            while let Some(row) = rows.next().map_err(StoreError::sqlite)? {
+                edits.push(RecordedEdit::from_row(row)?);
             }
             Ok(edits)
         })
@@ -147,7 +159,7 @@ impl StackEditLog for SqliteStore {
 impl RaisedEdits for SqliteStore {
     fn raised_through(&self, root: &ProjectRoot) -> Result<Option<EditId>, ConfigError> {
         self.read(|conn| {
-            let Some((project_id, _)) = find_project(conn, root)? else {
+            let Some((project_id, _)) = ProjectRows::new(conn).find(root)? else {
                 return Ok(None);
             };
             conn.query_row(
@@ -156,14 +168,14 @@ impl RaisedEdits for SqliteStore {
                 |row| row.get::<_, i64>(0),
             )
             .optional()
-            .map_err(db_error)
+            .map_err(StoreError::sqlite)
             .map(|edit| edit.map(EditId::new))
         })
     }
 
     fn mark_raised(&self, root: &ProjectRoot, edit: EditId) -> Result<(), ConfigError> {
         self.write(|conn| {
-            let Some((project_id, _)) = find_project(conn, root)? else {
+            let Some((project_id, _)) = ProjectRows::new(conn).find(root)? else {
                 return Ok(());
             };
             conn.execute(
@@ -171,7 +183,7 @@ impl RaisedEdits for SqliteStore {
                  ON CONFLICT (project_id) DO UPDATE SET edit_id = max(edit_id, excluded.edit_id)",
                 params![project_id, edit.into_inner()],
             )
-            .map_err(db_error)?;
+            .map_err(StoreError::sqlite)?;
             Ok(())
         })
     }
@@ -304,12 +316,12 @@ mod tests {
         store
             .write(|conn| {
                 conn.execute("UPDATE stack_edits SET process = ?1", params![overlong])
-                    .map_err(db_error)?;
+                    .map_err(StoreError::sqlite)?;
                 conn.execute(
                     "UPDATE processes SET name = ?1, name_key = ?1 WHERE name = 'api'",
                     params![overlong],
                 )
-                .map_err(db_error)
+                .map_err(StoreError::sqlite)
             })
             .unwrap();
 
@@ -349,7 +361,7 @@ mod tests {
         let root = project(&store, &scratch);
         let revision = store.stack_revision(&root).unwrap();
         store
-            .write(|conn| conn.execute_batch(REFUSE_EDITS).map_err(db_error))
+            .write(|conn| conn.execute_batch(REFUSE_EDITS).map_err(StoreError::sqlite))
             .unwrap();
 
         assert!(

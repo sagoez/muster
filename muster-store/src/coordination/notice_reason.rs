@@ -40,8 +40,22 @@ impl NoticeReason {
             "{LEAD} {id} \"{title}\", {} {by}. {}",
             self.get_str(PHRASE).unwrap_or_default(),
             self.get_str(CLOSING).unwrap_or_default(),
-            title = shown_title(title),
+            title = Self::shown_title(title),
         )
+    }
+
+    /// `title` within [`TITLE_SHOWN_MAX_BYTES`], cut at a character and marked
+    /// when longer.
+    fn shown_title(title: &str) -> String {
+        if title.len() <= TITLE_SHOWN_MAX_BYTES {
+            return title.to_owned();
+        }
+        let room = TITLE_SHOWN_MAX_BYTES - SHORTENED.len();
+        let end = (0..=room)
+            .rev()
+            .find(|&at| title.is_char_boundary(at))
+            .unwrap_or_default();
+        format!("{}{SHORTENED}", &title[..end])
     }
 }
 
@@ -53,20 +67,6 @@ impl From<NoticeReason> for MessageKind {
             NoticeReason::Finished | NoticeReason::Deleted => Self::TodoGone,
         }
     }
-}
-
-/// `title` within [`TITLE_SHOWN_MAX_BYTES`], cut at a character and marked
-/// when longer.
-fn shown_title(title: &str) -> String {
-    if title.len() <= TITLE_SHOWN_MAX_BYTES {
-        return title.to_owned();
-    }
-    let room = TITLE_SHOWN_MAX_BYTES - SHORTENED.len();
-    let end = (0..=room)
-        .rev()
-        .find(|&at| title.is_char_boundary(at))
-        .unwrap_or_default();
-    format!("{}{SHORTENED}", &title[..end])
 }
 
 #[cfg(test)]

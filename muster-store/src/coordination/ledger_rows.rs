@@ -13,6 +13,7 @@ use muster_os::clock::epoch_now;
 use rusqlite::{Row, named_params};
 
 use crate::{
+    coordination::tracker_rows::TrackerRows,
     sql::{BindInteger, Field, FromRow, ReadRows},
     sqlite_store::SqliteStore,
     state::project_rows::{FOLDER_NOT_ABSOLUTE, ProjectRows},
@@ -174,6 +175,11 @@ impl Ledger for SqliteStore {
                     |row| row.get(0),
                 )
                 .map_err(StoreError::sqlite)?;
+            if let Some(todo) = entry.todo()
+                && entry.kind().is_sent()
+            {
+                TrackerRows::new(conn, project).queue_entry(id, todo)?;
+            }
             EntryPosition::try_new(id).map_err(|error| Field(ENTRY_ID).refused(&error))
         })
     }

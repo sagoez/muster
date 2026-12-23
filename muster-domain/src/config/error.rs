@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::{
     config::{OverCap, PROCESSES_MAX, RepeatedPort, SettingKey, StartOrderError, TooManyPorts},
-    coordination::{AgentId, LOCKS_PER_SESSION_MAX, MAIL_WAITING_MAX},
+    coordination::{AgentId, LOCKS_PER_SESSION_MAX, MAIL_WAITING_MAX, TrackerRefusal},
     pty::PtyError,
     text::{ListForm, Mark, ValueList},
     value::{ProcessName, ProjectName, refused_name},
@@ -121,6 +121,9 @@ pub enum ConfigError {
         /// The agent on both ends.
         agent: AgentId,
     },
+    /// A tracker connection or link cannot be changed as asked.
+    #[error(transparent)]
+    Tracker(#[from] TrackerRefusal),
     /// A process of that name, by NFC key, already exists in the project.
     #[error("a process named '{name}' already exists in this project")]
     DuplicateProcessName {

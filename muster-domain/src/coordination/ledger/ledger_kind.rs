@@ -14,6 +14,17 @@ pub enum LedgerKind {
     Handover,
 }
 
+impl LedgerKind {
+    /// Whether an entry of this kind is sent to the issue its todo is linked
+    /// to: a status changes too often to tell people each one.
+    pub fn is_sent(self) -> bool {
+        match self {
+            Self::Intent | Self::Decision | Self::Handover => true,
+            Self::Status => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use strum::IntoEnumIterator;

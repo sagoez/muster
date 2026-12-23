@@ -1,6 +1,7 @@
 //! Ports that reach the user: notifications, panes beside the caller, and
 //! the wake an idle agent gets when mail arrives.
 
+mod issue_tracker;
 mod mail_notice;
 mod mail_waker;
 mod notifier;
@@ -8,6 +9,7 @@ mod pane_occupant;
 mod terminal_workspace;
 mod wake_retry;
 
+pub use issue_tracker::*;
 pub use mail_notice::*;
 pub use mail_waker::*;
 pub use notifier::*;

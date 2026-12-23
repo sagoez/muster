@@ -368,7 +368,8 @@ pub enum Command {
     /// Show how recent wakes of agents' mail went.
     ///
     /// Lists the newest wakes, each with how far it got: the agent
-    /// prompted, mid-turn, or the user told, and why.
+    /// prompted, mid-turn, or the user told, and why. The log is the whole
+    /// machine's, so it takes no --project.
     Wakes {
         /// Wakes one listing shows, newest first.
         #[arg(long, default_value_t)]

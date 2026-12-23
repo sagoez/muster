@@ -15,7 +15,7 @@ pub const UNBOUNDED: Duration = Duration::MAX;
 /// request was `sent`, waited for at most `bound`.
 #[derive(Debug, Clone, Copy, CopyGetters, TypedBuilder)]
 #[getset(get_copy = "pub(crate)")]
-pub(crate) struct Settling<'a> {
+pub struct Settling<'a> {
     /// What was asked.
     action: Action,
     /// The project as it was listed before the request.

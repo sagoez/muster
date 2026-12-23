@@ -1,5 +1,5 @@
 use getset::Getters;
-use muster_domain::project::Project;
+use muster_domain::{project::Project, value::ProcessName};
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
@@ -17,4 +17,11 @@ pub struct ProjectStatus {
     processes: Vec<ProcessStatus>,
     /// The shells in it and its idle stop.
     occupancy: OccupancyStatus,
+}
+
+impl ProjectStatus {
+    /// Its process named exactly `name`.
+    pub fn process(&self, name: &ProcessName) -> Option<&ProcessStatus> {
+        self.processes.iter().find(|process| process.name() == name)
+    }
 }

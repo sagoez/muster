@@ -6,9 +6,8 @@ use std::time::SystemTime;
 use getset::{CopyGetters, Getters};
 use muster_application::StackEditor;
 use muster_client::{
-    Action, ActionReport, Outcome, ProjectIdentityView, RemovedView, ServiceClient, SettleWatch,
-    UNBOUNDED,
-    process::{ready_to_send, resolve_among, settle_removed, status},
+    Action, ActionReport, Outcome, ProcessNames, ProjectIdentityView, RemovedView, ServiceClient,
+    SettleWatch, Settling,
 };
 use muster_domain::{
     config::{ConfigError, Stack, StartOrderError},
@@ -73,7 +72,7 @@ pub fn removable(
         })?;
     let mut resolved: Vec<ProcessName> = Vec::new();
     for name in names {
-        let found = resolve_among(stack.names(), project, name)?;
+        let found = ProcessNames::new(project, stack.names()).resolve(name)?;
         if !resolved.iter().any(|seen| seen.key() == found.key()) {
             resolved.push(found);
         }
@@ -133,13 +132,21 @@ pub fn remove(
     names: &[ProcessName],
     watch: &mut dyn SettleWatch,
 ) -> Result<RmView, CliError> {
-    let before = status(client, project)?;
-    ready_to_send(watch)?;
+    let before = client.for_project(project).status()?;
+    watch.ready_to_send()?;
     let sent = SystemTime::now();
     for name in names {
         editor.remove(project.root(), name, &Author::human())?;
     }
-    let report = settle_removed(client, project, &before, names, sent, UNBOUNDED, watch)?;
+    let report = client.for_project(project).settle(
+        Settling::builder()
+            .action(Action::Remove)
+            .before(&before)
+            .names(names)
+            .sent(sent)
+            .build(),
+        watch,
+    )?;
     Ok(RmView::builder()
         .project(ProjectIdentityView::from(project))
         .removed(report.processes().iter().map(RemovedView::from).collect())

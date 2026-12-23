@@ -4,9 +4,8 @@
 use std::convert::Infallible;
 
 use muster_client::{
-    ClientError, OpenRequest,
+    ClientError, OpenRequest, ProcessNames,
     open::{open_beside, unopenable_here},
-    process,
 };
 use muster_domain::{
     config::ConfigError,
@@ -117,7 +116,7 @@ fn unopenable(
             .ok_or_else(|| ConfigError::UnknownProject {
                 root: project.root().as_ref().clone(),
             })?;
-    let resolved = process::resolve_among(stack.names(), &project, name)?;
+    let resolved = ProcessNames::new(&project, stack.names()).resolve(name)?;
     let error = unopenable_here(deps.service().as_ref(), &project, &resolved);
     Err(not_opened(&project, &resolved, request, error))
 }

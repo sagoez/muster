@@ -6,7 +6,7 @@ use std::{
 };
 
 use anstream::{AutoStream, ColorChoice};
-use muster_client::{LogRead, ProjectIdentityView, process};
+use muster_client::{LogRead, ProjectIdentityView};
 use muster_domain::value::ProcessRef;
 use muster_os::sanitize::printable_lines;
 use muster_protocol::service::ProjectStatus;
@@ -64,7 +64,7 @@ impl Dispatcher<'_> {
                 let mut out = io::stdout().lock();
                 match follow_logs(&client, &project, pick, json, coloring, &mut out)? {}
             }
-            process::logs(&client, &project, pick, screen)
+            client.for_project(&project).logs(pick, screen)
         });
         let framing = if frame_open.get() {
             presenter
@@ -150,12 +150,9 @@ impl Dispatcher<'_> {
             .unwrap_or_else(|error| fail_command(json, &error));
         let project = self.project_or_fail(json);
         let result = self.invocation.connect().and_then(|client| {
-            process::log_slice(
-                &client,
-                &project,
-                named_or_chosen(&project, name.as_ref(), presenter),
-                &query,
-            )
+            client
+                .for_project(&project)
+                .log_slice(named_or_chosen(&project, name.as_ref(), presenter), &query)
         });
         match result {
             Ok(view) => {

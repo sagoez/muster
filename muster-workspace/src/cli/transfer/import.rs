@@ -6,9 +6,8 @@ use std::{io, path::PathBuf, time::SystemTime};
 use getset::{CopyGetters, Getters};
 use muster_application::StackEditor;
 use muster_client::{
-    ProjectIdentityView, ProjectTarget, RemovedView, ServiceAccess, ServiceClient, SettleWatch,
-    UNBOUNDED,
-    process::{runs_now, settle_removed, status},
+    Action, ProjectIdentityView, ProjectTarget, RemovedView, ServiceAccess, ServiceClient,
+    SettleWatch, Settling,
 };
 use muster_domain::{
     config::{ImportMode, ImportPlan, ProcessSpec, Stack},
@@ -260,7 +259,7 @@ fn would_stop(
         .map(|name| {
             RemovedView::builder()
                 .name(name.clone())
-                .stopped(runs_now(service, root, name))
+                .stopped(service.runs_now(root, name))
                 .still_stopping(false)
                 .build()
         })
@@ -311,7 +310,9 @@ pub fn apply(
     watch: &mut dyn SettleWatch,
 ) -> Result<ImportView, CliError> {
     let before = match (client, read.target()) {
-        (Some(client), ProjectTarget::Registered(project)) => Some(status(client, project)?),
+        (Some(client), ProjectTarget::Registered(project)) => {
+            Some(client.for_project(project).status()?)
+        },
         (Some(_) | None, ProjectTarget::Registered(_) | ProjectTarget::Unregistered(_)) => None,
     };
     let current = store.stack(read.target().root())?;
@@ -320,13 +321,13 @@ pub fn apply(
     let project = registration.project();
     let (removed, failed) = match (client, before) {
         (Some(client), Some(before)) if !plan.removed().is_empty() => {
-            let report = settle_removed(
-                client,
-                project,
-                &before,
-                plan.removed(),
-                sent,
-                UNBOUNDED,
+            let report = client.for_project(project).settle(
+                Settling::builder()
+                    .action(Action::Remove)
+                    .before(&before)
+                    .names(plan.removed())
+                    .sent(sent)
+                    .build(),
                 watch,
             )?;
             let removed = report.processes().iter().map(RemovedView::from).collect();

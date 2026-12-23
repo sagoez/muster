@@ -1,6 +1,6 @@
 use std::{env, path::Path, sync::Arc, time::Duration};
 
-use muster_client::{ServiceClient, process};
+use muster_client::ServiceClient;
 use muster_domain::{
     constants::{MCP_CONNECTION_KEY, MCP_SUBCOMMAND},
     project::Project,
@@ -216,7 +216,10 @@ impl MusterMcp {
 /// without waiting. A failed read leaves them for the next call.
 pub(crate) fn unheard(alerts: &Alerts, client: &ServiceClient, project: &Project) -> AlertsView {
     let since = alerts.since(project.root());
-    match process::events(client, project, since, &ALERT_KINDS, Duration::ZERO) {
+    match client
+        .for_project(project)
+        .events(since, &ALERT_KINDS, Duration::ZERO)
+    {
         Ok(page) => alerts.take(project.root(), since, &page),
         Err(_) => AlertsView::default(),
     }

@@ -9,10 +9,7 @@ use std::{
     time::Duration,
 };
 
-use muster_client::{
-    LogRead, ServiceClient,
-    process::{log_error, log_path, log_read_error, resolve, status},
-};
+use muster_client::{ClientError, LogRead, ProcessNames, ServiceClient};
 use muster_domain::{
     process::ProcessState,
     project::Project,
@@ -55,9 +52,10 @@ pub fn follow_logs(
     coloring: Coloring,
     out: &mut dyn Write,
 ) -> Result<Infallible, CliError> {
-    let name = pick(&status(client, project)?)?;
-    let log = log_path(client, project, &name)?;
-    let (start, kept) = read_log_stream(&log).map_err(|error| log_read_error(&log, error))?;
+    let name = pick(&client.for_project(project).status()?)?;
+    let log = client.for_project(project).log_path(&name)?;
+    let (start, kept) =
+        read_log_stream(&log).map_err(|error| ClientError::log_read(&log, error))?;
     if !json {
         let mut rendered = RenderedLog::new(out, coloring);
         return follow(&name, &log, (start, &kept), &mut rendered);
@@ -99,7 +97,7 @@ fn follow(
         }
         follower.pump(out).map_err(|source| match source.kind() {
             io::ErrorKind::BrokenPipe => CliError::Output(source),
-            _ => log_error(log, source).into(),
+            _ => ClientError::log(log, source).into(),
         })?;
         out.flush().map_err(CliError::Output)?;
         thread::sleep(FOLLOW_POLL);
@@ -125,7 +123,7 @@ pub fn named_or_chosen<'a>(
     presenter: Presenter,
 ) -> impl FnOnce(&ProjectStatus) -> Result<ProcessName, CliError> + 'a {
     move |status| match name {
-        Some(name) => Ok(resolve(status, project, name)?),
+        Some(name) => Ok(ProcessNames::listed(project, status).resolve(name)?),
         None => {
             let candidates: Vec<&ProcessStatus> = status.processes().iter().collect();
             presenter.choose_process(&candidates, project.name())
@@ -147,9 +145,9 @@ pub fn running_named_or_chosen(
     name: Option<&ProcessRef>,
     presenter: Presenter,
 ) -> Result<ProcessName, CliError> {
-    let status = status(client, project)?;
+    let status = client.for_project(project).status()?;
     if let Some(name) = name {
-        return Ok(resolve(&status, project, name)?);
+        return Ok(ProcessNames::listed(project, &status).resolve(name)?);
     }
     let running: Vec<&ProcessStatus> = status
         .processes()

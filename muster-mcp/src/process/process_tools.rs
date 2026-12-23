@@ -4,8 +4,8 @@
 use std::time::SystemTime;
 
 use muster_client::{
-    ActionReport, ClientError, DefinitionView, ProjectIdentityView, RemovedView, ServiceClient,
-    Unwatched, process,
+    Action, ActionReport, ClientError, DefinitionView, ProcessNames, ProjectIdentityView,
+    RemovedView, ServiceClient, Settling, Unwatched,
 };
 use muster_domain::{
     config::ConfigError,
@@ -105,11 +105,7 @@ pub(crate) fn resolved(
     project: &Project,
     name: &ProcessRef,
 ) -> Result<ProcessName, ToolError> {
-    Ok(process::resolve(
-        &process::status(client, project)?,
-        project,
-        name,
-    )?)
+    Ok(ProcessNames::listed(project, &client.for_project(project).status()?).resolve(name)?)
 }
 
 /// A wait's outcome as a result: flagged when it ended in a way the agent
@@ -225,7 +221,9 @@ impl MusterMcp {
         let query = log_query(&arg)?;
         let (view, alerts) = self
             .ask(arg.project().clone(), move |client, project| {
-                process::log_slice(client, project, process::named(project, &name), &query)
+                client
+                    .for_project(project)
+                    .log_slice(ProcessNames::pick(project, &name), &query)
             })
             .await?;
         rendered(log_text(&view), &view, &alerts, false)
@@ -241,7 +239,9 @@ impl MusterMcp {
         let name = reference(arg.name())?;
         let (read, alerts) = self
             .ask(arg.project().clone(), move |client, project| {
-                process::logs(client, project, process::named(project, &name), true)
+                client
+                    .for_project(project)
+                    .logs(ProcessNames::pick(project, &name), true)
             })
             .await?;
         let screen = screen_text(&String::from_utf8_lossy(read.bytes()));
@@ -281,11 +281,9 @@ impl MusterMcp {
                         data,
                     },
                 };
-                Ok(process::expect_ok(
-                    client.send(&request)?,
-                    project,
-                    Some(&name),
-                )?)
+                Ok(client
+                    .for_project(project)
+                    .expect_ok(client.send(&request)?, Some(&name))?)
             })
             .await?;
         structured(
@@ -390,11 +388,9 @@ impl MusterMcp {
                 let applied = deps
                     .editor()
                     .change(project.root(), &name, &change, &author)?;
-                let running = process::runs_now(
-                    deps.service().as_ref(),
-                    project.root(),
-                    applied.spec().name(),
-                );
+                let running = deps
+                    .service()
+                    .runs_now(project.root(), applied.spec().name());
                 Ok((project, applied, running))
             })
             .await?;
@@ -432,17 +428,18 @@ impl MusterMcp {
                 })?;
                 let name = stack.require(&typed)?.name().clone();
                 let client = deps.service().connect()?;
-                let before = process::status(&client, &project)?;
+                let before = client.for_project(&project).status()?;
                 let sent = SystemTime::now();
                 deps.editor().remove(project.root(), &name, &author)?;
                 let names = [name];
-                let report = process::settle_removed(
-                    &client,
-                    &project,
-                    &before,
-                    &names,
-                    sent,
-                    CALL_BOUND,
+                let report = client.for_project(&project).settle(
+                    Settling::builder()
+                        .action(Action::Remove)
+                        .before(&before)
+                        .names(&names)
+                        .sent(sent)
+                        .bound(CALL_BOUND)
+                        .build(),
                     &mut Unwatched,
                 )?;
                 let removed =
@@ -488,16 +485,16 @@ impl MusterMcp {
                         let name = resolved(client, project, &name)?;
                         (
                             None,
-                            Some(process::control_waiting(
-                                client, project, &name, action, spec,
-                            )?),
+                            Some(
+                                client
+                                    .for_project(project)
+                                    .control_waiting(&name, action, spec)?,
+                            ),
                         )
                     },
                     None => (
-                        Some(process::control_within(
-                            client,
-                            project,
-                            process::named::<ToolError>(project, &name),
+                        Some(client.for_project(project).control_within(
+                            ProcessNames::pick::<ToolError>(project, &name),
                             action,
                             CALL_BOUND,
                             &mut Unwatched,
@@ -544,7 +541,7 @@ impl MusterMcp {
         let (outcome, alerts) = self
             .ask(arg.project().clone(), move |client, project| {
                 let name = resolved(client, project, &name)?;
-                Ok(process::wait(client, project, &name, &spec)?)
+                Ok(client.for_project(project).wait(&name, &spec)?)
             })
             .await?;
         waited(AgentWaitView::from(&outcome), &outcome, &alerts)

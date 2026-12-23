@@ -11,7 +11,7 @@ mod wait_view;
 pub use condition_view::*;
 pub use match_view::*;
 pub use settle_watch::*;
-pub use settling::UNBOUNDED;
+pub use settling::*;
 pub use unwatched::*;
 pub use wait_end::*;
 pub use wait_view::*;

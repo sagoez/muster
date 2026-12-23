@@ -89,7 +89,7 @@ impl ProcessFlags {
     /// Returns [`CliError::InvalidEnv`] naming the first that is not a
     /// usable `KEY=VALUE`.
     pub fn environment(&self) -> Result<Vec<(EnvName, EnvValue)>, CliError> {
-        self.env.iter().map(|raw| env_assignment(raw)).collect()
+        self.env.iter().map(|raw| Self::assignment(raw)).collect()
     }
 
     /// The readiness check the `--ready-*` flags describe, when they name
@@ -151,29 +151,29 @@ impl ProcessFlags {
             && self.stop_grace.is_none()
             && self.ready_timeout.is_none()
     }
-}
 
-/// One `KEY=VALUE` assignment. Its caps are held by the write that stores
-/// it, which names the variable.
-///
-/// # Errors
-/// Returns [`CliError::InvalidEnv`] when it has no `=`, or its name or value
-/// is not allowed.
-fn env_assignment(raw: &str) -> Result<(EnvName, EnvValue), CliError> {
-    let (name, value) = raw
-        .split_once(ENV_SEPARATOR)
-        .ok_or_else(|| CliError::InvalidEnv(raw.to_string()))?;
-    let value = EnvValue::try_new(value).map_err(|_| CliError::InvalidEnv(raw.to_string()))?;
-    Ok((env_name(name)?, value))
-}
+    /// One `KEY=VALUE` assignment. Its caps are held by the write that stores
+    /// it, which names the variable.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidEnv`] when it has no `=`, or its name or value
+    /// is not allowed.
+    fn assignment(raw: &str) -> Result<(EnvName, EnvValue), CliError> {
+        let (name, value) = raw
+            .split_once(ENV_SEPARATOR)
+            .ok_or_else(|| CliError::InvalidEnv(raw.to_string()))?;
+        let value = EnvValue::try_new(value).map_err(|_| CliError::InvalidEnv(raw.to_string()))?;
+        Ok((Self::env_name(name)?, value))
+    }
 
-/// The variable name `raw`, as `--unset-env` gives it: never held to the
-/// name cap, so a variable stored before the cap can still be unset.
-///
-/// # Errors
-/// Returns [`CliError::InvalidEnv`] when it is not a usable name.
-pub fn env_name(raw: &str) -> Result<EnvName, CliError> {
-    EnvName::try_new(raw).map_err(|_| CliError::InvalidEnv(raw.to_string()))
+    /// The variable name `raw`, as `--unset-env` gives it: never held to the
+    /// name cap, so a variable stored before the cap can still be unset.
+    ///
+    /// # Errors
+    /// Returns [`CliError::InvalidEnv`] when it is not a usable name.
+    pub fn env_name(raw: &str) -> Result<EnvName, CliError> {
+        EnvName::try_new(raw).map_err(|_| CliError::InvalidEnv(raw.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -184,12 +184,12 @@ mod tests {
     /// hold `=`, or start with `MUSTER_`.
     #[test]
     fn assignments_split_at_the_first_equals() {
-        let (name, value) = env_assignment("URL=a=b").unwrap();
+        let (name, value) = ProcessFlags::assignment("URL=a=b").unwrap();
         assert_eq!((name.as_ref(), value.as_ref()), ("URL", "a=b"));
-        assert_eq!(env_assignment("EMPTY=").unwrap().1.as_ref(), "");
+        assert_eq!(ProcessFlags::assignment("EMPTY=").unwrap().1.as_ref(), "");
         for raw in ["NOVALUE", "=x", "MUSTER_PROJECT=/p", "A=b\0c"] {
             assert!(
-                matches!(env_assignment(raw), Err(CliError::InvalidEnv(_))),
+                matches!(ProcessFlags::assignment(raw), Err(CliError::InvalidEnv(_))),
                 "{raw}"
             );
         }

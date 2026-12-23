@@ -5,6 +5,7 @@ pub(crate) mod add_args;
 mod command_words;
 pub(crate) mod init;
 mod process_flags;
+pub(crate) mod removal_plan;
 pub(crate) mod rm;
 pub(crate) mod run;
 pub(crate) mod run_args;

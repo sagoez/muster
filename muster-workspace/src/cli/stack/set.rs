@@ -1,13 +1,15 @@
 //! `muster set`: changes to one process's stored definition. A running
 //! process keeps running and takes the change at its next start.
 
+use std::path::PathBuf;
+
 use getset::{CopyGetters, Getters};
 use muster_client::{DefinitionView, ProcessNames, ProjectIdentityView, WorkingDirPlace};
 use muster_domain::{
     config::{ConfigError, DeclaredPorts, FieldEdit, ProcessChange, StartAfter},
     coordination::Author,
     text::{ListForm, ValueList},
-    value::{CommandLine, Description},
+    value::{CommandLine, Description, ProjectRoot},
 };
 use serde::Serialize;
 use typed_builder::TypedBuilder;
@@ -16,7 +18,7 @@ use crate::cli::{
     command_line::{CommandName, invocation::Invocation},
     failure::error::CliError,
     rows::{report::Report, row::Row, row_kind::RowKind},
-    stack::{command_words::command_string, process_flags::env_name, set_args::SetArgs},
+    stack::{command_words::CommandWords, process_flags::ProcessFlags, set_args::SetArgs},
     status::Title,
 };
 
@@ -80,226 +82,276 @@ pub struct SetView {
     changes: Vec<String>,
 }
 
-/// Applies the changes `args` asks for to one process of the invocation's
-/// project. A running service is asked whether the process runs, never
-/// started for it; one that cannot be asked counts as not running, since the
-/// change is stored by then.
-///
-/// # Errors
-/// Returns [`CliError::NothingToChange`] when no change was given, the
-/// [`CliError`] of an unknown process or an unusable value, or a stored-state
-/// failure.
-pub fn set(invocation: &Invocation<'_>, args: SetArgs) -> Result<SetView, CliError> {
-    if asks_nothing(&args) {
-        return Err(CliError::NothingToChange);
-    }
-    let command = match args.command() {
-        Some(raw) => Some(
-            CommandLine::try_new(raw.as_str()).map_err(|error| CliError::command(raw, &error))?,
-        ),
-        None if args.words().is_empty() => None,
-        None => Some(command_string(args.words())?),
-    };
-    let store = invocation.store()?;
-    let project = invocation.editing_project(store.as_ref())?;
-    let root = project.root();
-    let working_dir = match (args.cwd().clone(), args.no_cwd()) {
-        (Some(dir), _) => match WorkingDirPlace::of(root, &invocation.in_cwd(&dir)?)?.stored() {
-            Some(dir) => FieldEdit::Set(dir),
-            None => FieldEdit::Clear,
-        },
-        (None, true) => FieldEdit::Clear,
-        (None, false) => FieldEdit::Keep,
-    };
-    let description = match (args.description().clone(), args.no_description()) {
-        (Some(text), _) => FieldEdit::Set(
-            Description::try_new(text.as_str())
-                .map_err(|error| CliError::description(&text, &error))?,
-        ),
-        (None, true) => FieldEdit::Clear,
-        (None, false) => FieldEdit::Keep,
-    };
-    let icon = match (args.icon(), args.no_icon()) {
-        (Some(icon), _) => FieldEdit::Set(icon),
-        (None, true) => FieldEdit::Clear,
-        (None, false) => FieldEdit::Keep,
-    };
-    let change = ProcessChange::builder()
-        .command(command)
-        .working_dir(working_dir)
-        .description(description)
-        .icon(icon)
-        .set_env(args.flags().environment()?)
-        .unset_env(
-            args.unset_env()
+impl SetView {
+    /// What `change` changes, in words: `restart on-failure`, `env PORT`.
+    fn change_words(change: &ProcessChange) -> Vec<String> {
+        let mut words = Vec::new();
+        if change.command().is_some() {
+            words.push(COMMAND_CHANGED.to_string());
+        }
+        match change.working_dir() {
+            FieldEdit::Set(_) => words.push(CWD_CHANGED.to_string()),
+            FieldEdit::Clear => words.push(CWD_CLEARED.to_string()),
+            FieldEdit::Keep => {},
+        }
+        match change.description() {
+            FieldEdit::Set(_) => words.push(DESCRIPTION_CHANGED.to_string()),
+            FieldEdit::Clear => words.push(DESCRIPTION_CLEARED.to_string()),
+            FieldEdit::Keep => {},
+        }
+        match change.icon() {
+            FieldEdit::Set(_) => words.push(ICON_CHANGED.to_string()),
+            FieldEdit::Clear => words.push(ICON_CLEARED.to_string()),
+            FieldEdit::Keep => {},
+        }
+        words.extend(
+            change
+                .set_env()
                 .iter()
-                .map(|raw| env_name(raw))
-                .collect::<Result<_, _>>()?,
-        )
-        .autostart(args.flags().autostart())
-        .restart(args.flags().restart())
-        .stop_signal(args.flags().stop_signal())
-        .stop_grace(args.flags().stop_grace())
-        .ready(match (args.flags().ready()?, args.no_ready()) {
-            (Some(check), _) => FieldEdit::Set(check),
+                .map(|(name, _)| format!("{ENV_SET} {name}")),
+        );
+        words.extend(
+            change
+                .unset_env()
+                .iter()
+                .map(|name| format!("{ENV_UNSET} {name}")),
+        );
+        if let Some(autostart) = change.autostart() {
+            words.push(
+                if *autostart {
+                    AUTOSTART_ON
+                } else {
+                    AUTOSTART_OFF
+                }
+                .to_string(),
+            );
+        }
+        if let Some(restart) = change.restart() {
+            words.push(format!("{RESTART_CHANGED} {restart}"));
+        }
+        if let Some(signal) = change.stop_signal() {
+            words.push(format!("{STOP_SIGNAL_CHANGED} {signal}"));
+        }
+        if let Some(grace) = change.stop_grace() {
+            words.push(format!("{STOP_GRACE_CHANGED} {grace}"));
+        }
+        match change.ready() {
+            FieldEdit::Set(_) => words.push(READY_CHANGED.to_string()),
+            FieldEdit::Clear => words.push(READY_CLEARED.to_string()),
+            FieldEdit::Keep => {},
+        }
+        match change.ports() {
+            Some(ports) if ports.is_empty() => words.push(PORTS_CLEARED.to_string()),
+            Some(ports) => words.push(format!(
+                "{PORTS_CHANGED} {}",
+                ValueList::of_values(ports).written(ListForm::Commas)
+            )),
+            None => {},
+        }
+        match change.after() {
+            Some(after) if after.is_empty() => words.push(AFTER_CLEARED.to_string()),
+            Some(after) => words.push(format!(
+                "{AFTER_CHANGED} {}",
+                ValueList::of_values(after.names()).written(ListForm::Commas)
+            )),
+            None => {},
+        }
+        words
+    }
+}
+
+impl SetArgs {
+    /// Applies the changes these ask for to one process of the invocation's
+    /// project. A running service is asked whether the process runs, never
+    /// started for it; one that cannot be asked counts as not running, since the
+    /// change is stored by then.
+    ///
+    /// # Errors
+    /// Returns [`CliError::NothingToChange`] when no change was given, the
+    /// [`CliError`] of an unknown process or an unusable value, or a stored-state
+    /// failure.
+    pub fn apply_to(self, invocation: &Invocation<'_>) -> Result<SetView, CliError> {
+        if self.asks_nothing() {
+            return Err(CliError::NothingToChange);
+        }
+        let command = self.new_command()?;
+        let store = invocation.store()?;
+        let project = invocation.editing_project(store.as_ref())?;
+        let root = project.root();
+        let change = self.change(command, root, invocation)?;
+        let stack = store
+            .stack(root)?
+            .ok_or_else(|| ConfigError::UnknownProject {
+                root: root.as_ref().clone(),
+            })?;
+        let name = ProcessNames::new(&project, stack.names()).resolve(self.name())?;
+        let applied =
+            invocation
+                .editor(store.as_ref())
+                .change(root, &name, &change, &Author::human())?;
+        let running = invocation.service().runs_now(root, applied.spec().name());
+        Ok(SetView::builder()
+            .project(ProjectIdentityView::from(&project))
+            .process(DefinitionView::from(applied.spec()))
+            .changed(applied.changed())
+            .running(running)
+            .needs_restart(applied.changed() && change.needs_restart())
+            .changes(SetView::change_words(&change))
+            .build())
+    }
+
+    /// The command to store instead, from `--command` or the words after `--`.
+    ///
+    /// # Errors
+    /// Returns the [`CliError`] of a command that is not usable.
+    fn new_command(&self) -> Result<Option<CommandLine>, CliError> {
+        Ok(match self.command() {
+            Some(raw) => Some(
+                CommandLine::try_new(raw.as_str())
+                    .map_err(|error| CliError::command(raw, &error))?,
+            ),
+            None if self.words().is_empty() => None,
+            None => Some(CommandWords(self.words()).command_line()?),
+        })
+    }
+
+    /// The change to store for a process of the project at `root`, running
+    /// `command` when one is given.
+    ///
+    /// # Errors
+    /// Returns the [`CliError`] of the first value that is not usable.
+    fn change(
+        &self,
+        command: Option<CommandLine>,
+        root: &ProjectRoot,
+        invocation: &Invocation<'_>,
+    ) -> Result<ProcessChange, CliError> {
+        let icon = match (self.icon(), self.no_icon()) {
+            (Some(icon), _) => FieldEdit::Set(icon),
+            (None, true) => FieldEdit::Clear,
+            (None, false) => FieldEdit::Keep,
+        };
+        Ok(ProcessChange::builder()
+            .command(command)
+            .working_dir(self.working_dir_edit(root, invocation)?)
+            .description(self.description_edit()?)
+            .icon(icon)
+            .set_env(self.flags().environment()?)
+            .unset_env(
+                self.unset_env()
+                    .iter()
+                    .map(|raw| ProcessFlags::env_name(raw))
+                    .collect::<Result<_, _>>()?,
+            )
+            .autostart(self.flags().autostart())
+            .restart(self.flags().restart())
+            .stop_signal(self.flags().stop_signal())
+            .stop_grace(self.flags().stop_grace())
+            .ready(match (self.flags().ready()?, self.no_ready()) {
+                (Some(check), _) => FieldEdit::Set(check),
+                (None, true) => FieldEdit::Clear,
+                (None, false) => FieldEdit::Keep,
+            })
+            .ports(match (self.flags().ports()?, self.no_ports()) {
+                (Some(ports), _) => Some(ports),
+                (None, true) => Some(DeclaredPorts::default()),
+                (None, false) => None,
+            })
+            .after(match (self.flags().after()?, self.no_after()) {
+                (Some(after), _) => Some(after),
+                (None, true) => Some(StartAfter::default()),
+                (None, false) => None,
+            })
+            .build())
+    }
+
+    /// What `--cwd` or `--no-cwd` does to the folder it runs in, kept relative
+    /// to `root`.
+    ///
+    /// # Errors
+    /// Returns the [`CliError`] of a folder that is not usable.
+    fn working_dir_edit(
+        &self,
+        root: &ProjectRoot,
+        invocation: &Invocation<'_>,
+    ) -> Result<FieldEdit<PathBuf>, CliError> {
+        Ok(match (self.cwd().clone(), self.no_cwd()) {
+            (Some(dir), _) => {
+                match WorkingDirPlace::of(root, &invocation.in_cwd(&dir)?)?.stored() {
+                    Some(dir) => FieldEdit::Set(dir),
+                    None => FieldEdit::Clear,
+                }
+            },
             (None, true) => FieldEdit::Clear,
             (None, false) => FieldEdit::Keep,
         })
-        .ports(match (args.flags().ports()?, args.no_ports()) {
-            (Some(ports), _) => Some(ports),
-            (None, true) => Some(DeclaredPorts::default()),
-            (None, false) => None,
-        })
-        .after(match (args.flags().after()?, args.no_after()) {
-            (Some(after), _) => Some(after),
-            (None, true) => Some(StartAfter::default()),
-            (None, false) => None,
-        })
-        .build();
-    let stack = store
-        .stack(root)?
-        .ok_or_else(|| ConfigError::UnknownProject {
-            root: root.as_ref().clone(),
-        })?;
-    let name = ProcessNames::new(&project, stack.names()).resolve(args.name())?;
-    let applied =
-        invocation
-            .editor(store.as_ref())
-            .change(root, &name, &change, &Author::human())?;
-    let running = invocation.service().runs_now(root, applied.spec().name());
-    Ok(SetView::builder()
-        .project(ProjectIdentityView::from(&project))
-        .process(DefinitionView::from(applied.spec()))
-        .changed(applied.changed())
-        .running(running)
-        .needs_restart(applied.changed() && change.needs_restart())
-        .changes(change_words(&change))
-        .build())
-}
+    }
 
-/// Whether `args` asks for no change at all, which is refused before any
-/// state is read.
-fn asks_nothing(args: &SetArgs) -> bool {
-    args.command().is_none()
-        && args.words().is_empty()
-        && args.cwd().is_none()
-        && !args.no_cwd()
-        && args.description().is_none()
-        && !args.no_description()
-        && args.icon().is_none()
-        && !args.no_icon()
-        && args.unset_env().is_empty()
-        && !args.no_ready()
-        && !args.no_ports()
-        && !args.no_after()
-        && args.flags().is_empty()
-}
-
-/// What `change` changes, in words: `restart on-failure`, `env PORT`.
-fn change_words(change: &ProcessChange) -> Vec<String> {
-    let mut words = Vec::new();
-    if change.command().is_some() {
-        words.push(COMMAND_CHANGED.to_string());
-    }
-    match change.working_dir() {
-        FieldEdit::Set(_) => words.push(CWD_CHANGED.to_string()),
-        FieldEdit::Clear => words.push(CWD_CLEARED.to_string()),
-        FieldEdit::Keep => {},
-    }
-    match change.description() {
-        FieldEdit::Set(_) => words.push(DESCRIPTION_CHANGED.to_string()),
-        FieldEdit::Clear => words.push(DESCRIPTION_CLEARED.to_string()),
-        FieldEdit::Keep => {},
-    }
-    match change.icon() {
-        FieldEdit::Set(_) => words.push(ICON_CHANGED.to_string()),
-        FieldEdit::Clear => words.push(ICON_CLEARED.to_string()),
-        FieldEdit::Keep => {},
-    }
-    words.extend(
-        change
-            .set_env()
-            .iter()
-            .map(|(name, _)| format!("{ENV_SET} {name}")),
-    );
-    words.extend(
-        change
-            .unset_env()
-            .iter()
-            .map(|name| format!("{ENV_UNSET} {name}")),
-    );
-    if let Some(autostart) = change.autostart() {
-        words.push(
-            if *autostart {
-                AUTOSTART_ON
-            } else {
-                AUTOSTART_OFF
-            }
-            .to_string(),
-        );
-    }
-    if let Some(restart) = change.restart() {
-        words.push(format!("{RESTART_CHANGED} {restart}"));
-    }
-    if let Some(signal) = change.stop_signal() {
-        words.push(format!("{STOP_SIGNAL_CHANGED} {signal}"));
-    }
-    if let Some(grace) = change.stop_grace() {
-        words.push(format!("{STOP_GRACE_CHANGED} {grace}"));
-    }
-    match change.ready() {
-        FieldEdit::Set(_) => words.push(READY_CHANGED.to_string()),
-        FieldEdit::Clear => words.push(READY_CLEARED.to_string()),
-        FieldEdit::Keep => {},
-    }
-    match change.ports() {
-        Some(ports) if ports.is_empty() => words.push(PORTS_CLEARED.to_string()),
-        Some(ports) => words.push(format!(
-            "{PORTS_CHANGED} {}",
-            ValueList::of_values(ports).written(ListForm::Commas)
-        )),
-        None => {},
-    }
-    match change.after() {
-        Some(after) if after.is_empty() => words.push(AFTER_CLEARED.to_string()),
-        Some(after) => words.push(format!(
-            "{AFTER_CHANGED} {}",
-            ValueList::of_values(after.names()).written(ListForm::Commas)
-        )),
-        None => {},
-    }
-    words
-}
-
-/// The human report of `view`: what changed, and how a running process
-/// takes a change that needs a restart, or that nothing changed.
-pub fn set_rows(view: &SetView) -> Report {
-    let name = view.process().name();
-    let title = Title::of_command(CommandName::Set, view.project().name());
-    if !view.changed() {
-        return Report::new(title, vec![Row::unlabeled(
-            RowKind::Ok,
-            format!("{name}{GAP}{NOTHING_CHANGED}"),
-        )]);
-    }
-    let mut rows = vec![Row::unlabeled(
-        RowKind::Ok,
-        format!(
-            "{UPDATED} {name}{GAP}{}",
-            ValueList::of_values(view.changes()).written(ListForm::Commas)
-        ),
-    )];
-    if view.running() && view.needs_restart() {
-        rows.push(Row::unlabeled(
-            RowKind::Dim,
-            format!(
-                "{name} {IS_RUNNING} `{} {}` {APPLIES_IT}",
-                CommandName::Restart.invocation(),
-                name.shell_quoted()
+    /// What `--description` or `--no-description` does to its description.
+    ///
+    /// # Errors
+    /// Returns the [`CliError`] of a description that is not usable.
+    fn description_edit(&self) -> Result<FieldEdit<Description>, CliError> {
+        Ok(match (self.description().clone(), self.no_description()) {
+            (Some(text), _) => FieldEdit::Set(
+                Description::try_new(text.as_str())
+                    .map_err(|error| CliError::description(&text, &error))?,
             ),
-        ));
+            (None, true) => FieldEdit::Clear,
+            (None, false) => FieldEdit::Keep,
+        })
     }
-    Report::new(title, rows)
+
+    /// Whether these ask for no change at all, which is refused before any
+    /// state is read.
+    fn asks_nothing(&self) -> bool {
+        self.command().is_none()
+            && self.words().is_empty()
+            && self.cwd().is_none()
+            && !self.no_cwd()
+            && self.description().is_none()
+            && !self.no_description()
+            && self.icon().is_none()
+            && !self.no_icon()
+            && self.unset_env().is_empty()
+            && !self.no_ready()
+            && !self.no_ports()
+            && !self.no_after()
+            && self.flags().is_empty()
+    }
+}
+
+/// What changed, and how a running process takes a change that needs a
+/// restart, or that nothing changed.
+impl From<&SetView> for Report {
+    fn from(view: &SetView) -> Self {
+        let name = view.process().name();
+        let title = Title::of_command(CommandName::Set, view.project().name());
+        if !view.changed() {
+            return Self::new(title, vec![Row::unlabeled(
+                RowKind::Ok,
+                format!("{name}{GAP}{NOTHING_CHANGED}"),
+            )]);
+        }
+        let mut rows = vec![Row::unlabeled(
+            RowKind::Ok,
+            format!(
+                "{UPDATED} {name}{GAP}{}",
+                ValueList::of_values(view.changes()).written(ListForm::Commas)
+            ),
+        )];
+        if view.running() && view.needs_restart() {
+            rows.push(Row::unlabeled(
+                RowKind::Dim,
+                format!(
+                    "{name} {IS_RUNNING} `{} {}` {APPLIES_IT}",
+                    CommandName::Restart.invocation(),
+                    name.shell_quoted()
+                ),
+            ));
+        }
+        Self::new(title, rows)
+    }
 }
 
 #[cfg(test)]
@@ -323,10 +375,7 @@ mod tests {
     use muster_store::test_support::fresh_store;
     use tempfile::TempDir;
 
-    use super::{
-        super::{add::add, add_args::AddArgs},
-        *,
-    };
+    use super::{super::add_args::AddArgs, *};
     use crate::cli::{
         command_line::{args::Args, cli_exit::CliExit, command::Command, fake_ports::FakePorts},
         rows::report::plain,
@@ -386,30 +435,32 @@ mod tests {
         let (fakes, dir, _scratch) = shop();
         let invocation = Invocation::new(Some(dir.to_str().unwrap().to_string()), &fakes);
 
-        let added = add(
-            &invocation,
-            add_args(&[
-                "web",
-                "--port",
-                "5173",
-                "--port",
-                "3000",
-                "--",
-                "npm run dev",
-            ]),
-        )
+        let added = add_args(&[
+            "web",
+            "--port",
+            "5173",
+            "--port",
+            "3000",
+            "--",
+            "npm run dev",
+        ])
+        .add_to(&invocation)
         .unwrap();
         assert_eq!(added.process().ports(), &[3000, 5173]);
         assert_eq!(stored_ports(&fakes, &dir), ports(&[3000, 5173]));
 
-        let changed = set(&invocation, set_args(&["web", "--port", "8080"])).unwrap();
+        let changed = set_args(&["web", "--port", "8080"])
+            .apply_to(&invocation)
+            .unwrap();
         assert!(changed.changed());
         assert!(!changed.needs_restart(), "a ports change restarts nothing");
         assert_eq!(changed.process().ports(), &[8080]);
         assert_eq!(changed.changes(), &["ports 8080"]);
         assert_eq!(stored_ports(&fakes, &dir), ports(&[8080]));
 
-        let plain_add = add(&invocation, add_args(&["api", "--", "bin/api"])).unwrap();
+        let plain_add = add_args(&["api", "--", "bin/api"])
+            .add_to(&invocation)
+            .unwrap();
         assert!(plain_add.process().ports().is_empty());
     }
 
@@ -420,11 +471,9 @@ mod tests {
     fn a_repeated_port_or_one_past_the_limit_is_refused() {
         let (fakes, dir, _scratch) = shop();
         let invocation = Invocation::new(Some(dir.to_str().unwrap().to_string()), &fakes);
-        add(
-            &invocation,
-            add_args(&["web", "--port", "8080", "--", "npm run dev"]),
-        )
-        .unwrap();
+        add_args(&["web", "--port", "8080", "--", "npm run dev"])
+            .add_to(&invocation)
+            .unwrap();
         let repeated = ["--port", "3000", "--port", "5173", "--port", "3000"];
         let past_the_limit: Vec<String> = (1..=DECLARED_PORTS_MAX + 1)
             .flat_map(|port| ["--port".to_string(), port.to_string()])
@@ -436,13 +485,12 @@ mod tests {
             (&repeated[..], "port 3000 is listed twice"),
             (&past_the_limit[..], limit.as_str()),
         ] {
-            let added = add(
-                &invocation,
-                add_args(&[&["api"], flags, &["--", "bin/api"]].concat()),
-            )
-            .map(|_| ())
-            .expect_err("add is refused");
-            let changed = set(&invocation, set_args(&[&["web"], flags].concat()))
+            let added = add_args(&[&["api"], flags, &["--", "bin/api"]].concat())
+                .add_to(&invocation)
+                .map(|_| ())
+                .expect_err("add is refused");
+            let changed = set_args(&[&["web"], flags].concat())
+                .apply_to(&invocation)
                 .map(|_| ())
                 .expect_err("set is refused");
             for refused in [added, changed] {
@@ -467,19 +515,21 @@ mod tests {
     fn no_ports_clears_and_conflicts_with_port() {
         let (fakes, dir, _scratch) = shop();
         let invocation = Invocation::new(Some(dir.to_str().unwrap().to_string()), &fakes);
-        add(
-            &invocation,
-            add_args(&["web", "--port", "3000", "--", "npm run dev"]),
-        )
-        .unwrap();
+        add_args(&["web", "--port", "3000", "--", "npm run dev"])
+            .add_to(&invocation)
+            .unwrap();
 
-        let cleared = set(&invocation, set_args(&["web", "--no-ports"])).unwrap();
+        let cleared = set_args(&["web", "--no-ports"])
+            .apply_to(&invocation)
+            .unwrap();
         assert!(cleared.changed());
         assert!(cleared.process().ports().is_empty());
         assert_eq!(cleared.changes(), &["ports cleared"]);
         assert!(stored_ports(&fakes, &dir).is_empty());
 
-        let again = set(&invocation, set_args(&["web", "--no-ports"])).unwrap();
+        let again = set_args(&["web", "--no-ports"])
+            .apply_to(&invocation)
+            .unwrap();
         assert!(!again.changed(), "clearing no ports changes nothing");
 
         let both = parse(&["set", "web", "--port", "3000", "--no-ports"]).err();
@@ -496,25 +546,29 @@ mod tests {
     fn add_and_set_take_a_start_order() {
         let (fakes, dir, _scratch) = shop();
         let invocation = Invocation::new(Some(dir.to_str().unwrap().to_string()), &fakes);
-        add(&invocation, add_args(&["db", "--", "bin/db"])).unwrap();
-        add(&invocation, add_args(&["cache", "--", "bin/cache"])).unwrap();
+        add_args(&["db", "--", "bin/db"])
+            .add_to(&invocation)
+            .unwrap();
+        add_args(&["cache", "--", "bin/cache"])
+            .add_to(&invocation)
+            .unwrap();
 
-        let added = add(
-            &invocation,
-            add_args(&[
-                "web",
-                "--after",
-                "db",
-                "--after",
-                "cache",
-                "--",
-                "npm run dev",
-            ]),
-        )
+        let added = add_args(&[
+            "web",
+            "--after",
+            "db",
+            "--after",
+            "cache",
+            "--",
+            "npm run dev",
+        ])
+        .add_to(&invocation)
         .unwrap();
         assert_eq!(added.process().after(), &[name("db"), name("cache")]);
 
-        let changed = set(&invocation, set_args(&["web", "--after", "cache"])).unwrap();
+        let changed = set_args(&["web", "--after", "cache"])
+            .apply_to(&invocation)
+            .unwrap();
         assert!(
             !changed.needs_restart(),
             "a start order change restarts nothing"
@@ -522,7 +576,9 @@ mod tests {
         assert_eq!(changed.changes(), &["after cache"]);
         assert_eq!(changed.process().after(), &[name("cache")]);
 
-        let cleared = set(&invocation, set_args(&["web", "--no-after"])).unwrap();
+        let cleared = set_args(&["web", "--no-after"])
+            .apply_to(&invocation)
+            .unwrap();
         assert_eq!(cleared.changes(), &["after cleared"]);
         assert!(cleared.process().after().is_empty());
 
@@ -537,7 +593,8 @@ mod tests {
             ),
             (&["db", "--after", "db"][..], "in a loop"),
         ] {
-            let refused = set(&invocation, set_args(words))
+            let refused = set_args(words)
+                .apply_to(&invocation)
                 .map(|_| ())
                 .expect_err("set is refused");
             assert_eq!(
@@ -547,7 +604,9 @@ mod tests {
             );
             assert!(refused.to_string().contains(says), "{refused}");
         }
-        let stored = set(&invocation, set_args(&["web", "--no-after"])).unwrap();
+        let stored = set_args(&["web", "--no-after"])
+            .apply_to(&invocation)
+            .unwrap();
         assert!(!stored.changed(), "no refused write was stored");
 
         let both = parse(&["set", "web", "--after", "db", "--no-after"]).err();
@@ -587,14 +646,14 @@ mod tests {
             .ports(Some(ports(&[5173, 3000])))
             .build();
         assert_eq!(
-            plain(&set_rows(&running_view(&replaced))),
+            plain(&Report::from(&running_view(&replaced))),
             "◇ updated api  ports 3000, 5173"
         );
         let cleared = ProcessChange::builder()
             .ports(Some(DeclaredPorts::default()))
             .build();
         assert_eq!(
-            plain(&set_rows(&running_view(&cleared))),
+            plain(&Report::from(&running_view(&cleared))),
             "◇ updated api  ports cleared"
         );
     }
@@ -625,7 +684,7 @@ mod tests {
             .changed(true)
             .running(true)
             .needs_restart(change.needs_restart())
-            .changes(change_words(change))
+            .changes(SetView::change_words(change))
             .build()
     }
 
@@ -642,10 +701,13 @@ mod tests {
             .changed(false)
             .running(true)
             .needs_restart(false)
-            .changes(change_words(&command))
+            .changes(SetView::change_words(&command))
             .build();
 
-        assert_eq!(plain(&set_rows(&view)), format!("◇ api  {NOTHING_CHANGED}"));
+        assert_eq!(
+            plain(&Report::from(&view)),
+            format!("◇ api  {NOTHING_CHANGED}")
+        );
         assert_eq!(serde_json::to_value(&view).unwrap()["changed"], false);
     }
 
@@ -658,7 +720,7 @@ mod tests {
             .autostart(Some(false))
             .build();
         assert_eq!(
-            plain(&set_rows(&running_view(&quiet))),
+            plain(&Report::from(&running_view(&quiet))),
             "◇ updated api  description cleared, autostart off"
         );
 
@@ -666,9 +728,9 @@ mod tests {
             .command(Some(CommandLine::try_new("bin/api --v2").unwrap()))
             .build();
         assert!(
-            plain(&set_rows(&running_view(&command))).contains("`muster restart 'api'`"),
+            plain(&Report::from(&running_view(&command))).contains("`muster restart 'api'`"),
             "{}",
-            plain(&set_rows(&running_view(&command)))
+            plain(&Report::from(&running_view(&command)))
         );
     }
 
@@ -680,9 +742,9 @@ mod tests {
             .build();
         let cleared = ProcessChange::builder().icon(FieldEdit::Clear).build();
 
-        assert_eq!(change_words(&set), vec!["icon"]);
+        assert_eq!(SetView::change_words(&set), vec!["icon"]);
         assert_eq!(
-            plain(&set_rows(&running_view(&cleared))),
+            plain(&Report::from(&running_view(&cleared))),
             "◇ updated api  icon cleared"
         );
     }
@@ -701,7 +763,7 @@ mod tests {
             .ready(FieldEdit::Clear)
             .build();
 
-        assert_eq!(change_words(&change), vec![
+        assert_eq!(SetView::change_words(&change), vec![
             "cwd cleared",
             "env PORT",
             "restart on-failure",

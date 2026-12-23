@@ -209,6 +209,7 @@ impl CliPorts for LocalPorts {
             .coordination(Arc::new(store.clone()))
             .mailbox(Arc::new(store.clone()))
             .ledger(Arc::new(store.clone()))
+            .trackers(Arc::new(store.clone()))
             .mail_flags(self.mail_flags())
             .mail_images(Arc::new(MailImageFiles::under(&state_dir()?)))
             .mail_waker(Arc::new(Self::waker(

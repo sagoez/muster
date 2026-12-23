@@ -16,6 +16,7 @@ mod service;
 mod session;
 mod stack;
 mod status;
+mod tracker;
 mod transfer;
 mod view;
 
@@ -35,5 +36,6 @@ pub use rows::*;
 pub use service::*;
 pub use session::*;
 pub use stack::*;
+pub use tracker::*;
 pub use transfer::*;
 pub use view::*;

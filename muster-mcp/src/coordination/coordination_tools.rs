@@ -309,7 +309,7 @@ impl MusterMcp {
             <needs-project> Returns the todo {id, title, status, deps, author, updated_at}, with you (the label \
             your writes carry) the first time."
     )]
-    pub(super) async fn todo_add(&self, Parameters(arg): Parameters<TodoAddArg>) -> ToolResult {
+    pub(crate) async fn todo_add(&self, Parameters(arg): Parameters<TodoAddArg>) -> ToolResult {
         let title = todo_title(arg.title())?;
         let deps = todo_deps(arg.deps().as_deref().unwrap_or_default())?;
         let me = self.identity.author();

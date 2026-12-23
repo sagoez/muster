@@ -14,6 +14,7 @@ use muster_client::OpenedState;
 use muster_domain::{
     config::SettingKey,
     constants::APP_NAME,
+    coordination::TrackerKind,
     process::{ProcessIcon, RestartPolicy, StopSignal},
     terminal_workspace::SplitDirection,
     value::{NameProblem, Pid, PositiveDuration, ProcessName, StopGrace, printable},
@@ -136,6 +137,9 @@ pub(super) static HOOK_SHELLS: LazyLock<Vec<String>> = LazyLock::new(variant_nam
 static SPLIT_DIRECTIONS: LazyLock<Vec<String>> = LazyLock::new(variant_names::<SplitDirection>);
 /// The agents `muster mcp add` accepts.
 static MCP_AGENTS: LazyLock<Vec<String>> = LazyLock::new(variant_names::<McpAgent>);
+/// The trackers `muster tracker connect` accepts.
+pub(crate) static TRACKER_KINDS: LazyLock<Vec<String>> =
+    LazyLock::new(variant_names::<TrackerKind>);
 /// What a pid argument takes.
 const PID_FORM: &str = "a process id above 1";
 

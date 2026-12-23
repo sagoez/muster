@@ -19,6 +19,7 @@ use crate::cli::{
     },
     hook::shell_report::ShellReport,
     status::PsShape,
+    tracker::tracker_run::TrackerRun,
     transfer::{export::ExportRun, import::ImportFlags},
 };
 
@@ -138,6 +139,7 @@ impl Dispatcher<'_> {
                     .store(store)
                     .project(root)
                     .author(&Author::human())
+                    .trackers(store)
                     .build()
                     .run(command, limit, cursor.as_deref())
             }),
@@ -213,6 +215,15 @@ impl Dispatcher<'_> {
                     .build()
                     .run()
             }),
+            Some(Command::Tracker { command, json }) => {
+                self.with_root(json, CommandName::Tracker, |store, root| {
+                    TrackerRun::builder()
+                        .store(store)
+                        .project(root)
+                        .build()
+                        .run(command)
+                })
+            },
             Some(Command::Wakes { limit, json }) => Self::print_answer(
                 json,
                 CommandName::Wakes,

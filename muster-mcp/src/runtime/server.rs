@@ -136,6 +136,7 @@ impl MusterMcp {
                     + Self::coordination_router()
                     + Self::mail_router()
                     + Self::ledger_router()
+                    + Self::tracker_router()
                     + Self::config_router()
                     + Self::project_router(),
             )),

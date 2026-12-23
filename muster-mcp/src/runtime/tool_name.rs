@@ -159,12 +159,21 @@ pub enum ToolName {
     /// Deletes a todo.
     #[strum(serialize = "todo_delete")]
     TodoDelete,
+    /// Links a todo to a tracker's issue.
+    #[strum(serialize = "todo_link")]
+    TodoLink,
     /// Lists the todos, what is left to do.
     #[strum(serialize = "todo_list", props(loaded_up_front = true))]
     TodoList,
+    /// Unlinks a todo from its issue.
+    #[strum(serialize = "todo_unlink")]
+    TodoUnlink,
     /// Changes a todo.
     #[strum(serialize = "todo_update")]
     TodoUpdate,
+    /// Shows where the ledger is sent.
+    #[strum(serialize = "tracker_status")]
+    TrackerStatus,
 }
 
 impl ToolName {

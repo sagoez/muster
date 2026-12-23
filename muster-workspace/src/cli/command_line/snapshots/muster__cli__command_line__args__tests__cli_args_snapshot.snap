@@ -41,6 +41,7 @@ Agents and coordination:
   lock          List agents' locks, or release one
   message       List the messages agents sent each other, or send one
   ledger        Show what agents recorded about their work
+  tracker       Show or change where the ledger is sent
   worktrees     List git worktrees and whether each can be removed
   wakes         Show how recent wakes of agents' mail went
   coordination  Export or restore the shared coordination state
@@ -651,6 +652,8 @@ Usage: muster todo [OPTIONS] [COMMAND]
 Commands:
   add     Add a new pending todo
   status  Set a todo's status: pending, in-progress, or done
+  link    Link a todo to an issue, whose comments its ledger entries become
+  unlink  Unlink a todo from its issue; comments already sent stay
   rm      Delete a todo by id
   help    Print this message or the help of the given subcommand(s)
 
@@ -688,6 +691,35 @@ Arguments:
 
 Options:
       --force              Change it even though an agent holds it
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help
+
+
+$ muster todo link -h
+Link a todo to an issue, whose comments its ledger entries become
+
+Usage: muster todo link [OPTIONS] <ID> <ISSUE>
+
+Arguments:
+  <ID>     Todo id
+  <ISSUE>  The key of an existing issue, such as ENG-123
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster todo unlink -h
+Unlink a todo from its issue; comments already sent stay
+
+Usage: muster todo unlink [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Todo id
+
+Options:
   -p, --project <PROJECT>  The project to act on, by name or folder
       --json               Print the result as JSON
   -h, --help               Print help
@@ -873,6 +905,61 @@ Options:
       --kind <KIND>        List only entries of this kind: intent, status, decision or handover
       --limit <LIMIT>      Entries one page lists [default: 50]
       --cursor <CURSOR>    List from after this cursor, the one an earlier page printed
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster tracker -h
+Show or change where the ledger is sent
+
+Usage: muster tracker [OPTIONS] [COMMAND]
+
+Commands:
+  connect     Send this project's ledger to a tracker, for the todos linked to its issues
+  resume      Send again after a pause, once its cause is fixed
+  disconnect  Stop sending the ledger, and unlink every todo
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help (see more with '--help')
+
+
+$ muster tracker connect -h
+Send this project's ledger to a tracker, for the todos linked to its issues
+
+Usage: muster tracker connect [OPTIONS] --team <TEAM> --token-command <TOKEN_COMMAND> <KIND>
+
+Arguments:
+  <KIND>  The tracker [possible values: linear]
+
+Options:
+  -p, --project <PROJECT>              The project to act on, by name or folder
+      --team <TEAM>                    The team whose issues todos may be linked to, by the key its issues start with, such as ENG
+      --token-command <TOKEN_COMMAND>  The shell command that prints the tracker's API token
+      --json                           Print the result as JSON
+  -h, --help                           Print help (see more with '--help')
+
+
+$ muster tracker resume -h
+Send again after a pause, once its cause is fixed
+
+Usage: muster tracker resume [OPTIONS]
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
+      --json               Print the result as JSON
+  -h, --help               Print help
+
+
+$ muster tracker disconnect -h
+Stop sending the ledger, and unlink every todo
+
+Usage: muster tracker disconnect [OPTIONS]
+
+Options:
+  -p, --project <PROJECT>  The project to act on, by name or folder
       --json               Print the result as JSON
   -h, --help               Print help (see more with '--help')
 

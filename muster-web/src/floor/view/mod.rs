@@ -7,6 +7,7 @@ mod face_view;
 mod floor_view;
 mod ledger_entry_view;
 mod ledger_view;
+mod link_view;
 mod mail_view;
 mod mark;
 mod next_step;

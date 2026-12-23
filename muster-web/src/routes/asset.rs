@@ -143,7 +143,7 @@ mod tests {
     };
 
     use muster_domain::{
-        coordination::{LedgerKind, TodoStatus},
+        coordination::{LedgerKind, TodoStatus, TrackerKind},
         process::ProcessIcon,
     };
     use strum::IntoEnumIterator;
@@ -347,15 +347,16 @@ mod tests {
         }
     }
 
-    /// The page has a word for every kind of ledger entry and every standing
-    /// of a todo.
+    /// The page has a word for every kind of ledger entry, every standing of
+    /// a todo and every tracker.
     #[test]
     fn the_ledger_page_names_every_kind_and_status() {
         let (_, ledger) = asset(LEDGER_MODULE).unwrap();
         let ledger = str::from_utf8(ledger).unwrap();
         let kinds = LedgerKind::iter().map(|kind| kind.to_string());
         let statuses = TodoStatus::iter().map(|status| status.to_string());
-        for name in kinds.chain(statuses) {
+        let trackers = TrackerKind::iter().map(|kind| kind.to_string());
+        for name in kinds.chain(statuses).chain(trackers) {
             let entry = format!("\n  \"{name}\": \"");
             assert!(ledger.contains(&entry), "{LEDGER_MODULE} lacks {name}");
         }

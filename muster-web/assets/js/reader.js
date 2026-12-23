@@ -43,8 +43,8 @@ function Row({ entry, current, time, onOpen }) {
   return html`<button type="button" class="row" aria-current=${current ? "true" : undefined} onClick=${onOpen}>
     <span class="who"><${AuthorMark} author=${entry.author} /></span>
     <span class="about">
-      <span class="top"><b>${entry.title}</b><small>${ago(entry.at, time)}</small></span>
-      <span class="line">${entry.tag && html`<span class="tag" data-tag=${entry.tag.id}>${entry.tag.word}</span>`}${entry.line}</span>
+      <span class="top"><b>${entry.title}</b>${entry.at !== null && html`<small>${ago(entry.at, time)}</small>`}</span>
+      <span class="line">${entry.tag && html`<span class="tag" data-tag=${entry.tag.id}>${entry.tag.word}</span>`}${entry.issue && html`<span class="tag" data-tag="issue">${entry.issue}</span>`}${entry.line}</span>
     </span>
   </button>`;
 }

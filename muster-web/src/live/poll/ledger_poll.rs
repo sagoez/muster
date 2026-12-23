@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
+use muster_client::TrackerView;
 use muster_domain::{
-    coordination::{LedgerEntry, Todo, TodoId},
+    coordination::{LedgerEntry, LinkedThread, Todo, TodoId},
     port::LocalState,
     project::Project,
     value::ProjectRoot,
@@ -13,8 +14,9 @@ use crate::{
 };
 
 /// The newest [`VIEW_LEDGER_MAX`] entries of `project`'s ledger, whether more
-/// are kept, and the todos that name their threads. An entry that does not
-/// read is left out. None while the ledger or a todo cannot be looked up, so
+/// are kept, the tracker it is sent to with the todos linked there, and the
+/// todos that name each thread. An entry that does not
+/// read is left out. None while the ledger, the tracker or a todo cannot be looked up, so
 /// the last good reading stands.
 pub fn read_ledger(store: &dyn LocalState, project: &Project) -> Option<HubEvent> {
     let rows = store
@@ -26,27 +28,33 @@ pub fn read_ledger(store: &dyn LocalState, project: &Project) -> Option<HubEvent
         .take(VIEW_LEDGER_MAX)
         .filter_map(Result::ok)
         .collect();
-    let threads = read_threads(store, project.root(), &entries)?;
+    let tracker = store.tracker(project.root()).ok()?;
+    let links = store.linked_threads(project.root()).ok()?;
+    let threads = read_threads(store, project.root(), &entries, &links)?;
     Some(HubEvent::Ledger(
         LedgerReading::builder()
             .root(project.root().clone())
             .entries(entries)
             .threads(threads)
             .more(more)
+            .tracker(tracker.as_ref().map(TrackerView::from))
+            .links(links)
             .build(),
     ))
 }
 
-/// The todo of each thread of `entries`, none for one deleted; a todo that
+/// The todo of each thread of `entries` and `links`, none for one deleted; a todo that
 /// does not read is left out. None when one cannot be looked up.
 fn read_threads(
     store: &dyn LocalState,
     root: &ProjectRoot,
     entries: &[LedgerEntry],
+    links: &[LinkedThread],
 ) -> Option<HashMap<TodoId, Option<Todo>>> {
     let ids: HashSet<&TodoId> = entries
         .iter()
         .filter_map(|entry| entry.todo().as_ref())
+        .chain(links.iter().map(|linked| linked.link().todo()))
         .collect();
     ids.into_iter()
         .filter_map(|id| match store.todo(root, id) {
@@ -64,9 +72,10 @@ mod tests {
 
     use muster_domain::{
         coordination::{
-            AgentId, Author, LedgerDetail, LedgerKind, NewLedgerEntry, NewTodoTitle, TodoDeps,
+            AgentId, Author, IssueKey, LedgerDetail, LedgerKind, NewLedgerEntry, NewTodoTitle,
+            TeamKey, TodoDeps, TokenCommand, TrackerConnection, TrackerKind,
         },
-        port::{CoordinationStore, Ledger, ProjectStore, StackStore},
+        port::{CoordinationStore, Ledger, ProjectStore, StackStore, TrackerStore},
     };
     use muster_store::{
         SqliteStore,
@@ -131,5 +140,36 @@ mod tests {
         assert!(reading.threads()[&good].is_some());
         assert!(reading.threads()[&gone].is_none());
         assert!(!reading.threads().contains_key(&bad));
+    }
+
+    /// A linked todo is read and named though nothing was recorded on it.
+    #[test]
+    fn a_linked_todo_is_read_without_an_entry() {
+        let (store, scratch) = fresh_store();
+        let project = project(&store, scratch.path());
+        let linked = thread(&store, project.root(), "port the store");
+        store
+            .connect_tracker(
+                project.root(),
+                &TrackerConnection::builder()
+                    .kind(TrackerKind::Linear)
+                    .team(TeamKey::try_new("ENG").unwrap())
+                    .token_command(TokenCommand::try_new("true").unwrap())
+                    .paused(None)
+                    .build(),
+            )
+            .unwrap();
+        store
+            .link_issue(
+                project.root(),
+                &linked,
+                &IssueKey::try_new("ENG-1").unwrap(),
+            )
+            .unwrap();
+        let links = store.linked_threads(project.root()).unwrap();
+
+        let threads = read_threads(&store, project.root(), &[], &links).unwrap();
+
+        assert!(threads[&linked].is_some());
     }
 }

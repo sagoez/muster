@@ -178,7 +178,8 @@ pub trait CoordinationStore {
     /// with one another agent holds what `held` says. Answers what it came
     /// to, checked and removed in one transaction, with the notices stored, as
     /// [`Self::update_todo`] stores them, for its waiters and for those of
-    /// todos its removal made claimable.
+    /// todos its removal made claimable. A notice to its own waiters that
+    /// cannot be stored is lost, as their waits go with the todo.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.

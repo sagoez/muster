@@ -173,6 +173,22 @@ pub enum ToolError {
         /// Until the lease lapses.
         expires_in_s: u64,
     },
+    /// The todo is done, so there is nothing to wait for.
+    #[error("todo '{0}' is done; there is nothing to wait for")]
+    TodoDone(String),
+    /// The caller already waits on as many todos as it may.
+    #[error(
+        "you already wait on {most} todos, the most one agent may; cancel one with {tool} \
+         {cancel}=true first"
+    )]
+    TooManyWaits {
+        /// The most todos one agent may wait on.
+        most: usize,
+        /// The tool that waits.
+        tool: ToolName,
+        /// The argument that stops a wait.
+        cancel: ArgField,
+    },
     /// A key-value key was blank.
     #[error("'{0}' is not a valid key")]
     InvalidKvKey(String),
@@ -278,7 +294,9 @@ impl ToolError {
                 why: RefusedFolder::HoldsProject(_) | RefusedFolder::InsideProject(_),
                 ..
             }
-            | Self::HeldByOther { .. } => FailureKind::Conflict,
+            | Self::HeldByOther { .. }
+            | Self::TodoDone(_)
+            | Self::TooManyWaits { .. } => FailureKind::Conflict,
             Self::Unregistrable { .. }
             | Self::InvalidProject(_)
             | Self::OutsideBase { .. }
@@ -332,6 +350,8 @@ impl ToolError {
             | Self::InvalidTodoTitle(_)
             | Self::InvalidTodoId(_)
             | Self::HeldByOther { .. }
+            | Self::TodoDone(_)
+            | Self::TooManyWaits { .. }
             | Self::InvalidKvKey(_)
             | Self::StackEditsReadOnly(_)
             | Self::SettingNotForAgents(_)
@@ -339,5 +359,28 @@ impl ToolError {
             | Self::NotOpened { .. } => Vec::new(),
         };
         names.into_iter().take(MAX_CANDIDATES).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_domain::coordination::TODO_WAITS_MAX;
+
+    use super::*;
+
+    /// A full refusal names the call that ends a wait.
+    #[test]
+    fn too_many_waits_names_the_cancel_call() {
+        let refusal = ToolError::TooManyWaits {
+            most: TODO_WAITS_MAX,
+            tool: ToolName::TodoWait,
+            cancel: ArgField::Cancel,
+        };
+
+        assert!(
+            refusal
+                .to_string()
+                .ends_with("cancel one with todo_wait cancel=true first")
+        );
     }
 }

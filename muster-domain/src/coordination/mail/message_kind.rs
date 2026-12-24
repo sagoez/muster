@@ -9,7 +9,7 @@ pub enum MessageKind {
     Mail,
     /// A todo the recipient waits on became claimable.
     TodoReady,
-    /// A todo the recipient waits on was deleted.
+    /// A todo the recipient waits on was finished or deleted.
     TodoGone,
 }
 

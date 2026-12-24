@@ -15,6 +15,7 @@ all green
       "broadcast": false,
       "from": "human",
       "id": "1",
+      "kind": "mail",
       "sent_at": "<time>",
       "to": "bob"
     },
@@ -23,6 +24,7 @@ all green
       "broadcast": false,
       "from": "human",
       "id": "2",
+      "kind": "mail",
       "sent_at": "<time>",
       "to": "bob"
     }

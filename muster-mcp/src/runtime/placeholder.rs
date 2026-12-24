@@ -11,7 +11,7 @@ use muster_domain::{
         LOCK_TTL_DEFAULT, LOCK_TTL_MAX, LOCKS_PER_SESSION_MAX, LedgerKind, MAIL_IMAGE_MAX_MIB,
         MAIL_WAITING_MAX, MESSAGE_BODY_MAX_BYTES, MESSAGE_RETENTION, NOTE_BODY_MAX_CHARS,
         NOTE_KEY_MAX_CHARS, TODO_DEPS_MAX, TODO_LEASE_DEFAULT, TODO_LEASE_MAX,
-        TODO_TITLE_MAX_CHARS, TodoStatus,
+        TODO_TITLE_MAX_CHARS, TODO_WAITS_MAX, TodoStatus,
     },
     process::{ProcessIcon, RestartPolicy, StopSignal},
     terminal_workspace::{MIN_HALF_COLS, SplitDirection},
@@ -105,6 +105,8 @@ pub(super) enum Placeholder {
     TodoTitleMaxChars,
     /// The most dependencies a todo names.
     TodoDepsMax,
+    /// The most todos one agent waits on.
+    TodoWaitsMax,
     /// The longest command.
     CommandMaxChars,
     /// The longest process description.
@@ -204,6 +206,7 @@ impl Placeholder {
             Self::KvValueMaxChars => KV_VALUE_MAX_CHARS.to_string(),
             Self::TodoTitleMaxChars => TODO_TITLE_MAX_CHARS.to_string(),
             Self::TodoDepsMax => TODO_DEPS_MAX.to_string(),
+            Self::TodoWaitsMax => TODO_WAITS_MAX.to_string(),
             Self::CommandMaxChars => COMMAND_MAX_CHARS.to_string(),
             Self::DescriptionMaxChars => DESCRIPTION_MAX_CHARS.to_string(),
             Self::LockNameMaxChars => LOCK_NAME_MAX_CHARS.to_string(),

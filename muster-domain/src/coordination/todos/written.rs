@@ -23,4 +23,19 @@ impl<T> Written<T> {
             notices: Vec::new(),
         }
     }
+
+    /// The same notices with `outcome` made into another value.
+    #[must_use]
+    pub fn map<U>(self, change: impl FnOnce(T) -> U) -> Written<U> {
+        Written {
+            outcome: change(self.outcome),
+            notices: self.notices,
+        }
+    }
+
+    /// What the write itself came to, its notices dropped.
+    #[must_use]
+    pub fn into_outcome(self) -> T {
+        self.outcome
+    }
 }

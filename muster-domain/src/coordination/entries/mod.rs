@@ -2,6 +2,7 @@
 
 mod entry_page;
 mod entry_position;
+mod imported_entries;
 mod kv;
 mod kv_key;
 mod kv_value;
@@ -14,6 +15,7 @@ mod scratchpad_key;
 
 pub use entry_page::*;
 pub use entry_position::*;
+pub use imported_entries::*;
 pub use kv::*;
 pub use kv_key::*;
 pub use kv_value::*;

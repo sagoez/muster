@@ -3,7 +3,9 @@
 use std::fs;
 
 use muster_domain::{
-    coordination::{Author, NewTodoTitle, Todo, TodoChange, TodoDeps, TodoId, TodoStatus},
+    coordination::{
+        Author, ImportedEntries, NewTodoTitle, Todo, TodoChange, TodoDeps, TodoId, TodoStatus,
+    },
     port::{CoordinationStore, StackStore},
     value::ProjectRoot,
 };
@@ -33,6 +35,37 @@ pub fn status(status: TodoStatus, force: bool) -> TodoChange {
         .title(None)
         .status(Some(status))
         .force(force)
+        .build()
+}
+
+/// A forced change that sets only the title, to `title`.
+pub fn retitle(title: &str) -> TodoChange {
+    TodoChange::builder()
+        .title(Some(NewTodoTitle::try_new(title).unwrap()))
+        .status(None)
+        .force(true)
+        .build()
+}
+
+/// `todo` as an export taken once it was done would hold it.
+pub fn finished(todo: &Todo) -> Todo {
+    Todo::builder()
+        .id(todo.id().clone())
+        .title(todo.title().clone())
+        .status(TodoStatus::Done)
+        .deps(todo.deps().clone())
+        .claim(None)
+        .author(todo.author().clone())
+        .updated_at(*todo.updated_at())
+        .build()
+}
+
+/// An import of `todos` alone.
+pub fn imported(todos: Vec<Todo>) -> ImportedEntries {
+    ImportedEntries::builder()
+        .scratchpads(Vec::new())
+        .todos(todos)
+        .values(Vec::new())
         .build()
 }
 

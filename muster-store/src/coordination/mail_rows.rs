@@ -43,8 +43,13 @@ VALUES (:sender, :recipient, :project, :body, :kind, :audience, :now) RETURNING 
 const AGENT_SEEN: &str = "SELECT pane, pane_server FROM agents WHERE name = :name";
 /// Drops every message sent before `:cut`.
 const DROP_AGED_MESSAGES: &str = "DELETE FROM messages WHERE sent_at < :cut";
-/// Drops every agent last seen before `:cut`, answering each one's name.
-const DROP_AGED_AGENTS: &str = "DELETE FROM agents WHERE seen_at < :cut RETURNING name";
+/// Drops every wait last asked before `:cut`.
+const DROP_AGED_WAITS: &str = "DELETE FROM todo_waiters WHERE since < :cut";
+/// Drops every agent last seen before `:cut` that waits on no todo,
+/// answering each one's name.
+const DROP_AGED_AGENTS: &str = "\
+DELETE FROM agents WHERE seen_at < :cut \
+  AND name NOT IN (SELECT agent FROM todo_waiters) RETURNING name";
 /// Drops every message but the newest `:keep`.
 const KEEP_NEWEST: &str = "\
 DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY id DESC LIMIT :keep)";
@@ -75,11 +80,11 @@ const ANY_UNDELIVERED: &str = "\
 SELECT EXISTS (SELECT 1 FROM messages m WHERE m.recipient = :recipient \
   AND m.sent_at >= :kept_since \
   AND m.id > coalesce((SELECT delivered_up_to FROM agents WHERE name = :recipient), 0))";
-/// How many messages to `:recipient` sent at or after `:kept_since` lie past
-/// how far it was delivered, counting at most `:cap`.
+/// How many messages of kind `:mail` to `:recipient` sent at or after
+/// `:kept_since` lie past how far it was delivered, counting at most `:cap`.
 const COUNT_UNDELIVERED: &str = "\
 SELECT count(*) FROM (SELECT 1 FROM messages m WHERE m.recipient = :recipient \
-  AND m.sent_at >= :kept_since \
+  AND m.kind = :mail AND m.sent_at >= :kept_since \
   AND m.id > coalesce((SELECT delivered_up_to FROM agents WHERE name = :recipient), 0) \
   LIMIT :cap)";
 /// Records `:name` as seen at `:now` in `:project`, keeping the project it
@@ -282,6 +287,7 @@ impl<'a> MailRows<'a> {
         self.conn
             .execute(DROP_AGED_MESSAGES, cut)
             .map_err(StoreError::sqlite)?;
+        self.drop_aged_waits(now)?;
         let names: Vec<String> = self
             .conn
             .prepare(DROP_AGED_AGENTS)
@@ -303,6 +309,20 @@ impl<'a> MailRows<'a> {
             .collect())
     }
 
+    /// Drops every wait last asked before [`MESSAGE_RETENTION`] ago.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the waits cannot be written.
+    pub(crate) fn drop_aged_waits(&self, now: EpochSeconds) -> Result<(), ConfigError> {
+        self.conn
+            .execute(
+                DROP_AGED_WAITS,
+                named_params! { ":cut": Self::kept_since(now) },
+            )
+            .map_err(StoreError::sqlite)?;
+        Ok(())
+    }
+
     /// Refuses mail for `recipient` once [`MAIL_WAITING_MAX`] messages kept at
     /// `now` wait for it undelivered.
     ///
@@ -318,6 +338,7 @@ impl<'a> MailRows<'a> {
                     ":recipient": recipient.as_ref(),
                     ":kept_since": Self::kept_since(now),
                     ":cap": MAIL_WAITING_MAX.bound(),
+                    ":mail": MessageKind::Mail.to_string(),
                 },
                 |row| row.get(0),
             )

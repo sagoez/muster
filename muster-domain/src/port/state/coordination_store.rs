@@ -1,10 +1,11 @@
 use crate::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Claim, EntryPage, EntryPosition, HeldTodo, KeyValue, KvKey, KvValue, Lock,
-        LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl, NewTodoTitle, NoteBody,
-        NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId, Todo, TodoChange,
-        TodoDeletion, TodoDeps, TodoId, TodoLease, TodoUpdate, TodoWait, WaitAction, Written,
+        AgentId, Author, Claim, EntryPage, EntryPosition, HeldTodo, ImportedEntries, KeyValue,
+        KvKey, KvValue, Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl,
+        NewTodoTitle, NoteBody, NoteHeader, NotePreview, Scratchpad, ScratchpadKey, SessionId,
+        Todo, TodoChange, TodoDeletion, TodoDeps, TodoId, TodoLease, TodoUpdate, TodoWait,
+        WaitAction, Written,
     },
     value::ProjectRoot,
 };
@@ -178,7 +179,8 @@ pub trait CoordinationStore {
     /// with one another agent holds what `held` says. Answers what it came
     /// to, checked and removed in one transaction, with the notices stored, as
     /// [`Self::update_todo`] stores them, for its waiters and for those of
-    /// todos its removal made claimable.
+    /// todos its removal made claimable. A notice to its own waiters that
+    /// cannot be stored is lost, as their waits go with the todo.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.
@@ -194,7 +196,8 @@ pub trait CoordinationStore {
     /// `project`, as `action` says. Registering runs in one transaction with
     /// todo writes, so a todo claimable as it asks is answered ready and
     /// nothing is stored, and one that is not is told by the write that
-    /// makes it so.
+    /// makes it so; one the agent holds itself is refused. Either action
+    /// answers missing when no todo has `id`.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the store cannot be read or written.
@@ -314,19 +317,20 @@ pub trait CoordinationStore {
     /// Returns a [`ConfigError`] if the store cannot be read or parsed.
     fn locks(&self, project: &ProjectRoot) -> Result<Vec<Lock>, ConfigError>;
 
-    /// Restores entries into `project` exactly as given - preserving each entry's
-    /// id, author, and timestamp rather than stamping fresh ones - so a snapshot
-    /// round-trips faithfully and todo dependencies keep pointing at real ids.
-    /// Entries merge: one sharing a key or id replaces what is there, and entries
-    /// absent from the snapshot are left alone. All-or-nothing.
+    /// Restores `entries` into `project` exactly as given - preserving each
+    /// entry's id, author, and timestamp rather than stamping fresh ones - so a
+    /// snapshot round-trips faithfully and todo dependencies keep pointing at
+    /// real ids. Entries merge: one sharing a key or id replaces what is there,
+    /// and entries absent from the snapshot are left alone. All-or-nothing.
+    /// The agents waiting on todos the import finished or made claimable are
+    /// told in the same transaction, as by `me`, as a todo change tells them.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the entries cannot be written.
     fn import(
         &self,
         project: &ProjectRoot,
-        scratchpads: &[Scratchpad],
-        todos: &[Todo],
-        values: &[KeyValue],
-    ) -> Result<(), ConfigError>;
+        me: &Author,
+        entries: &ImportedEntries,
+    ) -> Result<Written<()>, ConfigError>;
 }

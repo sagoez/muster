@@ -12,7 +12,7 @@ use muster_domain::{
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
-use super::{DATABASE_FILE, SqliteStore};
+use super::{DATABASE_FILE, SqliteStore, sqlite_store::BUSY_TIMEOUT};
 
 /// The state folder a test database lives in, under its scratch directory.
 const STATE_DIR: &str = "state";
@@ -57,6 +57,16 @@ pub fn corrupt_todo(path: &Path, id: &TodoId) {
 /// Where [`fresh_store`] keeps its database inside `scratch`.
 pub fn database(scratch: &TempDir) -> PathBuf {
     scratch.path().join(STATE_DIR).join(DATABASE_FILE)
+}
+
+/// A connection holding the write lock of the database at `database`, so
+/// every write waits until it is dropped. It waits its turn for the lock as
+/// a store does.
+pub fn hold_writes(database: &Path) -> Connection {
+    let holder = Connection::open(database).unwrap();
+    holder.busy_timeout(BUSY_TIMEOUT).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    holder
 }
 
 /// A store over a new database in a scratch directory, which also holds any

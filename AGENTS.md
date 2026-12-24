@@ -232,8 +232,8 @@ What each part does:
 - **Driven adapters** - `muster-tracker` (`Trackers` over Linear's and Jira Cloud's APIs and
   `TokenSource` over the shell), `muster-store` (one `SqliteStore` implements
   every store port; its schema holds the `process_ports` table of declared
-  ports, the `process_after` table of each process's start order and the
-  `idle_stop_*` columns of `settings` and `projects`), `muster-terminal` (the
+  ports, the `process_after` table of each process's start order, the
+  `todo_waiters` table of the agents waiting on todos and the `idle_stop_*` columns of `settings` and `projects`), `muster-terminal` (the
   VT emulator, keyboard tracker and log line renderer), `muster-herdr` (the
   `TerminalWorkspace` and `MailWaker` ports over the herdr CLI, each call
   bounded and its child killed and reaped), and in `muster-workspace`:
@@ -717,7 +717,9 @@ pub use state::*;
   bounded wait goes to a helper thread whose result comes back as an event.
 - The only async runtime is the one `rmcp` needs inside `muster mcp`. It is
   shut down in the background once the client disconnects, so a tool call
-  still blocking never keeps the server alive.
+  still blocking never keeps the server alive; the server then waits up
+  to 5 seconds for the todo writes still running and the notice wakes
+  they started.
 - Every vte parser goes through `BoundedParser`, which drops a sequence that
   runs past `MAX_PENDING_BYTES` without dispatching, so no child can grow a
   parser's buffer without bound. The one exception is the emulator's own

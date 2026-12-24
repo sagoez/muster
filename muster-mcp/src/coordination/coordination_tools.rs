@@ -403,34 +403,36 @@ impl MusterMcp {
             .force(arg.force().unwrap_or(false))
             .build();
         let me = self.identity.author();
-        let updated = self
+        let written = self
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let store = deps.coordination().as_ref();
                 let written = store.update_todo(project.root(), &me, &id, &change)?;
-                deps.mail_room()
-                    .announce(written.notices(), deps.mail_waker().as_ref());
-                match written.outcome().clone() {
+                deps.announce(written.notices());
+                Ok(written.map(|outcome| match outcome {
                     TodoUpdate::Updated(todo) => Ok(todo),
                     TodoUpdate::HeldBy { owner, expires_in } => {
                         Err(ToolError::todo_held(&id, &owner, expires_in))
                     },
                     TodoUpdate::Missing => Err(unknown_todo(store, project.root(), &id)),
-                }
+                }))
             })
             .await?;
+        let updated = written.into_outcome()?;
         structured(&self.introduced(TodoView::at(&updated, epoch_now())))
     }
 
     /// Waits on a todo until it can be claimed.
     #[tool(
         description = "Ask muster to message you when a todo you cannot start yet becomes \
-            claimable: its dependencies done and no one holding it. Takes id, and cancel=true to \
+            claimable: its dependencies done and no one holding it, as the todo change that makes it \
+            so finds it (a lease that runs out is told at the next todo change). Takes id, and cancel=true to \
             stop waiting. Returns {waiting, ready, todo}; ready is true when it is claimable now, \
             and then nothing is stored. The message arrives once, like mail, and wakes you; it \
             does not claim the todo, so claim it with todo_claim, as another waiter may take it \
-            first. A todo finished or deleted while you wait is told too. At most \
-            <todo-waits-max> waits per agent; a done todo is refused."
+            first. A todo finished or deleted while you wait is told too. A wait lasts <message-retention-days> days; \
+            asking again renews it. At most <todo-waits-max> waits per agent; a done todo is \
+            refused."
     )]
     pub(super) async fn todo_wait(&self, Parameters(arg): Parameters<TodoWaitArg>) -> ToolResult {
         let id = ArgField::Id.todo_id(arg.id())?;
@@ -440,21 +442,26 @@ impl MusterMcp {
             WaitAction::Register
         };
         let me = self.identity.agent_id();
-        let wait = self
+        let view = self
             .blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let store = deps.coordination().as_ref();
+                let now = epoch_now();
                 match store.wait_for_todo(project.root(), &me, &id, action)? {
                     TodoWait::Missing => Err(unknown_todo(store, project.root(), &id)),
-                    TodoWait::Done(_) => Err(ToolError::TodoDone(id.to_string())),
-                    TodoWait::Full => Err(ToolError::TooManyWaits(TODO_WAITS_MAX)),
-                    wait @ (TodoWait::Waiting(_)
-                    | TodoWait::Ready(_)
-                    | TodoWait::Cancelled { .. }) => Ok(wait),
+                    TodoWait::Done => Err(ToolError::TodoDone(id.to_string())),
+                    TodoWait::Full => Err(ToolError::TooManyWaits {
+                        most: TODO_WAITS_MAX,
+                        tool: ToolName::TodoWait,
+                        cancel: ArgField::Cancel,
+                    }),
+                    TodoWait::Waiting(todo) => Ok(WaitView::now_waiting(&todo, now)),
+                    TodoWait::Ready(todo) => Ok(WaitView::now_ready(&todo, now)),
+                    TodoWait::Cancelled { .. } => Ok(WaitView::cancelled()),
                 }
             })
             .await?;
-        structured(&self.introduced(WaitView::of(&wait, epoch_now())))
+        structured(&self.introduced(view))
     }
 
     /// Deletes a todo.
@@ -470,25 +477,25 @@ impl MusterMcp {
         let id = ArgField::Id.todo_id(arg.id())?;
         let held = HeldTodo::from_force(arg.force().unwrap_or(false));
         let me = self.identity.author();
-        let deleted = {
+        let written = {
             let id = id.clone();
             self.blocking(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let written = deps
                     .coordination()
                     .delete_todo(project.root(), &me, &id, held)?;
-                deps.mail_room()
-                    .announce(written.notices(), deps.mail_waker().as_ref());
-                match written.outcome().clone() {
+                deps.announce(written.notices());
+                Ok(written.map(|outcome| match outcome {
                     TodoDeletion::Deleted => Ok(true),
                     TodoDeletion::Missing => Ok(false),
                     TodoDeletion::HeldBy { owner, expires_in } => {
                         Err(ToolError::todo_held(&id, &owner, expires_in))
                     },
-                }
+                }))
             })
             .await?
         };
+        let deleted = written.into_outcome()?;
         structured(
             &TodoDeletedView::builder()
                 .id(id.to_string())
@@ -773,12 +780,16 @@ impl MusterMcp {
 
 #[cfg(test)]
 mod tests {
+    use std::{future, task::Poll};
+
     use muster_client::{LISTED_VALUE_CHARS, MAX_LIST_LIMIT};
     use muster_domain::{
         coordination::{AgentId, Author, LOCKS_PER_SESSION_MAX, Message, MessageKind},
         port::{CoordinationStore, Mailbox, ProjectStore},
         value::EpochSeconds,
     };
+    use muster_os::test_wait::wait_until;
+    use muster_store::test_support::hold_writes;
 
     use super::*;
     use crate::{
@@ -1117,18 +1128,19 @@ mod tests {
         added[ID].as_str().unwrap().to_string()
     }
 
+    /// The update marking the todo `id` done.
+    fn done(id: &str) -> Parameters<TodoUpdateArg> {
+        Parameters(
+            TodoUpdateArg::builder()
+                .id(id.to_string())
+                .status(Some("done".to_string()))
+                .build(),
+        )
+    }
+
     /// Marks the todo `id` done through `server`.
     async fn finish(server: &MusterMcp, id: &str) {
-        content(
-            server
-                .todo_update(Parameters(
-                    TodoUpdateArg::builder()
-                        .id(id.to_string())
-                        .status(Some("done".to_string()))
-                        .build(),
-                ))
-                .await,
-        );
+        content(server.todo_update(done(id)).await);
     }
 
     /// Has `server` wait on the todo `id`, answering its result.
@@ -1159,8 +1171,9 @@ mod tests {
         let fixture = fixture();
         register(&fixture);
         let waiter = server_as(&fixture, WAITER);
+        let runtime = runtime();
 
-        runtime().block_on(async {
+        runtime.block_on(async {
             let first = added(fixture.server(), "first", &[]).await;
             let second = added(fixture.server(), "second", &[]).await;
             let after = added(fixture.server(), "after", &[&first, &second]).await;
@@ -1176,7 +1189,32 @@ mod tests {
         let told = inbox(&fixture);
         assert_eq!(told.len(), 1);
         assert_eq!(*told[0].kind(), MessageKind::TodoReady);
-        assert_eq!(fixture.waker().woken().len(), 1);
+        wait_until("the waiter woken", || fixture.waker().woken().len() == 1);
+    }
+
+    /// A todo update dropped once its write has started still wakes the
+    /// waiters its write told.
+    #[test]
+    fn a_dropped_update_still_wakes_its_waiter() {
+        let fixture = fixture();
+        register(&fixture);
+        let waiter = server_as(&fixture, WAITER);
+        let runtime = runtime();
+
+        runtime.block_on(async {
+            let blocker = added(fixture.server(), "blocker", &[]).await;
+            let after = added(fixture.server(), "after", &[&blocker]).await;
+            waited(&waiter, &after).await;
+
+            let writes = hold_writes(&fixture.database());
+            let mut call = Box::pin(fixture.server().todo_update(done(&blocker)));
+            let first = future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+            assert!(first.is_pending());
+            drop(call);
+            drop(writes);
+        });
+
+        wait_until("the waiter woken", || fixture.waker().woken().len() == 1);
     }
 
     /// Waiting on a todo claimable already answers ready and stores no

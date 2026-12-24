@@ -1325,7 +1325,8 @@ An agent blocked on a todo calls `todo_wait` with its id instead of polling
 or asking the finishing agent to remember it. muster then sends it one
 message, a notice, when that todo can be claimed: it is pending, every
 dependency that still exists is done, and no one holds it. The notice names
-the todo and who made the change. It does not claim the todo: the agent
+the todo by its id, and who made the change; it never quotes the title,
+which any agent writes, since the notice is shown as muster's own words. It does not claim the todo: the agent
 claims it with `todo_claim`, and another waiter may take it first.
 
 - A todo claimable as the wait is asked answers `ready: true` and stores
@@ -1335,12 +1336,14 @@ claims it with `todo_claim`, and another waiter may take it first.
 - The notice is stored in the same transaction as the todo change, through
   `todo_update`, `todo_delete`, `muster todo status` or `muster todo rm`,
   inside a savepoint: if it cannot be stored, only it is undone, the change
-  succeeds and the wait stands for the next todo change in the project.
+  succeeds and the wait stands for the next todo change in the project,
+  unless the change deleted the waited todo, whose waits go with it.
   The waiting agent's flag is raised and it is woken after the change, as
   for any message.
 - Each wait tells once, then is gone. Waiting twice on one todo is one
-  wait; `cancel=true` stops it, and claiming the todo ends the claimer's
-  own wait.
+  wait; `cancel=true` stops it, a wait answered ready or refused as done
+  ends any it had, and claiming, taking or finishing the todo ends the
+  agent's own wait on it.
 
 | What happens | The waiters are told |
 |---|---|
@@ -1352,14 +1355,18 @@ claims it with `todo_claim`, and another waiter may take it first.
 | Several agents wait | each gets its own notice and wake; the first claim wins |
 
 A notice is a message of its kind, `todo-ready` or `todo-gone`, which
-`message_list` shows. Notices skip the 200-unread limit, since an agent
-waits on at most 32 todos at once, and age out with mail. The inbox hook
+`message_list` shows. Notices neither meet nor count toward the 200-unread
+limit, since each answers a wait the agent asked for itself, and age out
+with mail. The inbox hook
 shows them before the mail block, as muster's own lines rather than mail
 from another agent, so `mail-trust` does not govern them: each answers the
 agent's own `todo_wait` and asks nothing of it. A notice to an agent that
-is gone waits out the retention like mail, and its waits go when the
-mailbox forgets it. A lease that runs out is not a change, so a todo freed
-that way is told on the next todo change in its project. A todo is waited
+is gone waits out the retention like mail. A wait lasts the 7-day
+retention from when it was last asked, and asking again renews it, so
+an agent that ended leaves its waits behind for at most the retention: a
+new agent under its name is told them until then.
+A lease that runs out, or an import, is not a todo change, so a todo
+freed that way is told on the next todo change in its project. A todo is waited
 on only through MCP: `todo_wait` names the agent waiting, and the CLI is
 no agent.
 

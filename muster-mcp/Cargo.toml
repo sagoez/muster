@@ -35,6 +35,7 @@ testing = []
 [dev-dependencies]
 muster-client = { workspace = true, features = ["testing"] }
 muster-domain = { workspace = true, features = ["testing"] }
+muster-os = { workspace = true, features = ["testing"] }
 muster-store = { workspace = true, features = ["testing"] }
 insta = { workspace = true }
 rustix = { workspace = true }

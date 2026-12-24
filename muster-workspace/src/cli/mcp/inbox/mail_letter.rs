@@ -121,7 +121,7 @@ impl MailLetter {
             .partition(|message| message.kind().is_notice());
         let mut parts = Vec::new();
         if !notices.is_empty() {
-            parts.push(Self::notices(&notices));
+            parts.push(Self::notices(delivery, &notices));
         }
         if !mail.is_empty() {
             parts.push(Self::mail_block(delivery, &mail, trust, fence));
@@ -132,15 +132,29 @@ impl MailLetter {
         parts.join("\n")
     }
 
-    /// The notices, each on a line of its own under muster's words, their
-    /// bodies quoted.
-    fn notices(notices: &[&Message]) -> String {
+    /// The `notices` of `delivery`, each on a line of its own under
+    /// muster's words, their bodies quoted, marked when sent before the
+    /// recipient's session.
+    fn notices(delivery: &Delivery, notices: &[&Message]) -> String {
         let mut shown = Self::Notices.to_string();
         for notice in notices {
             let (body, _) = Rendering::Quoted.fitted(notice.body(), BODY_SHOWN_MAX_BYTES, 0);
             let _ = write!(shown, "\n{} {body}", Self::Bullet);
+            Self::write_project(&mut shown, notice);
+            if delivery.before_session(notice) {
+                let _ = write!(shown, " {}", Self::Earlier);
+            }
         }
         shown
+    }
+
+    /// Appends the folder of the project `message` was sent in to `line`,
+    /// if it names one.
+    fn write_project(line: &mut String, message: &Message) {
+        if let Some(project) = message.project() {
+            let folder = project.as_ref().to_string_lossy();
+            let _ = write!(line, " {} {}", Self::In, Self::folder_shown(&folder));
+        }
     }
 
     /// The `mail` of `delivery` inside a block fenced with `fence`, under
@@ -170,10 +184,7 @@ impl MailLetter {
     /// than the recipient's session, then its body quoted.
     fn message(message: &Message, earlier: bool) -> String {
         let mut line = format!("{} {}", Self::Sent, Credit(message.sender()));
-        if let Some(project) = message.project() {
-            let folder = project.as_ref().to_string_lossy();
-            let _ = write!(line, " {} {}", Self::In, Self::folder_shown(&folder));
-        }
+        Self::write_project(&mut line, message);
         let _ = write!(line, " {} {}", Self::At, message.sent_at().to_wire());
         if earlier {
             let _ = write!(line, " {}", Self::Earlier);
@@ -402,7 +413,9 @@ mod tests {
             .id(EntryPosition::try_new(3).unwrap())
             .sender(Author::agent("alice"))
             .recipient(AgentId::parse("bob").unwrap())
-            .project(None)
+            .project(Some(
+                ProjectRoot::try_new(format!("/{SHOP}").into()).unwrap(),
+            ))
             .body(MessageBody::try_new(body).unwrap())
             .audience(Audience::One)
             .kind(MessageKind::TodoReady)
@@ -443,6 +456,45 @@ mod tests {
         let block = letter.find(&MailLetter::Open.to_string()).unwrap();
         assert!(letter.find("todo t1").unwrap() < block, "{letter}");
         assert!(letter[block..].contains("hi"), "{letter}");
+    }
+
+    /// A notice sent before the recipient's session is marked as maybe
+    /// meant for an earlier agent under its name.
+    #[test]
+    fn a_notice_before_the_session_is_marked_earlier() {
+        let delivery = Delivery::builder()
+            .messages(vec![notice("todo t1 can be claimed now")])
+            .more(false)
+            .session_started(Some(EpochSeconds::new(SESSION_START_S)))
+            .build();
+
+        let letter = MailLetter::of(&delivery, MailTrust::Information, &Fence::fixed());
+
+        assert!(
+            letter.contains(&MailLetter::Earlier.to_string()),
+            "{letter}"
+        );
+    }
+
+    /// A notice names the project its todo is in.
+    #[test]
+    fn a_notice_names_its_project() {
+        let delivery = Delivery::builder()
+            .messages(vec![notice("todo t1 can be claimed now")])
+            .more(false)
+            .session_started(None)
+            .build();
+
+        let letter = MailLetter::of(&delivery, MailTrust::Information, &Fence::fixed());
+
+        assert!(
+            letter.contains(&format!(
+                "{} {}",
+                MailLetter::In,
+                MailLetter::folder_shown(&format!("/{SHOP}"))
+            )),
+            "{letter}"
+        );
     }
 
     /// Under peer trust the letter says to act as a teammate, and never

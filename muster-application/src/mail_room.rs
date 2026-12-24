@@ -125,8 +125,22 @@ impl MailRoom<'_> {
     /// Makes the notices a todo write stored known as [`Self::send`] makes
     /// a send known. Each is already stored, so nothing here can fail it.
     pub fn announce(&self, notices: &[Notice], waker: &dyn MailWaker) {
+        self.flag(notices);
+        self.wake_all(notices, waker);
+    }
+
+    /// Raises the flag of each notice's recipient that was seen, so its
+    /// hooks read the notice even if no wake follows.
+    pub fn flag(&self, notices: &[Notice]) {
         for notice in notices {
-            self.deliver(notice.recipient(), notice.sent(), waker);
+            self.raise(notice.recipient(), notice.sent());
+        }
+    }
+
+    /// Wakes each notice's recipient whose wake the notice claimed.
+    pub fn wake_all(&self, notices: &[Notice], waker: &dyn MailWaker) {
+        for notice in notices.iter().filter(|notice| notice.sent().claims_wake()) {
+            self.wake(notice.recipient(), notice.sent(), waker);
         }
     }
 
@@ -134,14 +148,20 @@ impl MailRoom<'_> {
     /// `recipient`'s when it was seen, and wakes it when `sent` claimed its
     /// wake, saying who that wake reached.
     fn deliver(&self, recipient: &AgentId, sent: &Sent, waker: &dyn MailWaker) -> Option<Woken> {
+        self.raise(recipient, sent);
+        sent.claims_wake()
+            .then(|| self.wake(recipient, sent, waker))
+    }
+
+    /// Lowers the flags of the agents `sent`'s pruning forgot and raises
+    /// `recipient`'s when it was seen.
+    fn raise(&self, recipient: &AgentId, sent: &Sent) {
         for agent in sent.forgotten() {
             self.flags.lower(agent);
         }
         if sent.recipient_seen() {
             self.flags.raise(recipient);
         }
-        sent.claims_wake()
-            .then(|| self.wake(recipient, sent, waker))
     }
 
     /// Has `waker` make the mail `sent` to `recipient` known, giving its
@@ -572,6 +592,25 @@ mod tests {
             .recipient(AgentId::parse("one").unwrap())
             .address(None)
             .build()]);
+    }
+
+    /// Flagging raises each seen recipient's flag and wakes no one; waking
+    /// then reaches only the recipient whose wake was claimed.
+    #[test]
+    fn flagging_wakes_no_one_and_waking_raises_no_flag() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = MailRoom::builder().mailbox(&mailbox).flags(&flags).build();
+        let waker = RecordingWaker::default();
+        let notices = [notice("one", 1, true, true), notice("two", 2, true, false)];
+
+        room.wake_all(&notices, &waker);
+        assert!(!flags.is_raised(&AgentId::parse("one").unwrap()));
+        assert_eq!(waker.woken().len(), 1);
+
+        room.flag(&notices);
+        assert!(flags.is_raised(&AgentId::parse("one").unwrap()));
+        assert!(flags.is_raised(&AgentId::parse("two").unwrap()));
+        assert_eq!(waker.woken().len(), 1);
     }
 
     /// A send to a name never seen wakes no one, since no agent holds it.

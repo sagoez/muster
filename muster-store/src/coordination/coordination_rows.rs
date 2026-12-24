@@ -7,7 +7,7 @@ use muster_domain::{
         KvValue, Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl,
         NewTodoTitle, NoteBody, NoteBodyBytes, NoteHeader, NotePreview, Scratchpad, ScratchpadKey,
         SessionId, Todo, TodoChange, TodoClaim, TodoDeletion, TodoDeps, TodoId, TodoLease,
-        TodoStatus, TodoTitle, TodoUpdate, TodoWait, WaitAction, Written,
+        TodoNoticeReason, TodoStatus, TodoTitle, TodoUpdate, TodoWait, WaitAction, Written,
     },
     port::CoordinationStore,
     value::{EpochSeconds, ProjectRoot},
@@ -18,7 +18,6 @@ use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use crate::{
     coordination::{
         lock_rows::LockRows,
-        notice_reason::NoticeReason,
         waiter_rows::{NoticeScope, WaiterRows},
     },
     sql::{AUTHOR, BindInteger, Field, FromRow, ReadRows},
@@ -717,8 +716,12 @@ impl CoordinationStore for SqliteStore {
             };
             entries.rewrite_todo(changed)?;
             let waiters = WaiterRows::new(conn, entries.project_id);
+            let taken = *changed.status() != TodoStatus::Pending;
+            if let (true, Some(agent)) = (taken, AgentId::of(me)) {
+                waiters.cancel(&agent, id)?;
+            }
             let scope = NoticeScope { by: me, now };
-            let notices = waiters.noticed(|waiters| waiters.notify_waiters(scope));
+            let notices = waiters.noticed(|waiters| waiters.notify_waiters(scope))?;
             Ok(Written::builder().outcome(update).notices(notices).build())
         })
     }
@@ -764,13 +767,13 @@ impl CoordinationStore for SqliteStore {
             }
             let waiters = WaiterRows::new(conn, entries.project_id);
             let scope = NoticeScope { by: me, now };
-            let mut notices =
-                waiters.noticed(|waiters| waiters.notify(scope, &todo, NoticeReason::Deleted));
+            let mut notices = waiters
+                .noticed(|waiters| waiters.notify(scope, &todo, TodoNoticeReason::Deleted))?;
             entries.delete_one(
                 "DELETE FROM todos WHERE project_id = ?1 AND id = ?2",
                 id.as_ref(),
             )?;
-            notices.extend(waiters.noticed(|waiters| waiters.notify_waiters(scope)));
+            notices.extend(waiters.noticed(|waiters| waiters.notify_waiters(scope))?);
             Ok(Written::builder()
                 .outcome(deletion)
                 .notices(notices)

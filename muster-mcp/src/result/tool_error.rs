@@ -176,6 +176,15 @@ pub enum ToolError {
     /// The todo is done, so there is nothing to wait for.
     #[error("todo '{0}' is done; there is nothing to wait for")]
     TodoDone(String),
+    /// The caller holds the todo itself, so a wait on it could only be told
+    /// of its own release.
+    #[error("you hold todo '{id}' yourself; release it with {tool} to wait on it, or finish it")]
+    HoldingTodo {
+        /// The todo the caller holds.
+        id: String,
+        /// The tool that finishes or releases it.
+        tool: ToolName,
+    },
     /// The caller already waits on as many todos as it may.
     #[error(
         "you already wait on {most} todos, the most one agent may; cancel one with {tool} \
@@ -296,6 +305,7 @@ impl ToolError {
             }
             | Self::HeldByOther { .. }
             | Self::TodoDone(_)
+            | Self::HoldingTodo { .. }
             | Self::TooManyWaits { .. } => FailureKind::Conflict,
             Self::Unregistrable { .. }
             | Self::InvalidProject(_)
@@ -351,6 +361,7 @@ impl ToolError {
             | Self::InvalidTodoId(_)
             | Self::HeldByOther { .. }
             | Self::TodoDone(_)
+            | Self::HoldingTodo { .. }
             | Self::TooManyWaits { .. }
             | Self::InvalidKvKey(_)
             | Self::StackEditsReadOnly(_)

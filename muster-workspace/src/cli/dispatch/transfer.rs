@@ -83,13 +83,19 @@ impl Dispatcher<'_> {
                 file: self.in_cwd_or_fail(&file, json),
             },
         };
-        self.with_root(json, CommandName::Coordination, |store, root| {
+        let result = self.invocation.store().and_then(|store| {
+            let project = self.invocation.project(store.as_ref())?;
+            let waker = self.invocation.ports().mail_waker(store.clone());
             CoordinationState::builder()
-                .store(store)
-                .project(root)
+                .store(store.as_ref())
+                .project(project.root())
+                .mailbox(store.as_ref())
+                .flags(self.invocation.ports().mail_flags().as_ref())
+                .waker(waker.as_ref())
                 .build()
                 .run(command)
         });
+        Self::print_answer(json, CommandName::Coordination, result);
     }
 
     /// `path` read against the current directory, or the command fails, as JSON

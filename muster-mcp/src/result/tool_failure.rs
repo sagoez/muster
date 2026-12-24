@@ -78,6 +78,7 @@ impl ToolError {
             | ToolError::InvalidTodoId(_)
             | ToolError::HeldByOther { .. }
             | ToolError::TodoDone(_)
+            | ToolError::HoldingTodo { .. }
             | ToolError::TooManyWaits { .. }
             | ToolError::InvalidKvKey(_)
             | ToolError::StackEditsReadOnly(_)

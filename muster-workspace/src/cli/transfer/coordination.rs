@@ -1,7 +1,9 @@
 use std::path::Path;
 
+use muster_application::MailRoom;
 use muster_domain::{
-    port::CoordinationStore,
+    coordination::{Author, ImportedEntries},
+    port::{CoordinationStore, MailFlags, MailWaker, Mailbox},
     text::{ListForm, ValueList},
     value::ProjectRoot,
 };
@@ -43,6 +45,12 @@ pub struct CoordinationState<'a> {
     store: &'a dyn CoordinationStore,
     /// The project.
     project: &'a ProjectRoot,
+    /// Where the notices an import stores are kept.
+    mailbox: &'a dyn Mailbox,
+    /// The flags a notice raises.
+    flags: &'a dyn MailFlags,
+    /// What wakes the agent a notice is for.
+    waker: &'a dyn MailWaker,
 }
 
 impl CoordinationState<'_> {
@@ -113,12 +121,19 @@ impl CoordinationState<'_> {
                 snapshot.version()
             )));
         }
-        self.store.import(
-            self.project,
-            snapshot.scratchpads(),
-            snapshot.todos(),
-            snapshot.values(),
-        )?;
+        let entries = ImportedEntries::builder()
+            .scratchpads(snapshot.scratchpads().clone())
+            .todos(snapshot.todos().clone())
+            .values(snapshot.values().clone())
+            .build();
+        let written = self
+            .store
+            .import(self.project, &Author::human(), &entries)?;
+        MailRoom::builder()
+            .mailbox(self.mailbox)
+            .flags(self.flags)
+            .build()
+            .announce(written.notices(), self.waker);
         let summary = format!(
             "{IMPORTED} {} from {}",
             Self::counted(&snapshot),
@@ -165,10 +180,15 @@ mod tests {
     use std::{
         fs::{self, File, Permissions},
         os::unix::fs::PermissionsExt,
+        sync::LazyLock,
     };
 
     use muster_domain::{
-        coordination::{Author, KvKey, KvValue, NewTodoTitle, TodoDeps},
+        coordination::{
+            AgentId, Author, KvKey, KvValue, MessageKind, NewTodoTitle, Todo, TodoChange, TodoDeps,
+            TodoStatus, WaitAction,
+            testing::{FakeMailFlags, RecordingWaker},
+        },
         port::StackStore,
     };
     use muster_os::test_fifo::make_fifo;
@@ -201,9 +221,25 @@ mod tests {
 
     /// The coordination state of the project at `root` in `store`.
     fn state<'a>(store: &'a SqliteStore, root: &'a ProjectRoot) -> CoordinationState<'a> {
+        static FLAGS: LazyLock<FakeMailFlags> = LazyLock::new(FakeMailFlags::default);
+        static WAKER: LazyLock<RecordingWaker> = LazyLock::new(RecordingWaker::default);
+        telling(store, root, &FLAGS, &WAKER)
+    }
+
+    /// The coordination state of the project at `root` in `store`, raising
+    /// `flags` and waking through `waker` for the agents an import tells.
+    fn telling<'a>(
+        store: &'a SqliteStore,
+        root: &'a ProjectRoot,
+        flags: &'a FakeMailFlags,
+        waker: &'a RecordingWaker,
+    ) -> CoordinationState<'a> {
         CoordinationState::builder()
             .store(store)
             .project(root)
+            .mailbox(store)
+            .flags(flags)
+            .waker(waker)
             .build()
     }
 
@@ -291,5 +327,70 @@ mod tests {
             imported.rows()[0].detail(),
             &format!("imported 0 notes, 1 todo, 2 values from {}", file.display())
         );
+    }
+
+    /// How many messages a test reads back at most.
+    const READ: usize = 10;
+
+    /// An import that finishes a waited todo's last blocker tells the
+    /// waiter, as the human, raising its flag and waking it.
+    #[test]
+    fn an_import_tells_and_wakes_a_waiter() {
+        let (store, scratch, root) = project();
+        let human = Author::human();
+        let waiter = AgentId::parse("waiter").unwrap();
+        let blocker = store
+            .add_todo(
+                &root,
+                &human,
+                &NewTodoTitle::try_new("blocker").unwrap(),
+                &TodoDeps::try_new(Vec::new()).unwrap(),
+            )
+            .unwrap();
+        let blocked = store
+            .add_todo(
+                &root,
+                &human,
+                &NewTodoTitle::try_new("blocked").unwrap(),
+                &TodoDeps::try_new(vec![blocker.id().clone()]).unwrap(),
+            )
+            .unwrap();
+        let file = scratch.path().join("snapshot.yml");
+        set_status(&store, &root, &blocker, TodoStatus::Done);
+        state(&store, &root)
+            .run(CoordinationCommand::Export { file: file.clone() })
+            .unwrap();
+        set_status(&store, &root, &blocker, TodoStatus::Pending);
+        store
+            .wait_for_todo(&root, &waiter, blocked.id(), WaitAction::Register)
+            .unwrap();
+        let (flags, waker) = (FakeMailFlags::default(), RecordingWaker::default());
+
+        telling(&store, &root, &flags, &waker)
+            .run(CoordinationCommand::Import { file })
+            .unwrap();
+
+        let told = store.messages(Some(&waiter), None, READ).unwrap();
+        assert_eq!(told.entries().len(), 1);
+        assert_eq!(*told.entries()[0].kind(), MessageKind::TodoReady);
+        assert!(told.entries()[0].sender().is_human());
+        assert!(flags.is_raised(&waiter));
+        assert_eq!(waker.woken().len(), 1);
+    }
+
+    /// Sets `todo` to `status` as the human.
+    fn set_status(store: &SqliteStore, root: &ProjectRoot, todo: &Todo, status: TodoStatus) {
+        store
+            .update_todo(
+                root,
+                &Author::human(),
+                todo.id(),
+                &TodoChange::builder()
+                    .title(None)
+                    .status(Some(status))
+                    .force(false)
+                    .build(),
+            )
+            .unwrap();
     }
 }

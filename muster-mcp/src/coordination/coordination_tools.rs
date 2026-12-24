@@ -404,7 +404,7 @@ impl MusterMcp {
             .build();
         let me = self.identity.author();
         let written = self
-            .blocking(move |deps| {
+            .noticing(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let store = deps.coordination().as_ref();
                 let written = store.update_todo(project.root(), &me, &id, &change)?;
@@ -431,8 +431,8 @@ impl MusterMcp {
             and then nothing is stored. The message arrives once, like mail, and wakes you; it \
             does not claim the todo, so claim it with todo_claim, as another waiter may take it \
             first. A todo finished or deleted while you wait is told too. A wait lasts <message-retention-days> days; \
-            asking again renews it. At most <todo-waits-max> waits per agent; a done todo is \
-            refused."
+            asking again renews it. At most <todo-waits-max> waits per agent; a done todo, \
+            one you hold, and an unknown id waited on or cancelled, are refused."
     )]
     pub(super) async fn todo_wait(&self, Parameters(arg): Parameters<TodoWaitArg>) -> ToolResult {
         let id = ArgField::Id.todo_id(arg.id())?;
@@ -450,6 +450,10 @@ impl MusterMcp {
                 match store.wait_for_todo(project.root(), &me, &id, action)? {
                     TodoWait::Missing => Err(unknown_todo(store, project.root(), &id)),
                     TodoWait::Done => Err(ToolError::TodoDone(id.to_string())),
+                    TodoWait::Holding => Err(ToolError::HoldingTodo {
+                        id: id.to_string(),
+                        tool: ToolName::TodoUpdate,
+                    }),
                     TodoWait::Full => Err(ToolError::TooManyWaits {
                         most: TODO_WAITS_MAX,
                         tool: ToolName::TodoWait,
@@ -479,7 +483,7 @@ impl MusterMcp {
         let me = self.identity.author();
         let written = {
             let id = id.clone();
-            self.blocking(move |deps| {
+            self.noticing(move |deps| {
                 let project = deps.project(arg.project().as_deref())?;
                 let written = deps
                     .coordination()
@@ -780,7 +784,7 @@ impl MusterMcp {
 
 #[cfg(test)]
 mod tests {
-    use std::{future, task::Poll};
+    use std::{future, task::Poll, thread, time::Duration};
 
     use muster_client::{LISTED_VALUE_CHARS, MAX_LIST_LIMIT};
     use muster_domain::{
@@ -823,6 +827,10 @@ mod tests {
     const READY: &str = "ready";
     /// The agent that waits on todos.
     const WAITER: &str = "waiter";
+    /// How long a test waits for the wakes a server started.
+    const SETTLE: Duration = Duration::from_secs(10);
+    /// How long a test holds the database's write lock against a write.
+    const HELD: Duration = Duration::from_millis(300);
 
     /// A note read shows a bidi override and a zero-width space escaped,
     /// keeping its line breaks and every other character.
@@ -1192,6 +1200,54 @@ mod tests {
         wait_until("the waiter woken", || fixture.waker().woken().len() == 1);
     }
 
+    /// The wakes a todo update starts are among those a server waits out
+    /// before it exits.
+    #[test]
+    fn a_settled_server_has_woken_its_waiters() {
+        let fixture = fixture();
+        register(&fixture);
+        let waiter = server_as(&fixture, WAITER);
+
+        runtime().block_on(async {
+            let blocker = added(fixture.server(), "blocker", &[]).await;
+            let after = added(fixture.server(), "after", &[&blocker]).await;
+            waited(&waiter, &after).await;
+            finish(fixture.server(), &blocker).await;
+        });
+        fixture.server().deps.wakes().settle(SETTLE);
+
+        assert_eq!(fixture.waker().woken().len(), 1);
+    }
+
+    /// A server settling waits out a todo update still blocked on its
+    /// write, and the wake that write starts.
+    #[test]
+    fn settling_waits_out_an_update_still_writing() {
+        let fixture = fixture();
+        register(&fixture);
+        let waiter = server_as(&fixture, WAITER);
+        let runtime = runtime();
+
+        let writes = runtime.block_on(async {
+            let blocker = added(fixture.server(), "blocker", &[]).await;
+            let after = added(fixture.server(), "after", &[&blocker]).await;
+            waited(&waiter, &after).await;
+
+            let writes = hold_writes(&fixture.database());
+            let mut call = Box::pin(fixture.server().todo_update(done(&blocker)));
+            let first = future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+            assert!(first.is_pending());
+            writes
+        });
+        thread::spawn(move || {
+            thread::sleep(HELD);
+            drop(writes);
+        });
+        fixture.server().deps.wakes().settle(SETTLE);
+
+        assert_eq!(fixture.waker().woken().len(), 1);
+    }
+
     /// A todo update dropped once its write has started still wakes the
     /// waiters its write told.
     #[test]
@@ -1239,6 +1295,34 @@ mod tests {
                     .await,
             );
             assert!(refused.contains("done"), "{refused}");
+        });
+    }
+
+    /// Waiting on a todo the caller holds is refused, naming the tool that
+    /// finishes or releases it.
+    #[test]
+    fn todo_wait_refuses_a_todo_the_caller_holds() {
+        let fixture = fixture();
+        register(&fixture);
+
+        runtime().block_on(async {
+            let mine = added(fixture.server(), "mine", &[]).await;
+            content(
+                fixture
+                    .server()
+                    .todo_claim(Parameters(
+                        TodoClaimArg::builder().id(Some(mine.clone())).build(),
+                    ))
+                    .await,
+            );
+            let refused = refusal(
+                fixture
+                    .server()
+                    .todo_wait(Parameters(TodoWaitArg::builder().id(mine).build()))
+                    .await,
+            );
+            assert!(refused.contains("yourself"), "{refused}");
+            assert!(refused.contains(ToolName::TodoUpdate.as_ref()), "{refused}");
         });
     }
 

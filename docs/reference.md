@@ -1334,16 +1334,24 @@ claims it with `todo_claim`, and another waiter may take it first.
   todo change, so a todo is either answered ready or told by the change
   that makes it so, never neither.
 - The notice is stored in the same transaction as the todo change, through
-  `todo_update`, `todo_delete`, `muster todo status` or `muster todo rm`,
-  inside a savepoint: if it cannot be stored, only it is undone, the change
-  succeeds and the wait stands for the next todo change in the project,
-  unless the change deleted the waited todo, whose waits go with it.
+  `todo_update`, `todo_delete`, `muster todo status`, `muster todo rm` or
+  `muster coordination import`, inside a savepoint: if it cannot be
+  stored, only it is undone, the change succeeds and the wait stands for
+  the next todo change in the project, unless the change deleted the
+  waited todo, whose waits go with it.
   The waiting agent's flag is raised and it is woken after the change, as
-  for any message.
+  for any message. An MCP server whose agent leaves during or right after
+  the change waits up to 5 seconds for the change and its wakes before it
+  exits; a wake cut off then still leaves the flag, so the agent's next
+  hook shows it.
 - Each wait tells once, then is gone. Waiting twice on one todo is one
-  wait; `cancel=true` stops it, a wait answered ready or refused as done
-  ends any it had, and claiming, taking or finishing the todo ends the
-  agent's own wait on it.
+  wait; `cancel=true` stops it, a wait answered ready or refused ends any
+  it had, and claiming, taking or finishing the todo ends the agent's own
+  wait on it. A wait on a todo the agent holds itself is refused, as is a
+  wait or a cancel on an id no todo has, which names the project's todo
+  ids.
+- An agent waits on at most 32 todos at once, across every project; a
+  33rd is refused until it cancels one or one is told.
 
 | What happens | The waiters are told |
 |---|---|
@@ -1365,8 +1373,10 @@ is gone waits out the retention like mail. A wait lasts the 7-day
 retention from when it was last asked, and asking again renews it, so
 an agent that ended leaves its waits behind for at most the retention: a
 new agent under its name is told them until then.
-A lease that runs out, or an import, is not a todo change, so a todo
-freed that way is told on the next todo change in its project. A todo is waited
+A lease that runs out is not a todo change, so a todo freed that way is
+told on the next todo change in its project. An import is one: it tells
+the agents waiting on the todos it finished or made claimable, as the
+human. A todo is waited
 on only through MCP: `todo_wait` names the agent waiting, and the CLI is
 no agent.
 
@@ -1411,8 +1421,8 @@ The tools:
   `todo_delete`, `todo_wait` (see [Waiting on a todo](#waiting-on-a-todo)),
   `lock_acquire`, `lock_release`, `note_read`, `note_write`,
   `note_delete`, `kv_read`, `kv_write`, `kv_delete`. A note body holds at most
-  65536 characters, a value 4096, a todo title 500, a key 128, and a todo at
-  most 32 dependencies. Listings page with `limit` and `cursor`. Setting a todo
+  65536 characters, a value 4096, a todo title 500, a key 128, a todo at
+  most 32 dependencies, and an agent waits on at most 32 todos. Listings page with `limit` and `cursor`. Setting a todo
   `in-progress` claims it. They need a registered project and never register
   one: outside every project they fail and name `project_register`. Notes
   are the memory every agent on a project shares, so the server's

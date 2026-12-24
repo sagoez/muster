@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Audience, Author, Notice, TODO_WAITS_MAX, Todo, TodoId, TodoNoticeReason,
-        TodoStatus, TodoWait, notices_due, ready_among,
+        AgentId, Audience, Author, ClaimState, Notice, TODO_WAITS_MAX, Todo, TodoId,
+        TodoNoticeReason, TodoStatus, TodoWait, notices_due, ready_among,
     },
     value::EpochSeconds,
 };
@@ -104,8 +104,9 @@ impl<'a> WaiterRows<'a> {
     }
 
     /// Has `agent` wait on the todo `id` of the project from `now`, unless
-    /// it is missing, done or claimable already, when any wait it had is
-    /// dropped, or the agent waits on as many as it may.
+    /// it is missing, done, held by the agent itself or claimable already,
+    /// when any wait it had is dropped, or the agent waits on as many as it
+    /// may.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the todos or waits cannot be read or
@@ -120,7 +121,7 @@ impl<'a> WaiterRows<'a> {
             return Ok(TodoWait::Missing);
         };
         MailRows::new(self.conn).drop_aged_waits(now)?;
-        if let Some(answered) = self.answered_now(todo.clone(), now)? {
+        if let Some(answered) = self.answered_now(agent, todo.clone(), now)? {
             self.cancel(agent, id)?;
             return Ok(answered);
         }
@@ -151,15 +152,25 @@ impl<'a> WaiterRows<'a> {
         Ok(TodoWait::Waiting(todo))
     }
 
-    /// What a wait on `todo` is answered at once at `now`, with nothing left
-    /// to wait for: done, or claimable already. None while it is blocked or
-    /// held.
+    /// What `agent`'s wait on `todo` is answered at once at `now`, with
+    /// nothing left to wait for: done, held by the agent itself, or
+    /// claimable already. None while it is blocked or held by another.
     ///
     /// # Errors
     /// Returns a [`ConfigError`] if the project's todos cannot be read.
-    fn answered_now(&self, todo: Todo, now: EpochSeconds) -> Result<Option<TodoWait>, ConfigError> {
+    fn answered_now(
+        &self,
+        agent: &AgentId,
+        todo: Todo,
+        now: EpochSeconds,
+    ) -> Result<Option<TodoWait>, ConfigError> {
         if *todo.status() == TodoStatus::Done {
             return Ok(Some(TodoWait::Done));
+        }
+        if let ClaimState::Held { owner, .. } = todo.claim_state(now)
+            && agent.is(owner)
+        {
+            return Ok(Some(TodoWait::Holding));
         }
         let only = HashSet::from([todo.id().clone()]);
         let todos = EntryRows::new(self.conn, self.project_id).project_todos()?;
@@ -179,6 +190,24 @@ impl<'a> WaiterRows<'a> {
                 |row| row.get(0),
             )
             .map_err(StoreError::sqlite)
+    }
+
+    /// Takes `agent`'s wait on the todo `id` of the project back, answering
+    /// whether it stood, or that no todo has that id.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] if the todo cannot be read or the wait
+    /// written.
+    pub(super) fn withdraw(&self, agent: &AgentId, id: &TodoId) -> Result<TodoWait, ConfigError> {
+        if EntryRows::new(self.conn, self.project_id)
+            .find_todo(id)?
+            .is_none()
+        {
+            return Ok(TodoWait::Missing);
+        }
+        Ok(TodoWait::Cancelled {
+            was_waiting: self.cancel(agent, id)?,
+        })
     }
 
     /// Drops `agent`'s wait on the todo `id` of the project, answering
@@ -329,7 +358,7 @@ mod tests {
 
     use crate::{
         SqliteStore,
-        coordination::todo_fixtures::{add, author, project, status},
+        coordination::todo_fixtures::{add, author, finished, imported, project, retitle, status},
         test_support::{database, fresh_store},
     };
 
@@ -569,6 +598,70 @@ mod tests {
         });
         set(&store, &root, &blocker, TodoStatus::Done);
         assert!(inbox(&store, &waiter()).is_empty());
+    }
+
+    /// An agent holding a todo is refused a wait on it, so it is never told
+    /// about its own release.
+    #[test]
+    fn a_wait_on_an_own_held_todo_is_refused() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let mine = add(&store, &root, "mine", &[]);
+        store
+            .update_todo(
+                &root,
+                &waiter().author(),
+                mine.id(),
+                &status(TodoStatus::InProgress, false),
+            )
+            .unwrap();
+
+        assert_eq!(wait(&store, &root, &waiter(), &mine), TodoWait::Holding);
+        assert_eq!(waits(&scratch), 0);
+    }
+
+    /// An import that finishes a waited todo's last blocker tells its
+    /// waiter it can be claimed, and one that finishes the waited todo
+    /// tells it the todo is gone, each credited to the importer.
+    #[test]
+    fn an_import_tells_the_waiters_it_concerns() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let blocker = add(&store, &root, "blocker", &[]);
+        let blocked = add(&store, &root, "blocked", &[blocker.id().clone()]);
+        let held = add(&store, &root, "held", &[]);
+        set(&store, &root, &held, TodoStatus::InProgress);
+        wait(&store, &root, &waiter(), &blocked);
+        wait(&store, &root, &waiter(), &held);
+
+        let written = store
+            .import(
+                &root,
+                &Author::human(),
+                &imported(vec![finished(&blocker), finished(&held)]),
+            )
+            .unwrap();
+
+        assert_eq!(written.notices().len(), 2);
+        let kinds: Vec<MessageKind> = inbox(&store, &waiter())
+            .iter()
+            .map(|message| *message.kind())
+            .collect();
+        assert!(kinds.contains(&MessageKind::TodoReady), "{kinds:?}");
+        assert!(kinds.contains(&MessageKind::TodoGone), "{kinds:?}");
+        assert_eq!(waits(&scratch), 0);
+    }
+
+    #[test]
+    fn cancelling_a_missing_todo_is_missing() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let gone = add(&store, &root, "gone", &[]);
+        store
+            .delete_todo(&root, &author(), gone.id(), HeldTodo::Keep)
+            .unwrap();
+
+        assert_eq!(stop_waiting(&store, &root, &gone), TodoWait::Missing);
     }
 
     /// A waiter whose inbox is full of unread mail is still told.
@@ -879,6 +972,30 @@ mod tests {
         }
 
         assert_eq!(inbox(&store, &waiter()).len(), 2);
+        assert_eq!(waits(&scratch), 0);
+    }
+
+    /// A waiter that force-edits a todo another agent holds takes it, so
+    /// its own wait ends with the edit.
+    #[test]
+    fn force_editing_a_held_todo_takes_it_and_ends_the_own_wait() {
+        let (store, scratch) = fresh_store();
+        let root = project(&store, &scratch, "shop");
+        let held = add(&store, &root, "held", &[]);
+        set(&store, &root, &held, TodoStatus::InProgress);
+        wait(&store, &root, &waiter(), &held);
+
+        let edited = store
+            .update_todo(&root, &waiter().author(), held.id(), &retitle("renamed"))
+            .unwrap();
+
+        let TodoUpdate::Updated(renamed) = edited.into_outcome() else {
+            panic!("a forced edit goes through");
+        };
+        assert_eq!(
+            renamed.claim().as_ref().unwrap().owner(),
+            &waiter().author()
+        );
         assert_eq!(waits(&scratch), 0);
     }
 

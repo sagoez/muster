@@ -3,11 +3,12 @@ use std::str;
 use muster_domain::{
     config::ConfigError,
     coordination::{
-        AgentId, Author, Claim, ClaimState, EntryPage, EntryPosition, HeldTodo, KeyValue, KvKey,
-        KvValue, Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease, LockTtl,
-        NewTodoTitle, NoteBody, NoteBodyBytes, NoteHeader, NotePreview, Scratchpad, ScratchpadKey,
-        SessionId, Todo, TodoChange, TodoClaim, TodoDeletion, TodoDeps, TodoId, TodoLease,
-        TodoNoticeReason, TodoStatus, TodoTitle, TodoUpdate, TodoWait, WaitAction, Written,
+        AgentId, Author, Claim, ClaimState, EntryPage, EntryPosition, HeldTodo, ImportedEntries,
+        KeyValue, KvKey, KvValue, Lock, LockAttempt, LockHolder, LockName, LockNote, LockRelease,
+        LockTtl, NewTodoTitle, NoteBody, NoteBodyBytes, NoteHeader, NotePreview, Scratchpad,
+        ScratchpadKey, SessionId, Todo, TodoChange, TodoClaim, TodoDeletion, TodoDeps, TodoId,
+        TodoLease, TodoNoticeReason, TodoStatus, TodoTitle, TodoUpdate, TodoWait, WaitAction,
+        Written,
     },
     port::CoordinationStore,
     value::{EpochSeconds, ProjectRoot},
@@ -794,9 +795,7 @@ impl CoordinationStore for SqliteStore {
                 WaitAction::Register => {
                     WaiterRows::new(conn, entries.project_id).register(agent, id, epoch_now())
                 },
-                WaitAction::Cancel => Ok(TodoWait::Cancelled {
-                    was_waiting: WaiterRows::new(conn, entries.project_id).cancel(agent, id)?,
-                }),
+                WaitAction::Cancel => WaiterRows::new(conn, entries.project_id).withdraw(agent, id),
             }
         })
     }
@@ -929,22 +928,27 @@ impl CoordinationStore for SqliteStore {
     fn import(
         &self,
         project: &ProjectRoot,
-        scratchpads: &[Scratchpad],
-        todos: &[Todo],
-        values: &[KeyValue],
-    ) -> Result<(), ConfigError> {
+        me: &Author,
+        imported: &ImportedEntries,
+    ) -> Result<Written<()>, ConfigError> {
         self.write(|conn| {
             let entries = EntryRows::of(conn, project)?;
-            for note in scratchpads {
+            for note in imported.scratchpads() {
                 entries.put_scratchpad(note)?;
             }
-            for todo in todos {
+            for todo in imported.todos() {
                 entries.put_todo(todo)?;
             }
-            for entry in values {
+            for entry in imported.values() {
                 entries.put_value(entry)?;
             }
-            Ok(())
+            let waiters = WaiterRows::new(conn, entries.project_id);
+            let scope = NoticeScope {
+                by: me,
+                now: epoch_now(),
+            };
+            let notices = waiters.noticed(|waiters| waiters.notify_waiters(scope))?;
+            Ok(Written::builder().outcome(()).notices(notices).build())
         })
     }
 }
@@ -957,7 +961,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        coordination::todo_fixtures::{add, author, deps, project, status},
+        coordination::todo_fixtures::{add, author, deps, imported, project, status},
         test_support::{database, fresh_store},
     };
 
@@ -1073,13 +1077,10 @@ mod tests {
             &KvKey::try_new("k").unwrap(),
             &KvValue::try_new("v").unwrap()
         )));
-        assert!(refused(CoordinationStore::import(
-            &store,
-            &ghost,
-            &[],
-            &[],
-            &[]
-        )));
+        assert!(refused(
+            CoordinationStore::import(&store, &ghost, &author(), &imported(Vec::new()))
+                .map(Written::into_outcome)
+        ));
         assert!(refused(
             store
                 .claim_todo(&ghost, &author(), None, TodoLease::DEFAULT)
@@ -1962,14 +1963,12 @@ mod tests {
             .updated_at(EpochSeconds::new(7))
             .build();
 
-        CoordinationStore::import(
-            &store,
-            &root,
-            slice::from_ref(&note),
-            &[todo.clone(), held.clone()],
-            slice::from_ref(&entry),
-        )
-        .unwrap();
+        let restored = ImportedEntries::builder()
+            .scratchpads(vec![note.clone()])
+            .todos(vec![todo.clone(), held.clone()])
+            .values(vec![entry.clone()])
+            .build();
+        CoordinationStore::import(&store, &root, &author(), &restored).unwrap();
 
         assert_eq!(store.scratchpads(&root).unwrap(), vec![note]);
         assert_eq!(store.todos(&root).unwrap(), vec![todo, held]);
@@ -1988,7 +1987,7 @@ mod tests {
         let exported = store.todos(&root).unwrap();
         add(&store, &root, "w", &[]);
 
-        CoordinationStore::import(&store, &root, &[], &exported, &[]).unwrap();
+        CoordinationStore::import(&store, &root, &author(), &imported(exported)).unwrap();
 
         let titles: Vec<String> = store
             .todos(&root)

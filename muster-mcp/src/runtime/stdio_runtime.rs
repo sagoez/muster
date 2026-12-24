@@ -1,20 +1,27 @@
 //! The one async runtime muster runs, which `rmcp` needs for `muster mcp`.
 
-use std::future::Future;
+use std::{future::Future, time::Duration};
 
 use tokio::runtime::Builder;
 
 use super::{mcp_deps::McpDeps, mcp_error::McpError, server::serve_stdio};
 
+/// How long a server whose client left waits for its notice work.
+const WAKES_SETTLE_MAX: Duration = Duration::from_secs(5);
+
 /// Serves `deps` over stdio until the client disconnects or a signal ends it.
 /// A tool call still running on a blocking thread then is left behind rather
 /// than waited out, so the server never outlives its client by a call's
-/// bound.
+/// bound; todo writes still running and the wakes they started are waited
+/// out for at most [`WAKES_SETTLE_MAX`].
 ///
 /// # Errors
 /// Returns [`McpError`] when the runtime cannot be built or the server fails.
 pub fn run_stdio(deps: McpDeps) -> Result<(), McpError> {
-    run_detached(serve_stdio(deps))?
+    let wakes = deps.wakes().clone();
+    let served = run_detached(serve_stdio(deps));
+    wakes.settle(WAKES_SETTLE_MAX);
+    served?
 }
 
 /// Runs `work` on a fresh current-thread runtime, then shuts the runtime down

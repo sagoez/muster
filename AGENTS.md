@@ -717,7 +717,9 @@ pub use state::*;
   bounded wait goes to a helper thread whose result comes back as an event.
 - The only async runtime is the one `rmcp` needs inside `muster mcp`. It is
   shut down in the background once the client disconnects, so a tool call
-  still blocking never keeps the server alive.
+  still blocking never keeps the server alive; the server then waits up
+  to 5 seconds for the todo writes still running and the notice wakes
+  they started.
 - Every vte parser goes through `BoundedParser`, which drops a sequence that
   runs past `MAX_PENDING_BYTES` without dispatching, so no child can grow a
   parser's buffer without bound. The one exception is the emulator's own

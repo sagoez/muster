@@ -18,9 +18,10 @@ pub struct IssueLink {
 impl IssueLink {
     /// What to ask the tracker for the issue by.
     pub fn reference(&self) -> IssueReference<'_> {
-        self.found.as_ref().map_or_else(
-            || IssueReference::Key(&self.issue),
-            |found| IssueReference::Id(found.id()),
-        )
+        self.found
+            .as_ref()
+            .map_or(IssueReference::Key(&self.issue), |found| {
+                IssueReference::Id(found.id())
+            })
     }
 }

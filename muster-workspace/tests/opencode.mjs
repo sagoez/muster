@@ -1,7 +1,7 @@
 // Exercise the module printed by the built CLI, with OpenCode's hook API and a recording child.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test from "node:test"
@@ -29,7 +29,9 @@ if (cmd === "inbox") console.log(JSON.stringify(input.hook_event_name === "Stop"
   ? {decision:"block",reason:"idle mail"}
   : {hookSpecificOutput:{additionalContext:"mail"}}))
 `, { mode: 0o700 })
-process.env.PATH = root + ":" + process.env.PATH
+const shadow = join(root, "earlier")
+mkdirSync(join(shadow, "muster"), { recursive: true })
+process.env.PATH = [shadow, root, process.env.PATH].join(":")
 process.env.HOME = root
 const { default: plugin } = await import(pathToFileURL(script))
 

@@ -1,6 +1,6 @@
 // OpenCode 2 server plugin. Regenerate with muster mcp add opencode.
 import { execFile } from "node:child_process"
-import { accessSync, constants } from "node:fs"
+import { accessSync, constants, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { delimiter, isAbsolute, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -21,7 +21,7 @@ function executable() {
     const path = resolve(dir, name)
     try {
       accessSync(path, constants.X_OK)
-      return path
+      if (statSync(path).isFile()) return path
     } catch {
       // Try the next PATH entry.
     }

@@ -1,6 +1,5 @@
-//! `muster mcp add` and `muster mcp remove`: a passthrough to the agent's
-//! own plugin commands, which install muster's plugin, at the latest
-//! release, from the marketplace this repository is, or uninstall it.
+//! Registration through the agent's marketplace commands, or a printed
+//! plugin for OpenCode and server entry for Zed.
 //! muster edits no agent config file.
 
 use std::{
@@ -45,6 +44,14 @@ const ADD_SUBCOMMAND: &str = "add";
 const CONFLICT_LEAD: &str = "only if the error above says a marketplace named muster is already added from a different source, or its source doesn't match, run:";
 /// Between that command and the add to run after it.
 const CONFLICT_THEN: &str = ", then";
+/// OpenCode loads this module directly, with the same skill the marketplace ships.
+const OPENCODE_PLUGIN: &str = include_str!("opencode.js");
+pub(crate) const PLUGIN_SKILL: &str = include_str!("../../../../plugin/skills/muster/SKILL.md");
+const SKILL_SLOT: &str = "/* muster skill */ null";
+const OPENCODE_ADD_NOTE: &str = "Save stdout as .opencode/plugins/muster.js in the project, \
+    or ~/.config/opencode/plugins/muster.js for every project. Restart OpenCode 2.6.7 or later.";
+const OPENCODE_REMOVE_NOTE: &str = "Move muster.js out of .opencode/plugins/ or \
+    ~/.config/opencode/plugins/ and restart OpenCode.";
 /// What to do with the printed entry in Zed, which has no command for it.
 const ZED_ADD_NOTE: &str = "Zed has no command for this: paste the entry above as a key inside the \"context_servers\" object of Zed's settings.json; see https://zed.dev/docs/ai/mcp";
 /// What to delete in Zed to unregister muster.
@@ -63,7 +70,7 @@ pub struct McpRegister {
 
 impl McpRegister {
     /// Runs the agent's own plugin commands for the change, their output passed
-    /// through, or for Zed prints what to change by hand. An add pins the
+    /// through, or prints the OpenCode plugin or Zed entry. An add pins the
     /// marketplace to the release branch, the same source every time, refreshes
     /// it, and installs the plugin from it, so a plugin already installed moves
     /// to the latest release; nothing is ever removed. When a command fails,
@@ -80,7 +87,11 @@ impl McpRegister {
             return Err(CliError::Usage(PROJECT_REFUSED.to_owned()));
         }
         let Some(cli) = self.agent.cli() else {
-            self.zed()?;
+            if self.agent == McpAgent::OpenCode {
+                self.opencode();
+            } else {
+                self.zed()?;
+            }
             return Ok(None);
         };
         let failed = self.run(&PluginCommands::of(cli, self.change))?;
@@ -140,6 +151,19 @@ impl McpRegister {
             }
         } else {
             CliError::AgentNotRunnable { program, source }
+        }
+    }
+
+    /// Prints the standalone OpenCode plugin or tells the user how to remove it.
+    fn opencode(self) {
+        match self.change {
+            PluginChange::Add => {
+                let skill = json!(PLUGIN_SKILL).to_string();
+                let plugin = OPENCODE_PLUGIN.replacen(SKILL_SLOT, &skill, 1);
+                Output::Raw(plugin.as_bytes()).emit();
+                Row::warning(OPENCODE_ADD_NOTE).print_on_stderr();
+            },
+            PluginChange::Remove => Row::warning(OPENCODE_REMOVE_NOTE).print_on_stderr(),
         }
     }
 

@@ -6673,6 +6673,39 @@ fn project_register_shows_in_notices() {
     );
 }
 
+/// Doctor recognizes the retired OpenCode hook and leaves its replacement alone.
+#[test]
+fn opencode_registration_replaces_the_retired_hook() {
+    const PLUGIN: &str = "config/opencode/plugins/muster.js";
+    const RETIRED: &str = r#"const args = ["hook","capture","--provider","opencode"]
+export const MusterSession = async ({ client }) => {
+}"#;
+    let scratch = Scratch::new();
+    let path = scratch.root().join(PLUGIN);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, RETIRED).unwrap();
+    let old = scratch.muster(&["doctor"]);
+    assert!(old.status.success(), "{}", shown(&old));
+    assert!(
+        stderr(&old).contains("muster mcp add opencode"),
+        "{}",
+        shown(&old)
+    );
+    let add = scratch.muster(&["mcp", "add", "opencode"]);
+    assert!(add.status.success(), "{}", shown(&add));
+    assert_eq!(fs::read_to_string(&path).unwrap(), RETIRED);
+    assert!(stdout(&add).contains("export default"));
+    fs::write(&path, &add.stdout).unwrap();
+    let current = scratch.muster(&["doctor"]);
+    assert!(current.status.success(), "{}", shown(&current));
+    assert!(!stderr(&current).contains("muster mcp add opencode"));
+    let remove = scratch.muster(&["mcp", "remove", "opencode"]);
+    assert!(remove.status.success(), "{}", shown(&remove));
+    assert!(remove.stdout.is_empty());
+    assert!(stderr(&remove).contains("muster.js"));
+    assert_eq!(fs::read(path).unwrap(), add.stdout);
+}
+
 /// The coordination commands and `doctor` answer `--json` with snake_case
 /// keys and kebab-case values, and `doctor` exits non-zero on a failed check
 /// either way.

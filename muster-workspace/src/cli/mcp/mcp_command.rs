@@ -19,14 +19,14 @@ pub enum McpCommand {
     /// MCP server, its skill, a SessionStart hook running `muster mcp
     /// context`, and a PreToolUse hook running `muster mcp guard`. muster
     /// edits no config file itself, and fails with the agent's exit code.
-    /// For zed, which has no plugin with hooks, it prints the server entry
-    /// to add to Zed's settings.
+    /// For opencode this prints the OpenCode 2 plugin to save as
+    /// .opencode/plugins/muster.js. For zed it prints the server entry.
     Add(McpRegistration),
     /// Take muster's plugin out of an agent.
     ///
     /// Runs the agent's own plugin uninstall, its output shown, and exits as
-    /// it does; the marketplace stays. For zed this says what to delete from
-    /// its settings.
+    /// it does. The marketplace stays. For opencode and zed this prints
+    /// removal instructions.
     Remove(McpRegistration),
     /// Print this project's notes, todos and locks for an agent's session.
     ///

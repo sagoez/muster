@@ -10,8 +10,7 @@ readme.workspace = true
 keywords = ["terminal", "supervisor", "process-manager", "dev-server", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
 # docs/reference.md, examples/muster.yml and the plugin's skill link to the
-# repo's own copies; the unit tests read them, so the published crate's tests
-# build from the tarball.
+# repository copies. The OpenCode plugin embeds the skill and tests read all three.
 include = [
     "/src/**",
     "/LICENSE",

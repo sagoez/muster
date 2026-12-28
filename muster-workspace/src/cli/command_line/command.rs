@@ -422,7 +422,8 @@ pub enum Command {
     /// folder, or the one --project or $MUSTER_PROJECT names, unless it names
     /// another. `muster mcp add` installs muster's plugin, the server with a
     /// session-start hook running `muster mcp context`, through Claude Code's
-    /// or Codex's own plugin commands, or prints Zed's server entry.
+    /// or Codex's own plugin commands. For OpenCode it prints a plugin
+    /// and for Zed a server entry.
     #[command(args_conflicts_with_subcommands = true)]
     Mcp {
         #[command(subcommand)]

@@ -288,7 +288,7 @@ settings.
 | `muster todo link <id> <issue>` / `todo unlink <id>` | Link a todo to an existing issue, or unlink it |
 | `muster coordination export\|import` | Move the coordination state as YAML |
 | `muster mcp [--project P] [--as NAME] [--print-config]` | Serve muster to an agent over MCP |
-| `muster mcp add\|remove <claude\|codex\|zed>` | Install muster's plugin, its MCP server, hooks and skill, through the agent's own plugin commands, or uninstall it; for Zed, print the server entry |
+| `muster mcp add\|remove <claude\|codex\|opencode\|zed>` | Install muster's plugin, its MCP server, hooks and skill, through the agent's own plugin commands, or uninstall it; print the OpenCode plugin or Zed server entry |
 | `muster mcp context [--project P]` | Name the agent from its session start's input on stdin and say that name, then print the project's notes, open todos, open threads (the newest ledger entry of each unfinished todo), held locks and the other registered projects for an agent's session; outside a project, a line naming how to register one; always exit 0 |
 | `muster doctor` | Check the database, projects, stored processes, completions, the shell hook and the terminal workspace |
 | `muster completions <shell>` | Print the line that enables completions |
@@ -700,6 +700,45 @@ to, shows as `unsupervised` and is never started twice: `stop` and `kill`
 signal it directly, and the service retries the holder on a backoff timer or
 on `start` or `restart`.
 
+## OpenCode
+
+With OpenCode 2.6.7, run these commands in a project. Save any existing
+`.opencode/plugins/muster.js` elsewhere first.
+
+```sh
+mkdir -p .opencode/plugins
+muster mcp add opencode > .opencode/plugins/muster.js
+opencode --standalone
+```
+
+OpenCode loads the JavaScript file directly. Keep `muster` on an absolute
+entry of the server's `PATH`. The plugin registers the local MCP server,
+the muster skill and the hooks together. Run the same command again to
+update the file. Move the file out of `plugins/` to uninstall it and
+restart OpenCode. Neither `add` nor `remove` writes a config file.
+
+If OpenCode reports that a plugin must export a default definition, check
+the path in its log. An earlier muster wrote a `MusterSession` hook that
+calls the retired `muster hook capture` command. `muster doctor` recognizes
+it under `$XDG_CONFIG_HOME/opencode/plugins/muster.js`, by default
+`~/.config/opencode/plugins/muster.js`. Move that file outside `plugins/`
+before installing the replacement. A project plugin alone leaves the old
+global file loading.
+
+Use a separate `opencode --standalone` process for each independent agent.
+Conversations in one server process share a muster identity and todo claims.
+Only the first top-level conversation receives automatic mail. A separate
+`muster` MCP entry is unnecessary. The plugin leaves existing entries in
+place and skips local hooks for a disabled, remote or customized command,
+working directory or environment.
+
+The plugin uses OpenCode's experimental step and idle hooks. The first
+step and the step after compaction receive the project context. Before
+`edit`, `write`, `patch` or `shell` runs, muster checks the call with its
+[work guard](#the-work-guard). Mail arrives before the next model step.
+At idle, waiting mail can continue the turn once. A rejected continuation
+keeps the letter in memory for the next step in the same session.
+
 ## MCP
 
 muster ships as a plugin for Claude Code and Codex, and this repository is
@@ -744,7 +783,7 @@ the first release after the plugin shipped, so until then, and from any
 build of muster that release has not reached, `mcp add` fails at the
 marketplace add with the agent's own error, having changed nothing.
 
-`muster mcp add <agent>` is a passthrough to the agent's own plugin
+For Claude Code and Codex, `muster mcp add <agent>` is a passthrough to the agent's own plugin
 commands. It adds the marketplace from `release`, which does nothing when
 it is already there, refreshes it, and installs the plugin; where
 installing again keeps an older version, as in Claude Code, it then
@@ -771,6 +810,7 @@ it to the agent too. muster edits no agent config file:
 |---|---|---|
 | `claude` | `claude plugin marketplace add sagoez/muster#release`, `claude plugin marketplace update muster`, `claude plugin install muster@muster`, then `claude plugin update muster@muster` | `claude plugin uninstall muster@muster` |
 | `codex` | `codex plugin marketplace add sagoez/muster@release`, `codex plugin marketplace upgrade muster`, then `codex plugin add muster@muster` | `codex plugin remove muster@muster` |
+| `opencode` | prints the [OpenCode plugin](#opencode) on stdout | explains how to remove the file |
 | `zed` | nothing: Zed has no plugin with hooks, so muster prints the bare `"muster": {...}` entry, naming this binary's own path, to paste as a key inside the `context_servers` object of Zed's `settings.json`, as described at <https://zed.dev/docs/ai/mcp>, and writes nothing | nothing: muster says what to delete |
 
 Claude Code installs the plugin for the user, and its uninstall fails when

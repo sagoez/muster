@@ -20,7 +20,7 @@ const REF_MARK: &str = "ref_mark";
 const AFTER_ADD: &str = "after_add";
 
 /// An agent `muster mcp add` sets muster up with. Each agent with a plugin
-/// CLI names its words as properties; Zed has none.
+/// marketplace names its commands as properties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Display, EnumString, EnumIter, EnumProperty)]
 #[strum(serialize_all = "kebab-case")]
 pub enum McpAgent {
@@ -45,6 +45,9 @@ pub enum McpAgent {
         after_add = "Codex runs muster's hooks only once you trust them: open /hooks in Codex and trust the ones running `muster mcp context` and `muster mcp guard`"
     ))]
     Codex,
+    /// OpenCode 2 loads a local JavaScript plugin.
+    #[strum(serialize = "opencode")]
+    OpenCode,
     /// The Zed editor, which has no plugin with hooks, so it gets the server
     /// entry alone.
     Zed,
@@ -52,11 +55,11 @@ pub enum McpAgent {
 
 impl McpAgent {
     /// The words the agent's own CLI takes to install muster's plugin; none
-    /// for Zed, which has no such CLI. The variant decides which, never
+    /// for the integrations printed to stdout. The variant decides which, never
     /// whether its properties are there.
     pub fn cli(self) -> Option<AgentCli> {
         match self {
-            Self::Zed => None,
+            Self::OpenCode | Self::Zed => None,
             Self::Claude | Self::Codex => Some(
                 AgentCli::builder()
                     .program(self.word(PROGRAM))
@@ -101,14 +104,18 @@ mod tests {
         }
     }
 
-    /// Only Zed lacks a CLI, each agent refreshes its marketplace with its
+    /// Each marketplace agent refreshes its marketplace with its
     /// own verb, Claude Code alone updates the plugin after installing it,
     /// and Codex alone asks the person to trust the hook, naming what it
     /// runs.
     #[test]
-    fn only_zed_lacks_a_cli_and_codex_names_the_hook_to_trust() {
+    fn only_marketplace_agents_have_commands_and_codex_names_the_hook_to_trust() {
         for agent in McpAgent::iter() {
-            assert_eq!(agent.cli().is_none(), agent == McpAgent::Zed, "{agent}");
+            assert_eq!(
+                agent.cli().is_none(),
+                matches!(agent, McpAgent::OpenCode | McpAgent::Zed),
+                "{agent}"
+            );
         }
         let (claude, codex) = (
             McpAgent::Claude.cli().unwrap(),

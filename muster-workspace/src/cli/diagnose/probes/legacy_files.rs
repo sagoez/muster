@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use getset::CopyGetters;
 use muster_domain::text::{ListForm, ValueList};
+use muster_os::bounded_read::read_bounded;
+use typed_builder::TypedBuilder;
 
 use super::legacy_sockets::LegacySockets;
 use crate::cli::diagnose::{doctor_check::DoctorCheck, probe::Probe, probes::DETAIL_SEPARATOR};
@@ -22,31 +25,40 @@ const LEGACY_STATE_FILES: &[&str] = &["coordination.db", "agent-sessions.yml"];
 /// Files an older muster kept in the config directory.
 const LEGACY_CONFIG_FILES: &[&str] = &["settings.yml", "projects.yml"];
 
+/// The plugin an older muster wrote under the XDG config root, also on macOS.
+const OPENCODE_PLUGIN: &str = "opencode/plugins/muster.js";
+/// The generated script was about 3 KiB plus the encoded executable path.
+const PLUGIN_MAX_BYTES: u64 = 32 * 1024;
+/// The old hook's export and the command it invoked identify it even if the binary moved.
+const SESSION_EXPORT: &str = "export const MusterSession = async ({ client }) => {";
+const CAPTURE_ARGS: &str = r#"["hook","capture","--provider","opencode"]"#;
+const DEFAULT_EXPORT: &str = "export default";
+/// OpenCode still loads this file even though muster dropped the capture command.
+const OPENCODE_HINT: &str = "obsolete OpenCode hook. Move this file out of plugins/ and use \
+    `muster mcp add opencode` for a replacement";
+
 /// Where an older muster kept its files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, CopyGetters, TypedBuilder)]
+#[getset(get_copy = "pub")]
 pub struct LegacyFiles<'a> {
     /// The state directory, when there is one.
     state_dir: Option<&'a Path>,
     /// The config directory, when there is one.
+    #[builder(default)]
     config_dir: Option<&'a Path>,
+    /// The XDG root used by OpenCode, independent of muster's config directory.
+    #[builder(default)]
+    xdg_config: Option<&'a Path>,
 }
 
-impl<'a> LegacyFiles<'a> {
-    /// What an older muster left in `state_dir` and `config_dir`.
-    pub fn within(state_dir: Option<&'a Path>, config_dir: Option<&'a Path>) -> Self {
-        Self {
-            state_dir,
-            config_dir,
-        }
-    }
-
+impl LegacyFiles<'_> {
     /// Whether files this muster never reads are left over, and what is left
     /// in the folder an earlier muster bound holder sockets in, as
     /// [`LegacySockets`] tells it. Running holders' files are no warning, and
     /// are named whether or not anything else warns.
     pub fn probe(&self) -> Probe {
         let sockets = self
-            .state_dir
+            .state_dir()
             .map(LegacySockets::read)
             .unwrap_or_else(|| Ok(LegacySockets::default()));
         let (sockets_warnings, running) = match sockets {
@@ -56,6 +68,7 @@ impl<'a> LegacyFiles<'a> {
         let warnings: Vec<String> = self
             .unread_files()
             .into_iter()
+            .chain(self.opencode_hook())
             .chain(sockets_warnings)
             .collect();
         if warnings.is_empty() {
@@ -68,11 +81,21 @@ impl<'a> LegacyFiles<'a> {
         Probe::warn(DoctorCheck::OldFiles, findings.join(ITEM_SEPARATOR))
     }
 
+    /// Ignore unrelated plugins with the same name and hooks already adapted to OpenCode.
+    fn opencode_hook(&self) -> Option<String> {
+        let path = self.xdg_config()?.join(OPENCODE_PLUGIN);
+        let script = read_bounded(&path, PLUGIN_MAX_BYTES).ok()?;
+        (script.lines().any(|line| line == SESSION_EXPORT)
+            && script.contains(CAPTURE_ARGS)
+            && !script.contains(DEFAULT_EXPORT))
+        .then(|| format!("{}{DETAIL_SEPARATOR}{OPENCODE_HINT}", path.display()))
+    }
+
     /// The files this muster never reads, with what to do about them.
     fn unread_files(&self) -> Option<String> {
         let left: Vec<PathBuf> = [
-            (self.state_dir, LEGACY_STATE_FILES),
-            (self.config_dir, LEGACY_CONFIG_FILES),
+            (self.state_dir(), LEGACY_STATE_FILES),
+            (self.config_dir(), LEGACY_CONFIG_FILES),
         ]
         .into_iter()
         .filter_map(|(dir, files)| dir.map(|dir| (dir, files)))
@@ -149,16 +172,15 @@ mod tests {
     fn leftover_files_are_named() {
         let state = TempDir::new().unwrap();
         let config = TempDir::new().unwrap();
-        assert_eq!(
-            LegacyFiles::within(Some(state.path()), Some(config.path()))
-                .probe()
-                .outcome(),
-            ProbeOutcome::Ok
-        );
+        let files = LegacyFiles::builder()
+            .state_dir(Some(state.path()))
+            .config_dir(Some(config.path()))
+            .build();
+        assert_eq!(files.probe().outcome(), ProbeOutcome::Ok);
         fs::write(state.path().join("coordination.db"), "").unwrap();
         fs::write(config.path().join("settings.yml"), "").unwrap();
 
-        let probe = LegacyFiles::within(Some(state.path()), Some(config.path())).probe();
+        let probe = files.probe();
         assert_eq!(probe.outcome(), ProbeOutcome::Warn);
         assert!(probe.detail().contains("coordination.db"));
         assert!(probe.detail().contains("settings.yml"));
@@ -205,11 +227,10 @@ mod tests {
     #[test]
     fn an_old_sockets_folder_of_running_holders_is_no_warning() {
         let state = short_scratch(SCRATCH_PREFIX);
+        let files = LegacyFiles::builder().state_dir(Some(state.path())).build();
         let folder = legacy_folder(state.path());
         assert_eq!(
-            LegacyFiles::within(Some(state.path()), None)
-                .probe()
-                .outcome(),
+            files.probe().outcome(),
             ProbeOutcome::Ok,
             "an emptied folder is no warning"
         );
@@ -219,7 +240,7 @@ mod tests {
         fs::write(socket.with_extension(SPEC_EXTENSION), b"").unwrap();
         save_own_record(state.path(), id, socket);
 
-        let probe = LegacyFiles::within(Some(state.path()), None).probe();
+        let probe = files.probe();
 
         assert_eq!(probe.outcome(), ProbeOutcome::Ok, "{}", probe.detail());
         assert!(
@@ -260,7 +281,10 @@ mod tests {
         )
         .unwrap();
 
-        let probe = LegacyFiles::within(Some(state.path()), None).probe();
+        let probe = LegacyFiles::builder()
+            .state_dir(Some(state.path()))
+            .build()
+            .probe();
 
         assert_eq!(probe.outcome(), ProbeOutcome::Warn);
         let shown = folder.display();
@@ -286,12 +310,13 @@ mod tests {
     #[test]
     fn leftovers_in_the_old_sockets_folder_say_who_removes_them() {
         let state = short_scratch(SCRATCH_PREFIX);
+        let files = LegacyFiles::builder().state_dir(Some(state.path())).build();
         let folder = legacy_folder(state.path());
         let ended = legacy_socket(&folder, &HolderId::generate().unwrap());
         drop(UnixListener::bind(&ended).unwrap());
         fs::write(error_path_beside(&ended), b"").unwrap();
 
-        let swept = LegacyFiles::within(Some(state.path()), None).probe();
+        let swept = files.probe();
 
         assert_eq!(swept.outcome(), ProbeOutcome::Warn);
         assert!(
@@ -304,7 +329,7 @@ mod tests {
         );
         fs::write(folder.join(LEFT_SOCKET), b"").unwrap();
 
-        let stray = LegacyFiles::within(Some(state.path()), None).probe();
+        let stray = files.probe();
 
         assert!(
             stray.detail().contains(LEFT_SOCKET) && stray.detail().contains(LEGACY_STRAY_HINT),
@@ -322,7 +347,10 @@ mod tests {
         let folder = legacy_folder(state.path());
         fs::set_permissions(&folder, Permissions::from_mode(SHARED_DIR_MODE)).unwrap();
 
-        let probe = LegacyFiles::within(Some(state.path()), None).probe();
+        let probe = LegacyFiles::builder()
+            .state_dir(Some(state.path()))
+            .build()
+            .probe();
 
         assert_eq!(probe.outcome(), ProbeOutcome::Warn);
         assert!(

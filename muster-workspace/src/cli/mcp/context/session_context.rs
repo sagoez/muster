@@ -237,11 +237,9 @@ mod tests {
             rendering::BODY_QUOTE,
         },
         quoted::SHORTENED,
+        registration::mcp_register::PLUGIN_SKILL,
     };
 
-    /// The `muster` skill muster's plugin gives agents, linked into the
-    /// crate.
-    const PLUGIN_SKILL: &str = include_str!("../../../../plugin/skills/muster/SKILL.md");
     /// The folder of this crate's source.
     const SOURCE_DIR: &str = "src";
 

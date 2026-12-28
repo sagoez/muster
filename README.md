@@ -91,6 +91,18 @@ muster mcp add claude   # or codex; installs muster's plugin through the agent
 muster mcp add zed      # prints the entry for Zed's settings
 ```
 
+For OpenCode 2.6.7, save the plugin in a project and start a private server
+so the conversation gets its own muster agent name and inbox.
+
+```sh
+mkdir -p .opencode/plugins
+muster mcp add opencode > .opencode/plugins/muster.js
+opencode --standalone
+```
+
+The OpenCode plugin registers the server, skill and hooks together. If an
+older `muster.js` fails to load, see [OpenCode setup](docs/reference.md#opencode).
+
 muster ships as a plugin for Claude Code and Codex, and this repository is
 its marketplace. The plugin brings muster's MCP server, a `muster` skill
 on muster's workflows, and a SessionStart hook running `muster mcp
@@ -114,7 +126,7 @@ instead. Anyone on the machine reads notes, so never put secrets in them.
 No hook ever fails a session. The plugin runs `muster` from your `PATH`;
 an agent launched from a GUI needs it on the `PATH` it starts with.
 
-`muster mcp add` only runs the agent's own commands, with their output
+For Claude Code and Codex, `muster mcp add` runs the agent's commands with their output
 shown, and fails with the agent's exit code; muster edits no agent config
 file. It pins the marketplace to this repository's `release` branch,
 which every release fast-forwards and a repository ruleset protects, so

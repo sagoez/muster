@@ -132,7 +132,11 @@ What each part does:
   `MailImages` port, muster's own copies of the images messages carry
   (`mail-images/` in the state directory), each named on its message's
   last line.
-  `muster mcp add|remove` is
+  For OpenCode 2, `muster mcp add opencode` prints a standalone server
+  plugin (`cli/mcp/registration/opencode.js`) with the marketplace skill
+  embedded. It registers the MCP server and translates OpenCode events
+  for the same context, guard and inbox commands. For Zed, add prints a
+  server entry. For Claude Code and Codex, `muster mcp add|remove` is
   a passthrough to the agent's own plugin commands, with no port between
   (`cli/mcp/registration`): they install or uninstall the plugin in
   `plugin/`, listed by the repository's own marketplace

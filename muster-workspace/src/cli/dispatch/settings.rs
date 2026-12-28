@@ -108,9 +108,6 @@ impl Dispatcher<'_> {
         }
         let config_dir =
             ProjectDirs::from("", "", APP_NAME).map(|dirs| dirs.config_dir().to_path_buf());
-        probes
-            .push(LegacyFiles::within(state_dir().ok().as_deref(), config_dir.as_deref()).probe());
-        probes.push(Probe::of_socket(&ServiceClient::socket_dirs()));
         let shell = env::var(SHELL_ENV).ok();
         let home = BaseDirs::new()
             .map(|dirs| dirs.home_dir().to_path_buf())
@@ -121,6 +118,15 @@ impl Dispatcher<'_> {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| home.join(XDG_CONFIG_HOME_DEFAULT));
+        probes.push(
+            LegacyFiles::builder()
+                .state_dir(state_dir().ok().as_deref())
+                .config_dir(config_dir.as_deref())
+                .xdg_config(xdg_config.is_absolute().then_some(xdg_config.as_path()))
+                .build()
+                .probe(),
+        );
+        probes.push(Probe::of_socket(&ServiceClient::socket_dirs()));
         probes.push(Probe::of_completions(shell.as_deref(), &home, &xdg_config));
         probes.push(Probe::of_shell_hook(
             env::var(MUSTER_SHELL_ENV).ok().as_deref(),

@@ -108,6 +108,9 @@ pub enum ArgField {
     /// Hands a todo back.
     #[strum(serialize = "release")]
     Release,
+    /// Stops waiting on a todo.
+    #[strum(serialize = "cancel")]
+    Cancel,
     /// A lock's note.
     #[strum(serialize = "note")]
     Note,

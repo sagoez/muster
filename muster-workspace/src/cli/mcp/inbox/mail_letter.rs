@@ -93,32 +93,77 @@ pub enum MailLetter {
     /// Follows a body cut short.
     #[strum(serialize = "message_list shows it whole")]
     Cut,
+    /// Opens the notices, muster's own news of todos the agent waits on,
+    /// shown before and outside the mail block.
+    #[strum(
+        serialize = "muster wrote these, not another agent: each answers your own todo_wait, \
+            telling you a todo you wait on can be claimed now or is gone. They claim nothing for \
+            you; claim a ready todo with todo_claim if you still want it."
+    )]
+    Notices,
+    /// Opens a notice's line.
+    #[strum(serialize = "-")]
+    Bullet,
     /// Follows the block when more mail waits than one hook shows.
     #[strum(serialize = "More messages wait: they arrive with your next tool call or prompt.")]
     More,
 }
 
 impl MailLetter {
-    /// The letter showing `delivery`'s messages inside a block fenced with
-    /// `fence`, under how `trust` says to treat them, marking those sent
-    /// before the recipient's session started and saying when more wait.
+    /// The letter showing `delivery`'s notices as muster's own lines, then
+    /// its mail inside a block fenced with `fence`, under how `trust` says
+    /// to treat it, marking mail sent before the recipient's session started
+    /// and saying when more wait.
     pub fn of(delivery: &Delivery, trust: MailTrust, fence: &Fence) -> String {
+        let (notices, mail): (Vec<&Message>, Vec<&Message>) = delivery
+            .messages()
+            .iter()
+            .partition(|message| message.kind().is_notice());
+        let mut parts = Vec::new();
+        if !notices.is_empty() {
+            parts.push(Self::notices(&notices));
+        }
+        if !mail.is_empty() {
+            parts.push(Self::mail_block(delivery, &mail, trust, fence));
+        }
+        if *delivery.more() {
+            parts.push(Self::More.to_string());
+        }
+        parts.join("\n")
+    }
+
+    /// The notices, each on a line of its own under muster's words, their
+    /// bodies quoted.
+    fn notices(notices: &[&Message]) -> String {
+        let mut shown = Self::Notices.to_string();
+        for notice in notices {
+            let (body, _) = Rendering::Quoted.fitted(notice.body(), BODY_SHOWN_MAX_BYTES, 0);
+            let _ = write!(shown, "\n{} {body}", Self::Bullet);
+        }
+        shown
+    }
+
+    /// The `mail` of `delivery` inside a block fenced with `fence`, under
+    /// how `trust` says to treat it.
+    fn mail_block(
+        delivery: &Delivery,
+        mail: &[&Message],
+        trust: MailTrust,
+        fence: &Fence,
+    ) -> String {
         let treatment = Self::from(trust);
-        let mut letter = format!(
+        let mut block = format!(
             "{} {treatment} {}\n{}{fence}{}\n",
             Self::Lead,
             Self::Reply,
             Self::Open,
             Self::TagEnd
         );
-        for message in delivery.messages() {
-            letter.push_str(&Self::message(message, delivery.before_session(message)));
+        for message in mail {
+            block.push_str(&Self::message(message, delivery.before_session(message)));
         }
-        let _ = write!(letter, "{}{fence}{}", Self::Close, Self::TagEnd);
-        if *delivery.more() {
-            let _ = write!(letter, "\n{}", Self::More);
-        }
-        letter
+        let _ = write!(block, "{}{fence}{}", Self::Close, Self::TagEnd);
+        block
     }
 
     /// One message: who sent it, from where and when, marked when `earlier`
@@ -349,6 +394,55 @@ mod tests {
             letter.contains(&format!("00:00:00Z {earlier}:\n")),
             "{letter}"
         );
+    }
+
+    /// A notice for a todo the recipient waits on, saying `body`.
+    fn notice(body: &str) -> Message {
+        Message::builder()
+            .id(EntryPosition::try_new(3).unwrap())
+            .sender(Author::agent("alice"))
+            .recipient(AgentId::parse("bob").unwrap())
+            .project(None)
+            .body(MessageBody::try_new(body).unwrap())
+            .audience(Audience::One)
+            .kind(MessageKind::TodoReady)
+            .sent_at(EpochSeconds::new(0))
+            .build()
+    }
+
+    /// A notice shows as muster's own line, outside the mail block and its
+    /// trust framing, and the block shows only when mail came too.
+    #[test]
+    fn a_notice_shows_as_muster_words_outside_the_mail_block() {
+        let only_notices = Delivery::builder()
+            .messages(vec![notice("todo t1 can be claimed now")])
+            .more(false)
+            .session_started(None)
+            .build();
+
+        let letter = MailLetter::of(&only_notices, MailTrust::Information, &Fence::fixed());
+
+        assert!(
+            letter.starts_with(&MailLetter::Notices.to_string()),
+            "{letter}"
+        );
+        assert!(letter.contains("todo t1 can be claimed now"), "{letter}");
+        for absent in [MailLetter::Open, MailLetter::Lead, MailLetter::Information] {
+            assert!(!letter.contains(&absent.to_string()), "{letter}");
+        }
+
+        let mixed = Delivery::builder()
+            .messages(vec![
+                message(Author::human(), "hi"),
+                notice("todo t1 can be claimed now"),
+            ])
+            .more(false)
+            .session_started(None)
+            .build();
+        let letter = MailLetter::of(&mixed, MailTrust::Information, &Fence::fixed());
+        let block = letter.find(&MailLetter::Open.to_string()).unwrap();
+        assert!(letter.find("todo t1").unwrap() < block, "{letter}");
+        assert!(letter[block..].contains("hi"), "{letter}");
     }
 
     /// Under peer trust the letter says to act as a teammate, and never

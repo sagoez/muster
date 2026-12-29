@@ -2,7 +2,7 @@ use muster_domain::{
     config::ConfigError,
     coordination::{
         AgentId, Audience, BROADCAST_MAX, Broadcast, BroadcastCopy, BroadcastSent, Delivery,
-        Dispatched, MailArrival, Outgoing, Reach, Sent, WakeAttempt, Woken,
+        Dispatched, MailArrival, Notice, Outgoing, Reach, Sent, WakeAttempt, Woken,
     },
     port::{MailFlags, MailWaker, Mailbox},
     terminal_workspace::PaneAddress,
@@ -53,15 +53,7 @@ impl MailRoom<'_> {
             });
         }
         let sent = self.mailbox.send(message)?;
-        for agent in sent.forgotten() {
-            self.flags.lower(agent);
-        }
-        if sent.recipient_seen() {
-            self.flags.raise(message.recipient());
-        }
-        let woken = sent
-            .claims_wake()
-            .then(|| self.wake(message.recipient(), &sent, waker));
+        let woken = self.deliver(message.recipient(), &sent, waker);
         Ok(Dispatched::builder()
             .sent(sent)
             .reach(Reach::of(woken))
@@ -128,6 +120,28 @@ impl MailRoom<'_> {
             .recipient(recipient)
             .outcome(self.send(&copy, waker))
             .build()
+    }
+
+    /// Makes the notices a todo write stored known as [`Self::send`] makes
+    /// a send known. Each is already stored, so nothing here can fail it.
+    pub fn announce(&self, notices: &[Notice], waker: &dyn MailWaker) {
+        for notice in notices {
+            self.deliver(notice.recipient(), notice.sent(), waker);
+        }
+    }
+
+    /// Lowers the flags of the agents `sent`'s pruning forgot, raises
+    /// `recipient`'s when it was seen, and wakes it when `sent` claimed its
+    /// wake, saying who that wake reached.
+    fn deliver(&self, recipient: &AgentId, sent: &Sent, waker: &dyn MailWaker) -> Option<Woken> {
+        for agent in sent.forgotten() {
+            self.flags.lower(agent);
+        }
+        if sent.recipient_seen() {
+            self.flags.raise(recipient);
+        }
+        sent.claims_wake()
+            .then(|| self.wake(recipient, sent, waker))
     }
 
     /// Has `waker` make the mail `sent` to `recipient` known, giving its
@@ -228,7 +242,7 @@ impl MailRoom<'_> {
 mod tests {
     use muster_domain::{
         coordination::{
-            Author, MessageBody, NoticeReason, WAKE_CLAIM_LIFETIME,
+            Author, EntryPosition, MessageBody, Notice, NoticeReason, WAKE_CLAIM_LIFETIME,
             testing::{FakeMailFlags, FakeMailbox, RecordingWaker},
         },
         value::{EpochSeconds, WorkspacePaneId},
@@ -515,6 +529,49 @@ mod tests {
         send_waking(&room, "second", &waker);
 
         assert_eq!(waker.woken(), [arrival(None), arrival(None)]);
+    }
+
+    /// What a todo write stored for `recipient` as message `id`, seen or
+    /// not, claiming its wake or not.
+    fn notice(recipient: &str, id: i64, seen: bool, claims_wake: bool) -> Notice {
+        Notice::builder()
+            .recipient(AgentId::parse(recipient).unwrap())
+            .sent(
+                Sent::builder()
+                    .id(EntryPosition::try_new(id).unwrap())
+                    .recipient_seen(seen)
+                    .recipient_address(None)
+                    .claims_wake(claims_wake)
+                    .forgotten(Vec::new())
+                    .build(),
+            )
+            .build()
+    }
+
+    /// Each notice a todo write stored raises its seen recipient's flag,
+    /// and only one that claimed the wake wakes it.
+    #[test]
+    fn announce_raises_and_wakes_each_notice() {
+        let (mailbox, flags) = (FakeMailbox::default(), FakeMailFlags::default());
+        let room = MailRoom::builder().mailbox(&mailbox).flags(&flags).build();
+        let waker = RecordingWaker::default();
+
+        room.announce(
+            &[
+                notice("one", 1, true, true),
+                notice("two", 2, true, false),
+                notice("never", 3, false, false),
+            ],
+            &waker,
+        );
+
+        assert!(flags.is_raised(&AgentId::parse("one").unwrap()));
+        assert!(flags.is_raised(&AgentId::parse("two").unwrap()));
+        assert!(!flags.is_raised(&AgentId::parse("never").unwrap()));
+        assert_eq!(waker.woken(), [MailArrival::builder()
+            .recipient(AgentId::parse("one").unwrap())
+            .address(None)
+            .build()]);
     }
 
     /// A send to a name never seen wakes no one, since no agent holds it.

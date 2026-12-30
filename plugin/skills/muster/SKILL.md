@@ -75,6 +75,9 @@ pick up where you left off.
 
 - A todo is a unit of work others can see and pick up: claim it while you
   work it, its lease lapses if you vanish, and done finishes it.
+- Blocked on a todo another agent is finishing? `todo_wait` it instead of
+  polling: muster messages you once when it can be claimed. It does not
+  claim it for you; `todo_claim` it then.
 - A lock guards a resource another agent must not touch meanwhile: a
   checkout for the length of the work, a database reset or a migration for
   just that step. Your locks go when your session ends; if its server is
@@ -159,8 +162,8 @@ When the user asks to connect a project, do it for them, and only then:
 
 `note_read`, `note_write`, `todo_list`, `stack_status`, `message_send`,
 `process_logs` and `project_list` load at the start of a session. The rest
-(`todo_add`, `todo_claim`, `todo_update`, `lock_acquire`, `lock_release`,
-`process_restart`, `process_wait`, `message_agents`, `ledger_note`,
-`ledger_read`, `todo_link`, `tracker_status`, `kv_read`, `kv_write`,
-...) load on demand
+(`todo_add`, `todo_claim`, `todo_update`, `todo_wait`, `lock_acquire`,
+`lock_release`, `process_restart`, `process_wait`, `message_agents`,
+`ledger_note`, `ledger_read`, `todo_link`, `tracker_status`, `kv_read`,
+`kv_write`, ...) load on demand
 through tool search.
